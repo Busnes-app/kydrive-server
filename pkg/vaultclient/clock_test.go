@@ -5,6 +5,7 @@ package vaultclient
 import (
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -299,6 +300,59 @@ func TestOpenAndReplayNameTheClockLast(t *testing.T) {
 	}
 }
 
+// Reading a file and opening the editor: with a wrong clock everything else that is wrong is told
+// first, and nothing is opened.
+func TestReadAndEditorNameTheClockLast(t *testing.T) {
+	t.Parallel()
+	s := newClockScene(t)
+	file := uuid.NewString()
+	sealed := must(s.mgr.SealRevision(RevisionInput{File: file, Number: 1, Body: []byte("contents")}))
+	binding := must(s.mgr.BindEditor(EditorInput{File: file, Source: 1, Rooms: []string{strings.Repeat("ab", 16)}, EditCapability: "edit", ViewCapability: "view"}))
+	read := RevisionRead{File: file, Number: 1, Manifest: sealed.Manifest, Body: sealed.Body}
+	number, signer, signature := read, read, read
+	number.Number = 2
+	signer.Manifest.Signer = "usr_other"
+	signature.Manifest.Binding = "changed"
+	head, unsigned := binding, binding
+	head.Head.Sequence++
+	unsigned.Source++
+	right := s.mgr.active.checkpoint
+	opens := func(in RevisionRead) func() (bool, error) {
+		return func() (bool, error) { v, err := s.mgr.ReadRevision(in); return len(v) != 0, err }
+	}
+	edits := func(in vault.Binding) func() (bool, error) {
+		return func() (bool, error) {
+			v, err := s.mgr.OpenEditor(EditorOpen{file, in})
+			return v.Capability != "", err
+		}
+	}
+	for name, c := range map[string]struct {
+		do func() (bool, error)
+		ok bool
+	}{
+		"read": {opens(read), true},
+		"stream": {func() (bool, error) {
+			v, err := s.mgr.BeginOpen(RevisionRead{File: file, Number: 1, Manifest: sealed.Manifest})
+			return v != nil, err
+		}, true},
+		"another number":     {opens(number), false},
+		"another signer":     {opens(signer), false},
+		"another signature":  {opens(signature), false},
+		"editor":             {edits(binding), true},
+		"editor, other head": {edits(head), false},
+		"editor, not signed": {edits(unsigned), false},
+	} {
+		if opened, err := c.do(); opened != c.ok || (err == nil) != c.ok {
+			t.Errorf("control, %s: %v", name, err)
+		}
+		s.mgr.active.checkpoint.IssuedMS = time.Now().Add(3 * time.Minute).UnixMilli() // the clock was set back
+		if opened, err := c.do(); opened || err == nil || errors.Is(err, ErrClock) != c.ok {
+			t.Errorf("%s: opened %v, %v", name, opened, err)
+		}
+		s.mgr.active.checkpoint = right
+	}
+}
+
 // A feed with a restart has a checkpoint for each epoch. A date that does not fit on either is the
 // clock only when both heads are right.
 func TestTheClockOverTwoEpochs(t *testing.T) {
@@ -328,8 +382,8 @@ func TestTheClockOverTwoEpochs(t *testing.T) {
 	}
 	for _, off := range clocks {
 		for _, d := range [][2]time.Duration{{off, 0}, {0, off}, {off, off}} {
-			// Too old after one that was accepted is an old answer, not the clock.
-			old := d[0] == 0 && d[1] < 0
+			// Too old next to one that was accepted, before or after it, is an old answer, not the clock.
+			old := min(d[0], d[1]) < 0 && max(d[0], d[1]) == 0
 			if err := check(restart.Lost, last, d[0], d[1]); err == nil || errors.Is(err, ErrClock) == old {
 				t.Errorf("%v: %v", d, err)
 			}

@@ -29,7 +29,7 @@ import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession } from 
 export { NOTICE } from '../components/LegalFooter';
 
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'relink' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
-type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<void> };
+type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<boolean> };
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
 type Tree = { dirs: string[][]; files: Entry[] };
 
@@ -141,6 +141,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   const folderInput = useRef<HTMLInputElement>(null);
   const shown = useRef({ workspace: workspace.id, vault: workspace.vault });
   shown.current = { workspace: workspace.id, vault: workspace.vault };
+  // visit counts how often the workspace on the screen changed: back in the same one is another visit.
+  const visit = useRef(0);
   const role = session && phase === 'ready' ? session.role() : '';
   // Nothing is written while a change is not yet recorded, or in a browser without Web Locks.
   const canEdit = (role === 'editor' || role === 'manager') && !assurance.held;
@@ -257,7 +259,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     let live = true;
     setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setClock(''); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files');
     // Try again keeps the uploads; another workspace does not.
-    if (tried.current === tries) { setUploads([]); stopped.current = []; }
+    if (tried.current === tries) { visit.current++; setUploads([]); stopped.current = []; }
     tried.current = tries;
     if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
     setPhase('loading');
@@ -290,8 +292,9 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
         const relink = async (e: unknown) => { if (!staleDevice(e) || !s.relinkOnce()) throw e; await s.relinkHosted(approve); };
         if (!s.isUnlocked()) {
           try {
-            if (s.needsPassphrase()) { setPhase('unlock'); return; }
-            if (s.hasKey()) await s.unlockHosted();
+            if (s.isLinking() && s.hasKey()) await s.relinkHosted(approve); // cut short after it linked
+            else if (s.needsPassphrase()) { setPhase('unlock'); return; }
+            else if (s.hasKey()) await s.unlockHosted();
             else if (await s.link(approve) === 'new') await s.createKeyHosted();
             else await s.restoreHosted();
           } catch (e) {
@@ -330,13 +333,16 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   async function run(action: () => Promise<unknown>) {
     setBusy(true); setMessage('');
     try { await action(); } catch (e) { fail(e); return; } finally { setBusy(false); }
-    setClock('');
+    // In an open workspace only a check that passed tells that the clock is right.
+    if (phase !== 'ready' || !session) setClock('');
     if (session) goOn(session);
   }
-  // goOn does what the clock stopped, one after the other, once a check has passed.
+  // goOn does what the clock stopped, one after the other, once a check has passed and the person
+  // chose Open, if they are asked (reduced).
   function goOn(s: VaultSession) {
     if (!s.isChecked(shown.current.vault)) return;
     setClock('');
+    if (s.assurance().reduced) return;
     void stopped.current.splice(0).reduce((before, go) => before.then(go), Promise.resolve());
   }
   // A manager facing older files sees Accept the restored copy only with an operator notice the
@@ -425,12 +431,13 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   // Uploads run one file at a time, each sealed in this browser before any byte is sent. A
   // batch belongs to the vault shown when it started: every queued step and retry names that
   // vault, the session refuses it once another is open, and a batch stops when its workspace
-  // is left. One the clock stopped waits with its vault, and begins again in no other.
-  function upload(tree: Tree | Promise<Tree>, dest = shown.current.vault): Promise<void> {
-    const s = session, left = () => shown.current.vault !== dest;
+  // is left, also if somebody comes back to it. One the clock stopped waits, and begins again in
+  // that visit only.
+  function upload(tree: Tree | Promise<Tree>, dest = shown.current.vault, during = visit.current): Promise<void> {
+    const s = session, here = () => shown.current.vault === dest, left = () => !here() || visit.current !== during;
     if (!s || !dest || left()) return Promise.resolve();
     // Listed in the session's turn: during another's check the tree is empty.
-    const list = () => { if (!left()) showNow.current(s); };
+    const list = () => { if (here()) showNow.current(s); };
     const target = parent;
     return run(async () => {
       const { dirs, files } = await tree;
@@ -452,20 +459,24 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
           names.set(under, new Set(there.map(i => i.name)));
           return { e, under, existing: there.find(i => i.state === 'live' && i.name === e.file.name) };
         });
-      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, dest)); throw e; });
+      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, dest, during)); throw e; });
       const clashes = taken.filter(x => x.existing);
       const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
+      // The batch's own names are taken before the first file is sent, so none that is numbered gets
+      // one that a later file brings. twice: an earlier file of the batch brought the same one.
+      const plan = taken.map((x, i) => ({ ...x, twice: taken.slice(0, i).some(y => y.under === x.under && y.e.file.name === x.e.file.name) }));
+      for (const { e, under } of taken) names.get(under)!.add(e.file.name);
       // clocked: this device's clock stopped one file, so the rest wait for Retry with it.
       let clocked: ClockWrong | null = null;
-      for (const { e, under, existing } of taken) {
-        if (left()) return;
+      for (const { e, under, existing, twice } of plan) {
         if (existing && (choice === 'cancel' || existing.kind === 'folder' && choice === 'replace')) continue;
-        const replace = existing && choice === 'replace' ? existing : undefined;
+        if (left()) throw new VaultChanged();
+        const replace = existing && choice === 'replace' && !twice ? existing : undefined, number = twice || existing && !replace;
         // names are those the folder had, and those given since: after a file that failed there may be
         // no list to ask.
         const used = names.get(under)!;
-        if (existing && !replace && s.isChecked(dest)) for (const i of s.list(under)) used.add(i.name);
-        const name = existing && !replace ? freeName(e.file.name, used) : e.file.name;
+        if (number && s.isChecked(dest)) for (const i of s.list(under)) used.add(i.name);
+        const name = number ? freeName(e.file.name, used) : e.file.name;
         used.add(name);
         const key = Math.random(), kept: Kept = {}; // what Retry goes on with
         const work = async () => {
@@ -478,11 +489,14 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
               setUploads(us => us.map(u => u.key === key ? { ...u, waiting: paused ? why : '' } : u));
             }, work => serial(async () => { await work(); list(); }), kept);
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
+            return true;
           } catch (err) {
-            // A wipe or a refusal stops the whole batch: fail takes the vault off the screen.
-            if (closes(err)) throw err;
+            // A wipe or a refusal stops the whole batch: fail takes the vault off the screen. So does
+            // leaving the workspace, which took the row away too.
+            if (closes(err) || err instanceof VaultChanged) throw err;
             setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u));
             if (err instanceof ClockWrong) throw err;
+            return false;
           }
         };
         const waits: string = clocked ? (clocked as ClockWrong).message : '';
@@ -503,7 +517,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   };
   const refresh = () => { const { vault } = shown.current; return vault && act(s => s.renew(vault)); };
   // retry is one file again. Its row says what is wrong; the clock is also told where Try again is.
-  const retry = (u: Upload) => void u.run().then(() => { if (session?.isChecked(shown.current.vault)) { show(session); goOn(session); } }).catch(fail);
+  const retry = (u: Upload) => void u.run().then(done => { if (session?.isChecked(shown.current.vault)) { show(session); if (done) goOn(session); } }).catch(fail);
   const clockAlert = clock && <section className="panel" role="alert" aria-labelledby="vault-clock-heading" style={{ marginBottom: '1rem' }}>
     <h2 id="vault-clock-heading">Check your computer&apos;s clock</h2>
     <p>{clock}</p>
@@ -599,7 +613,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     : phase === 'reduced' ? <section className="panel" role="alert" aria-labelledby="vault-reduced-heading">
       <h2 id="vault-reduced-heading">Nothing earlier to compare with</h2>
       <p>This device has no earlier record of this workspace to compare with. Its files match what the witness holds now, but this can't show whether they are the newest.</p>
-      <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); }}>Open</button></div>
+      <div className="button-row"><button className="btn-secondary" onClick={() => { stopped.current = []; setPhase('declined'); }}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); if (session) goOn(session); }}>Open</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>This workspace was not opened on this device. Open it again from the workspace list when you are ready.</p></div>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)

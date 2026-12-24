@@ -125,8 +125,10 @@ var ErrClock = vault.ErrClock
 var errCheckpoint = errors.New("The vault witness checkpoint did not verify")
 
 // OldAnswer: cp is over a minute older than the newest checkpoint date this device accepted since
-// it started (newest, 0 for none). A date refused then is an old answer handed out again: no clock
-// makes it so. All witnesses of a deployment are taken to agree within that minute.
+// it started (newest, 0 for none), so a date refused then is no clock's fault: a newer one passed.
+// It can't tell the newest one itself, handed out again once its 5 minutes are over: with a Date
+// header to match, that is told as the clock. It stays refused, and a server gets as far by not
+// answering. All witnesses of a deployment are taken to agree within that minute.
 func OldAnswer(cp vault.Checkpoint, newest int64) bool {
 	return cp.IssuedMS < newest-time.Minute.Milliseconds()
 }

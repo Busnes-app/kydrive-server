@@ -330,6 +330,20 @@ describe('hosted EncryptedDrive', () => {
     expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
   });
 
+  it('opens the drive after an old passphrase, with no recovery key to save', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    localStorage.setItem('kydrive-vault-key:u1', sealedFor('the old passphrase')); localStorage.setItem('kydrive-vault-recovery-pending:u1', '1'); fake.locked = true;
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: 'the old passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(screen.queryByText(/recovery key/i)).toBeNull();
+    expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
   it('stays locked, writing nothing, without a key (continue without encryption key, failed or expired handoffs)', async () => {
     for (const error of ['continued_without_key', 'binding_expired', 'seed_missing', 'decrypt_failed', 'downgrade_refused', 'storage_unavailable'] as const) {
       cleanup(); resetVaultSession(); fake.requests.length = 0; mem.kek = undefined;
@@ -483,6 +497,29 @@ describe('hosted EncryptedDrive', () => {
     await waitFor(() => expect(bound).toHaveBeenCalled());
     expect(calls).toMatchObject({ approve: 2, restore: 1, create: 0, signIn: 0 });
     noPassphrase();
+  });
+
+  // Linked again already, it goes on with that link: another would add a device to the account.
+  it.each([['the key is looked up', '/api/vault-keys/'], ['the recovery copy is read', '/api/vault-recovery']])('goes on with the new link when the clock stops it before %s', async (_, at) => {
+    let wrong = true;
+    const { calls, bound } = await staleBrowser((url, relinked) => !relinked ? invalid() : wrong && url.startsWith(at) ? Response.json({ error: 'device_clock' }, { status: 401 }) : null);
+    await tryAgain();
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    wrong = false;
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0, signIn: 0 });
+    noPassphrase();
+  });
+
+  it('links no further time when the drive then refuses the new link, although the clock stopped it before', async () => {
+    let wrong = true;
+    const { calls } = await staleBrowser((url, relinked) => !relinked || url.startsWith('/api/vaults') ? invalid() : wrong ? Response.json({ error: 'device_clock' }, { status: 401 }) : null);
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    wrong = false;
+    await tryAgain();
+    expect(await screen.findByText(/could not be linked to your drive again/)).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0 });
   });
 
   it.each([['at unlock', seedPending], ['on open', () => {}]])('neither links again nor drops a key for a wrong clock, however often it tries (%s)', async (_, setup) => {

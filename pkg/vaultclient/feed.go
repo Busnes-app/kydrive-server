@@ -207,13 +207,15 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 	if len(in.Checkpoints) != len(logs)-1 {
 		return vault.Head{}, errors.New("Ask the witness about every epoch of the feed")
 	}
-	clock := false
+	var clock *vault.Checkpoint // the oldest whose date does not fit
 	for i, cp := range in.Checkpoints {
 		if cp.Head.Log != logs[i] {
 			return vault.Head{}, errCheckpoint
 		}
 		if err := b.verifyCheckpoint(b.active.witness, cp, cp.Head); errors.Is(err, ErrClock) {
-			clock = true
+			if clock == nil || cp.IssuedMS < clock.IssuedMS {
+				clock = &cp
+			}
 		} else if err != nil {
 			return vault.Head{}, err
 		}
@@ -231,10 +233,11 @@ func (b *Session) CheckFeed(t *Tree, in FeedCheck) (vault.Head, error) {
 		refusal = ErrFeedRolledBack
 	}
 	// A date that does not fit proves nothing about the heads: it is the clock only if they all
-	// match, and no rollback either.
-	if clock && refusal != nil {
+	// match, and no rollback either. Asked again whether it is an old answer: one accepted after it
+	// may be the newer one.
+	if clock != nil && (refusal != nil || OldAnswer(*clock, b.witnessed)) {
 		return vault.Head{}, errCheckpoint
-	} else if clock {
+	} else if clock != nil {
 		return vault.Head{}, ErrClock
 	} else if refusal != nil {
 		return vault.Head{}, refusal

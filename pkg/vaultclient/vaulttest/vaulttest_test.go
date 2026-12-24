@@ -1142,6 +1142,59 @@ func TestWitnessedAcrossOpens(t *testing.T) {
 	}
 }
 
+// datedFeed dates the vault witness's checkpoint of one log ahead of this device's clock.
+type datedFeed struct {
+	*ServedTransport
+	key   *hybridsig.PrivateKey
+	log   string
+	ahead time.Duration
+	asked *int
+}
+
+func (d datedFeed) Checkpoint(log string) (vault.Checkpoint, bool, error) {
+	cp, ok, err := d.ServedTransport.Checkpoint(log)
+	if err == nil && ok && log == d.log {
+		*d.asked++
+		cp, err = vault.SignCheckpoint(d.key, cp.Head, time.Now().Add(d.ahead), cp.RestoredMS)
+	}
+	return cp, ok, err
+}
+
+// The feed's checkpoints are asked for after the records were read: their dates count as well, for
+// an open and for a restore.
+func TestWitnessedOfTheFeedCounts(t *testing.T) {
+	t.Parallel()
+	g, err := newGenerator(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		served Served
+		user   string
+		log    string
+		do     func(*Reference, Transport) (Result, error)
+	}{
+		"open": {withSeen(g.honest(g.covered), g.noRecord()), editorUser, g.p.Log,
+			func(r *Reference, t Transport) (Result, error) { return r.Open(t, false) }},
+		"restore": {withSeen(g.served(g.restored, g.witnessed(g.full, nil)), g.noRecord()), managerUser, g.p.Log,
+			func(r *Reference, t Transport) (Result, error) { return r.Restore(t) }},
+	} {
+		tr, err := NewServedTransport(tc.served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asked, start := 0, time.Now()
+		dev := NewReference(g.config(tc.user), NewMemoryStorage())
+		res, err := tc.do(dev, datedFeed{tr, g.witness, tc.log, 90 * time.Second, &asked})
+		if err != nil || res.Code != OK || asked == 0 {
+			t.Fatalf("%s: %+v, %v, asked %d times", name, res, err, asked)
+		}
+		if dev.Witnessed < start.Add(90*time.Second).UnixMilli() {
+			t.Errorf("%s: the feed's date is not counted: %d", name, dev.Witnessed)
+		}
+	}
+}
+
 // keptAt is a device that read entries whole and keeps them, and the transport it read them from.
 func keptAt(t *testing.T, w *world, entries []vault.FeedEntry) (*Reference, *ServedTransport) {
 	t.Helper()

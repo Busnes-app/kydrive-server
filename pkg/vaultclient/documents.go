@@ -120,9 +120,10 @@ func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
 }
 
 // revisionKey verifies a manifest's scope, signer, head and generation, and with whole its
-// size and digest against in.Body, and returns the generation's vault key.
+// size and digest against in.Body, and returns the generation's vault key. The date comes last: a
+// manifest that is wrong is told as that, whatever the clock shows.
 func (b *Session) revisionKey(in RevisionRead, whole bool) (*age.HybridIdentity, error) {
-	doc, err := b.currentDocument(in.File, false)
+	doc, err := b.undatedDocument(in.File, false)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +140,14 @@ func (b *Session) revisionKey(in RevisionRead, whole bool) (*age.HybridIdentity,
 		err != nil || revision.Verify(public) != nil {
 		return nil, errors.New("The vault revision signer or head did not verify")
 	}
-	return b.generationIdentity(revision.Generation)
+	key, err := b.generationIdentity(revision.Generation)
+	if err == nil {
+		err = b.checkpointAge()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 // generationIdentity returns the vault key of a verified generation, walking previous back
@@ -225,8 +233,9 @@ func (b *Session) BindEditor(in EditorInput) (vault.Binding, error) {
 	return signed, nil
 }
 
+// OpenEditor looks at the date last, as revisionKey does.
 func (b *Session) OpenEditor(in EditorOpen) (EditorSession, error) {
-	doc, err := b.currentDocument(in.File, false)
+	doc, err := b.undatedDocument(in.File, false)
 	if err != nil {
 		return EditorSession{}, err
 	}
@@ -253,6 +262,9 @@ func (b *Session) OpenEditor(in EditorOpen) (EditorSession, error) {
 	capability, err := decrypt(grant.Wrapped, b.member, 4096)
 	if err != nil || len(capability) == 0 {
 		return EditorSession{}, errors.New("The editor capability did not open")
+	}
+	if err := b.checkpointAge(); err != nil {
+		return EditorSession{}, err
 	}
 	return EditorSession{binding.ID(), string(capability), binding.Rooms, grant.Role != vault.Reader, b.active.checkpoint}, nil
 }

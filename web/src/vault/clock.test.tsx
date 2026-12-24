@@ -9,7 +9,7 @@ import type { Workspace } from '../pages/drive/client';
 // §4.3): a little off changes nothing, and further off is said as what it is, on open and on save.
 let fake: FakeVault;
 vi.mock('./bridge', async original => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
-const { AckRequired, FeedRolledBack, SeenRefused, VaultRefused, VaultSession, fingerprint, resetVaultSession } = await import('./client');
+const { AckRequired, FeedRolledBack, SeenRefused, SignInAgain, VaultRefused, VaultSession, fingerprint, resetVaultSession } = await import('./client');
 const { EncryptedDrive } = await import('./EncryptedDrive');
 
 const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
@@ -117,6 +117,72 @@ it.each([
   if (kind !== ClockWrong) {
     await expect(s.discardOffer()).rejects.toThrow('can\'t discard'); // the device refused to sign it
   } else await expect(s.discardOffer()).rejects.toBeInstanceOf(ClockWrong);
+});
+
+// The same for what ends the device's run: a refused request, or an error of the page itself.
+it.each([
+  ['this browser was removed', 'device_revoked', () => answers('device_revoked')],
+  ['a wipe waits', 'device_wipe_pending', () => answers('device_wipe_pending')],
+  ['the page stopped', 'the page stopped', (vault: string) => { localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`); fake.crashAfterFloor = true; answers(); }],
+  ['the workspace was closed', 'could not be checked', (_: string, close: () => void) => answers('', close)],
+])('puts no error that ended the check behind the clock: %s', async (_, message, begin) => {
+  const { s, vault } = await ready();
+  fake.record = true;
+  begin(vault, () => s.close());
+  await expect(s.sync()).rejects.toThrow(message);
+});
+// answers has the account's record refused for the clock, and the feed for error if there is one.
+function answers(error = '', meanwhile = () => {}) {
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('/api/vault-seen-')) { meanwhile(); return Response.json({ error: 'device_clock' }, { status: 401 }); }
+    return error && /\/feed(\?|$)/.test(url) ? Response.json({ error }, { status: 401 }) : fake.fetch(input, init);
+  });
+}
+// An answer that did not come says nothing else, so it is the clock.
+it('says the clock when the rest of the check got no answer', async () => {
+  const { s } = await ready();
+  fake.record = true;
+  answering(url => url.startsWith('/api/vault-seen-'));
+  const clock = globalThis.fetch;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => /\/feed(\?|$)/.test(String(input)) ? Response.json({ error: 'busy' }, { status: 503 }) : clock(input, init));
+  await expect(s.sync()).rejects.toBeInstanceOf(ClockWrong);
+});
+
+it('asks to sign in again before it says the clock', async () => {
+  const { s } = await ready();
+  fake.record = true; fake.recordCode = 'unrecorded';
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    return url.startsWith('/api/vault-seen-') ? Response.json({ error: 'Your sign-in ended', code: 'sign_in_again' }, { status: 403 })
+      : /\/feed(\?|$)/.test(url) ? Response.json({ error: 'device_clock' }, { status: 401 }) : fake.fetch(input, init);
+  });
+  await expect(s.sync()).rejects.toBeInstanceOf(SignInAgain);
+});
+
+it('finishes a setup once when it is asked twice at the same moment', async () => {
+  const s = new VaultSession('u1', config, fake.bridge);
+  await s.link(approve);
+  answering(url => url === '/api/vault-recovery');
+  await expect(s.createKey(PASSPHRASE)).rejects.toBeInstanceOf(ClockWrong);
+  right();
+  const [one, two] = await Promise.all([s.finish(), s.finish()]);
+  expect(one).toBeTruthy();
+  expect(two).toBe(one);
+  expect(fake.requests.filter(r => r.method === 'POST' && r.url === '/api/vault-recovery')).toHaveLength(1);
+});
+
+it('links once, although the clock stopped what came after it', async () => {
+  const s = new VaultSession('u1', config, fake.bridge);
+  answering(url => url.startsWith('/api/vault-keys/'));
+  await expect(s.link(approve)).rejects.toBeInstanceOf(ClockWrong);
+  right();
+  expect(await s.link(approve)).toBe('new');
+  expect(approvals()).toBe(1);
+  await s.createKey(PASSPHRASE);
+  s.lock();
+  await s.link(approve); // another one, once that was used
+  expect(approvals()).toBe(2);
 });
 
 it('says that no other workspace fits, also with a clock that is off', async () => {
@@ -335,7 +401,7 @@ async function two() {
     });
     return { release, held: () => waitFor(() => expect(held).toBe(true)) };
   };
-  const leave = () => rerender(page({ ...ws(team), id: 'w2', name: 'Team' }));
+  const leave = () => rerender(page({ ...ws(team), id: 'w2', name: 'Team' })), back = () => rerender(page(ws(vault)));
   // untouched waits until the second workspace is open and idle.
   const untouched = async () => {
     expect(await screen.findByRole('heading', { name: 'Team' })).toBeTruthy();
@@ -347,7 +413,7 @@ async function two() {
     expect(fake.feed.get(team) ?? []).toEqual([]);
     expect(screen.queryByText(/Trip|inside\.txt|late\.txt/)).toBeNull();
   };
-  return { vault, hold, leave, untouched };
+  return { vault, hold, leave, back, untouched };
 }
 
 it('takes an upload that the clock stops after a switch into no other workspace', async () => {
@@ -383,6 +449,177 @@ it('begins no other waiting upload in the workspace somebody switched to', async
   await untouched();
   expect(fake.uploads.size).toBe(0);
   expect(fake.feed.get(vault)!.length).toBe(2); // the folder that was under way
+});
+
+const SWITCHED = /You switched workspaces, so this was not done/;
+it('ends a batch when its workspace is left, also for somebody who comes back at once', async () => {
+  const { vault, hold, leave, back } = await two(), first = hold();
+  choose('one.txt', 'two.txt');
+  await first.held();
+  leave(); back();
+  first.release();
+  expect(await screen.findByText(SWITCHED)).toBeTruthy();
+  await free();
+  // What was under way is saved, and shown to who is there again.
+  expect(await screen.findByRole('button', { name: 'one.txt' })).toBeTruthy();
+  expect(fake.requests.filter(r => r.method === 'POST' && r.url.startsWith(`/api/vaults/${vault}/`) && r.url.endsWith('/uploads'))).toHaveLength(1);
+  choose('three.txt');
+  expect(await screen.findByRole('button', { name: 'three.txt' })).toBeTruthy();
+  expect(screen.queryByText('two.txt')).toBeNull();
+});
+
+it('says that a file was not saved when its workspace was left before its next try', async () => {
+  const { hold, leave, untouched } = await two(), first = hold(() => Response.json({ error: 'moved' }, { status: 409 }));
+  choose('late.txt');
+  await first.held();
+  leave();
+  first.release();
+  expect(await screen.findByText(SWITCHED)).toBeTruthy();
+  await untouched();
+  expect(fake.uploads.size).toBe(0);
+});
+
+it('shows a file that was saved only after somebody came back to its workspace', async () => {
+  const { hold, leave, back } = await two(), first = hold(() => Response.json({ error: 'moved' }, { status: 409 }));
+  choose('late.txt');
+  await first.held();
+  leave(); back();
+  first.release();
+  expect(await screen.findByRole('button', { name: 'late.txt' })).toBeTruthy();
+  expect(screen.queryByText(SWITCHED)).toBeNull();
+});
+
+// With the clock over 5 minutes off the server itself refuses, before any checkpoint is compared.
+it('keeps what is chosen after a refused upload or download, and the alert, until the clock is right', async () => {
+  await opened();
+  choose('a.txt');
+  expect(await screen.findByRole('button', { name: 'a.txt' })).toBeTruthy();
+  await free();
+  fake.clock = 6 * MIN;
+  choose('one.txt');
+  expect(await alert()).toBeTruthy();
+  await free();
+  choose('late.txt', 'a.txt');
+  await free();
+  expect(await alert()).toBeTruthy();
+  expect(screen.queryByRole('dialog')).toBeNull(); // not asked before the list can be trusted
+  expect(rows().queryByText('late.txt')).toBeNull();
+  right();
+  await again();
+  fireEvent.click(await screen.findByRole('button', { name: 'Keep both' }));
+  for (const name of ['late.txt', 'a (2).txt']) expect(await screen.findByRole('button', { name })).toBeTruthy();
+  await free();
+  fireEvent.click(rows().getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByRole('button', { name: 'one.txt' })).toBeTruthy();
+});
+it.each([['the server', () => { fake.clock = 6 * MIN; }], ['the encryption', () => {
+  const real = fake.bridge.call;
+  fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'openBegin') throw new ClockWrong(); return real<T>(action, input); };
+}]])('trusts no list after a download that %s stopped for the clock', async (_, off) => {
+  const { s, vault } = await ready();
+  await s.upload(vault, '', new File(['text'], 'a.txt'), 'a.txt', () => {});
+  const file = s.list('').find(i => i.name === 'a.txt')!;
+  expect(s.isChecked(vault)).toBe(true);
+  off();
+  await expect(s.download(vault, file)).rejects.toBeInstanceOf(ClockWrong);
+  expect(s.isChecked(vault)).toBe(false);
+});
+
+it('keeps the alert after an action that asked nobody', async () => {
+  const { s } = await ready(), vault = await s.createWorkspaceVault('w2');
+  fake.outcomes.push({ code: 'account_too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+  await shown(vault);
+  const reset = await screen.findByRole('button', { name: 'Reset device record…' });
+  fake.clock = 6 * MIN;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  expect(await alert()).toBeTruthy();
+  await free();
+  vi.spyOn(VaultSession.prototype, 'recordResetURL').mockResolvedValue('https://id.example/seen-heads-reset');
+  fireEvent.click(reset);
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Sign the reset' }));
+  expect(await screen.findByRole('link', { name: /^Continue to / })).toBeTruthy();
+  await free();
+  expect(await alert()).toBeTruthy();
+  vi.restoreAllMocks();
+});
+
+it('goes on with nothing else after a Retry that failed for another reason', async () => {
+  await opened();
+  fake.clock = 3 * MIN;
+  choose('one.txt');
+  expect(await alert()).toBeTruthy();
+  await free();
+  choose('late.txt');
+  await free();
+  fake.clock = 0;
+  answering(url => url.endsWith('/uploads'), 413, 'No space left', 1);
+  fireEvent.click(rows().getByRole('button', { name: 'Retry' }));
+  expect(await rows().findByText('No space left')).toBeTruthy();
+  await new Promise(r => setTimeout(r, 50));
+  expect(screen.queryByText('late.txt')).toBeNull();
+  await again();
+  expect(await screen.findByRole('button', { name: 'late.txt' })).toBeTruthy();
+  expect(screen.queryByText(WRONG)).toBeNull();
+});
+
+// A workspace with nothing earlier to compare with waits for the person's Open, and so do uploads.
+it.each(['Open', 'Cancel'])('sends no waiting upload before the person chose Open: %s', async choice => {
+  const vault = await opened();
+  fake.clock = 3 * MIN;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  expect(await alert()).toBeTruthy();
+  await free();
+  choose('late.txt');
+  await free();
+  right();
+  fake.reduceUnfloored = true;
+  localStorage.removeItem(`kydrive-vault-feed:u1:${vault}`);
+  await again();
+  expect(await screen.findByRole('heading', { name: 'Nothing earlier to compare with' })).toBeTruthy();
+  await new Promise(r => setTimeout(r, 50));
+  expect(fake.uploads.size).toBe(0);
+  fireEvent.click(screen.getByRole('button', { name: choice }));
+  if (choice === 'Open') expect(await screen.findByRole('button', { name: 'late.txt' })).toBeTruthy();
+  else {
+    expect(await screen.findByRole('heading', { name: 'Not opened' })).toBeTruthy();
+    await new Promise(r => setTimeout(r, 50));
+    expect(fake.uploads.size).toBe(0);
+  }
+});
+
+it('opens a workspace that the clock closed with Retry on a row alone', async () => {
+  const vault = await opened();
+  await joined(vault);
+  answering(url => url.includes('/records'));
+  choose('one.txt');
+  expect(await alert()).toBeTruthy();
+  await free();
+  right();
+  fireEvent.click(rows().getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByRole('button', { name: 'one.txt' })).toBeTruthy();
+  await waitFor(() => expect(screen.queryByText(WRONG)).toBeNull());
+});
+
+it('gives a numbered file no name that a later one of the batch brings', async () => {
+  await opened();
+  choose('a.txt');
+  await waitFor(() => expect(screen.getByText('1 file uploaded')).toBeTruthy());
+  await free();
+  choose('a.txt', 'a (2).txt', 'b.txt', 'b.txt');
+  fireEvent.click(await screen.findByRole('button', { name: 'Keep both' }));
+  await waitFor(() => expect(screen.getByText('5 files uploaded')).toBeTruthy());
+  expect(rows().getAllByRole('listitem').map(r => r.querySelector('span')!.textContent)).toEqual(['a.txt', 'a (3).txt', 'a (2).txt', 'b.txt', 'b (2).txt']);
+});
+it('replaces a file with the first of two that have its name, and keeps the second beside it', async () => {
+  await opened();
+  choose('a.txt');
+  await waitFor(() => expect(screen.getByText('1 file uploaded')).toBeTruthy());
+  await free();
+  choose('a.txt', 'a.txt');
+  fireEvent.click(await screen.findByRole('button', { name: /^Replace/ }));
+  await waitFor(() => expect(screen.getByText('3 files uploaded')).toBeTruthy());
+  expect(await screen.findByRole('button', { name: 'a (2).txt' })).toBeTruthy();
+  expect(screen.getAllByRole('button', { name: 'a.txt' })).toHaveLength(1);
 });
 
 it('gives every file of a batch its turn when the first fails', async () => {

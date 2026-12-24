@@ -12,6 +12,10 @@ Interface and behaviour changes, newest first.
   an upload and what was typed stay, and the browser is not linked again. A signed request more than
   5 minutes off is now answered with the code `device_clock` (still 401); apps treat it as before,
   as a pause.
+- **Files uploaded together never take each other's names.** With **Keep both** a numbered file could get
+  the name of a later file of the same upload, which then failed. An upload also ends, and says so,
+  when its workspace is left. Hosted accounts are no longer shown a recovery key to save after they
+  entered an old passphrase: their account key holds it.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
   database ended; a changed local password ends a link as before. It gets
