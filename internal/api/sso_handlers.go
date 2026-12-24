@@ -306,7 +306,10 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if err := s.tokenRole(r.Context(), user, claims); err != nil {
+	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
+		fail(http.StatusForbidden, "User account not provisioned")
+		return
+	} else if err != nil {
 		fail(http.StatusInternalServerError, "Authentication error")
 		return
 	}
@@ -358,17 +361,21 @@ const adminRole = "kydrive.admin"
 
 // tokenRole makes a verified ID token of a multi-tenant KyIdentity decide the account's role: an
 // administrator only in the staff org and with adminRole, else an ordinary user. Every request reads
-// the role again, so taking it away ends it in open sessions too. The caller has checked the org.
-func (s *Server) tokenRole(ctx context.Context, u *store.User, claims *sso.IdentityClaims) error {
+// the role again, so taking it away ends it in open sessions too. The caller has checked the org, and
+// goes on with the account this returns, as it is stored now: u still has the role from before.
+func (s *Server) tokenRole(ctx context.Context, u *store.User, claims *sso.IdentityClaims) (*store.User, error) {
 	if !s.multi() {
-		return nil
+		return u, nil
 	}
 	role, staff := "user", s.store.Drive().LocalOrg()
 	if staff != "" && claims.OrgID == staff && !claims.ExportOnly &&
 		claims.Issuer == strings.TrimRight(s.config.SSO.KySignOnIssuer, "/") && slices.Contains(claims.Roles, adminRole) {
 		role = "admin"
 	}
-	return s.store.Users().SetTokenRole(ctx, u.ID, claims.Subject, role)
+	if err := s.store.Users().SetTokenRole(ctx, u.ID, claims.Subject, role); err != nil {
+		return nil, err
+	}
+	return s.store.Users().GetUserByID(ctx, u.ID)
 }
 
 // inOrg reports whether account u is in org, which a multi-tenant directory asserted at entry.
@@ -444,7 +451,10 @@ func (s *Server) finishSSOStepUp(w http.ResponseWriter, r *http.Request, state, 
 		s.writeError(w, http.StatusForbidden, "That KyIdentity account is not the one signed in here")
 		return
 	}
-	if err := s.tokenRole(r.Context(), user, claims); err != nil {
+	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
+		s.writeError(w, http.StatusUnauthorized, "Sign in again to continue")
+		return
+	} else if err != nil {
 		s.writeUnavailable(w, err)
 		return
 	}
