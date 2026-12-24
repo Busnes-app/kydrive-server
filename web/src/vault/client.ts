@@ -155,8 +155,8 @@ const digest = async (data: string | ArrayBuffer) => toBase64(new Uint8Array(awa
 // Stale is an upload sealed against a head or generation the server no longer holds.
 class Stale extends Error { constructor() { super('The encrypted workspace changed while this was prepared. Try again.'); } }
 
-// Sessionless is an upload whose version is not saved and never will be, and whose session was
-// ended: it is sealed again (dead).
+// Sessionless is an upload whose version is not saved and never will be (dead): its session ends,
+// and it is sealed again.
 class Sessionless extends Error {}
 
 // Sending is a sealed upload and how far it came: its session, the bytes the server has, whether
@@ -1540,16 +1540,19 @@ export class VaultSession {
   // is not run twice.
   // members gives the members' checkpoint to sign and send with: that check's own if it asked for it
   // in the last 30 seconds, else a new one. The server could give an older one again anyway
-  // (unmoved), so this proves no less.
-  private async write<T>(vault: string, entry: (members: () => Promise<Checkpoint>) => Promise<Record<string, unknown>>, send: (header: string, members: () => Promise<Checkpoint>) => Promise<T>): Promise<T> {
+  // (unmoved), so this proves no less. Only entry asks for it: a new one can open the vault again, and
+  // that check would cancel an intent already stored.
+  private async write<T>(vault: string, entry: (members: () => Promise<Checkpoint>) => Promise<Record<string, unknown>>, send: (header: string) => Promise<T>): Promise<T> {
     return this.saved(() => this.locked(vault, async () => {
       if (this.verified !== vault) await this.check();
       this.verified = '';
       const members = async () => Date.now() - this.membersAt < 30_000 ? this.need(vault).checkpoint : this.fresh();
       this.settled();
-      const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...await entry(members) });
+      const signed = await entry(members);
+      this.settled(); // members may have checked again
+      const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...signed });
       localStorage.setItem(intent.key, intent.intent);
-      try { return await send(intent.header, members); } finally { await this.check(); }
+      try { return await send(intent.header); } finally { await this.check(); }
     }));
   }
 
@@ -1722,6 +1725,12 @@ export class VaultSession {
   async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean, why?: string) => void = () => {}, turn: (work: () => Promise<void>) => Promise<void> = work => work(), kept: Kept = {}): Promise<void> {
     let resealed = false, reopen = false, waited = false, waiting = false, checks = 0, died = 0;
     const went = () => { if (waiting) { waiting = false; paused(false); } };
+    // drop forgets what was sealed, and frees the room of its session.
+    const drop = async () => {
+      const url = kept.sending?.url;
+      kept.sending = undefined;
+      if (url) await this.endSession(url);
+    };
     return this.saved(async () => {
       for (;;) {
         const stops = this.stops;
@@ -1730,19 +1739,20 @@ export class VaultSession {
             if (this.active) this.need(target);
             // An open the stop cut short, here or by the user, leaves no vault open.
             if (reopen || waited && !this.active) { await this.reopen(target); reopen = false; }
+            if (!kept.sending) went(); // what was said of the one before is over
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
             await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name });
             kept.sending = undefined;
           });
         } catch (e) {
           const s = kept.sending, maybe = !!s && (s.asked || s.saved);
-          if (e instanceof Sessionless) { kept.sending = undefined; if (died++) throw new Error(NOT_SAVED); continue; }
+          if (e instanceof Sessionless) { await drop(); if (died++) throw new Error(NOT_SAVED); checks = 0; continue; }
           if (e instanceof Stale && !resealed) { resealed = reopen = true; kept.sending = undefined; continue; }
           if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops) {
-            const anew = !maybe && !!s?.dead && !died && unanswered(e);
-            if (!maybe && !anew) kept.sending = undefined;
+            const anew = !maybe && !!s?.dead && !died && unanswered(e), last = checks === CHECK_AGAIN.length;
+            if (!maybe && (!anew || last)) await drop();
             if (!anew && !(maybe && unanswered(e))) throw e;
-            if (checks === CHECK_AGAIN.length) throw new Error(MAYBE_SAVED);
+            if (last) throw new Error(anew ? NOT_SAVED : MAYBE_SAVED);
             waited = waiting = true;
             paused(true, anew ? AGAIN : CHECKING);
             await pause(CHECK_AGAIN[checks++]);
@@ -1791,7 +1801,7 @@ export class VaultSession {
   private async send(vault: string, s: Sending, progress: (done: number) => void, place?: { parent: string; name: string }) {
     const size = s.manifest.size;
     if (s.asked) { await this.sync(); this.landed(s); }
-    if (s.dead) { await this.endSession(s.url); throw new Sessionless(); }
+    if (s.dead) throw new Sessionless();
     if (!s.url && !s.saved) {
       const begun = await this.request('POST', `/api/vaults/${vault}/files/${s.id}/uploads`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(s.manifest), 'KyDrive-Vault-Checkpoint': jsonHeader(await this.fresh()) });
       if (begun.status === 409) throw new Stale();
@@ -1838,15 +1848,19 @@ export class VaultSession {
         if (checked.status === 'rejected') throw checked.reason;
         if (sent.status === 'rejected') throw sent.reason;
         // The completion is the version's feed write: it carries the version's intent.
-        const done = await this.write(vault, async () => ({ Revision: s.manifest }), async (header, members) => {
-          const checkpoint = jsonHeader(await members());
+        let checkpoint = '', lost: unknown;
+        const done = await this.write<Response | null>(vault, async members => {
+          checkpoint = jsonHeader(await members());
+          return { Revision: s.manifest };
+        }, header => {
           s.asked = true;
           if (s.offset === size && s.counted) s.sealed = undefined; // the server confirmed every part
-          return this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': checkpoint, 'KyDrive-Vault-Intent': header });
+          return this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Checkpoint': checkpoint, 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; });
         });
         // The check that ends the write has passed: only what it found makes the answer a success or a refusal.
         this.landed(s);
         if (!s.saved) {
+          if (!done) throw unanswered(lost) ? new TypeError(NOT_SAVED) : lost;
           await response(done);
           throw new TypeError(NOT_THERE);
         }
@@ -1857,9 +1871,9 @@ export class VaultSession {
     });
   }
 
-  // endSession frees the room of a dead version's upload session. Nothing waits for its answer: the server
-  // may have ended the session already, or be about to with the completion it refuses, and one left over
-  // expires after a day.
+  // endSession frees the room of an upload session that nothing uses any more. Nothing depends on its
+  // answer: the server may have ended the session already, or be about to with the completion it refuses,
+  // and one left over expires after a day.
   private async endSession(url: string) {
     try { await this.request('DELETE', url); } catch (e) { if (e instanceof DeviceWiped) throw e; }
   }

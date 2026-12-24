@@ -148,7 +148,7 @@ export class FakeVault {
   // cancelAnswer is the server's answer to an intent cancel; null is no answer.
   cancelAnswer: string | null = 'cancelled';
   cancels: string[] = [];
-  // signed is the version each intent was made for: a cancelled one is refused under any intent.
+  // signed is the version or folder change each intent was made for: a cancelled one is refused under any intent.
   private signed = new Map<string, string>();
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
@@ -350,7 +350,7 @@ export class FakeVault {
         if (!this.confirmed) throw new Error('unconfirmed tree');
         const v = String(input.Vault), id = Date.now().toString(16).padStart(12, '0') + crypto.randomUUID().replaceAll('-', '').slice(0, 20);
         if (Object.keys(localStorage).some(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) throw new Error('An earlier change is still being checked. Try again shortly.');
-        if (input.Revision) this.signed.set(id, JSON.stringify(input.Revision));
+        this.signed.set(id, JSON.stringify(input.Revision ?? input.Op));
         return { id, key: `kydrive-vault-intent:${this.user}:${v}:${id}`, intent: JSON.stringify({ intent_id: id, vault: v }), header: toBase64(enc.encode(JSON.stringify({ id }))) };
       }
       // As the adapter (Session.CheckFeed): a genuine, fresh checkpoint of every epoch, the last one
