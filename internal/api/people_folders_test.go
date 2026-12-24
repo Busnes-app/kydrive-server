@@ -178,13 +178,37 @@ func TestLeavingAPeopleFolder(t *testing.T) {
 	}
 	c.call(c.mgrA, "POST", at+"/records", vaultJSON(signed), 409)
 
+	stale := c.folderName(c.head, "Old")
 	c.remove()
+	c.call(c.mgrA, "PUT", folder+"/name", vaultJSON(stale), 409)
+	for what, change := range map[string]func(*vault.FolderName){"another signer's": func(n *vault.FolderName) { n.Signer = "usr_upzed" }, "an item's": func(n *vault.FolderName) { n.File = other }} {
+		name := c.folderName(c.head, "Other")
+		change(&name)
+		name, err := name.Sign(c.mgrKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := serve(c.srv, c.mgrA.request("PUT", folder+"/name", vaultJSON(name))).Code; code != 400 {
+			t.Errorf("%s name: %d", what, code)
+		}
+	}
 	if f := c.folders(c.mgrA); len(f) != 1 || f[0].Due || f[0].Members != 1 {
 		t.Fatalf("after the key change: %+v", f)
 	}
 	c.put(c.mgrA, "usr_upmgr", c.mgrKey, other, 1, c.seal([]byte("two again")))
 	c.call(c.mgrA, "PUT", folder+"/name", vaultJSON(c.folderName(c.head, "Other")), 204)
 	c.want("who left, after the key change", c.ed, hidden)
+}
+
+// What was sealed for the old key and is still on its way ends with a new key, also if nobody left.
+func TestANewKeyEndsUploads(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	body := v.seal([]byte("one"))
+	u := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body))), 201)
+	v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
+	v.remove()
+	v.complete(v.mgrA, u.ID, 404)
 }
 
 // Two managers cannot both leave: the second one is the last.
@@ -213,6 +237,11 @@ func TestTheLastManagerStays(t *testing.T) {
 		t.Fatalf("%+v", f)
 	}
 	v.call(v.mgrA, "POST", folder+"/leave", nil, 200)
+	late, err := vault.People.Sign(raise("usr_upzed", vault.Editor), v.mgrKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.call(v.mgrA, "POST", "/api/vaults/"+v.head.Vault+"/records", vaultJSON(late), 404)
 	if f := v.folders(v.ed); len(f) != 1 || f[0].Managers != 1 {
 		t.Fatalf("%+v", f)
 	}
@@ -258,7 +287,10 @@ func TestPeopleFolderAfterAnErasure(t *testing.T) {
 	c := newPeopleVault(t)
 	id := c.head.Vault
 	folder := peopleFolders + "/" + id
+	body := c.seal([]byte("two"))
+	running := c.open(c.ed, c.revision("usr_upzed", c.edKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body))), 201)
 	c.erased("usr_upmgr")
+	c.complete(c.ed, running.ID, 404)
 	c.want("without a manager", c.ed, readable)
 	c.want("without a manager", c.ed, map[string]int{"relay read": 204, "relay write": 409})
 	if f := c.folders(c.ed); len(f) != 1 || !f[0].Due || f[0].Managers != 0 {
@@ -368,6 +400,36 @@ func TestRestoredPeopleFolderOpensForReading(t *testing.T) {
 	c.coded("key_change", c.ed, "POST", at+"/files/"+op.File+"/deletions", vaultJSON(map[string]any{"deletion": op, "checkpoint": c.cp}))
 	restore()
 	c.expect("restored again", c.ed, true)
+}
+
+// One member who is no manager opens it for everybody, but only for reading, and only until the next
+// restore. With a manager it is open again.
+func TestReadingOnlyUntilAManagerOpensThePeopleFolder(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	at := "/api/vaults/" + c.head.Vault
+	restore := func() {
+		execSQL(t, c.uploadVault, `UPDATE drive_vaults SET feed_restored=`+strconv.FormatInt(time.Now().UnixMilli()-1, 10))
+		time.Sleep(2 * time.Millisecond)
+		c.expect("restored", c.ed, true)
+		c.expect("restored", c.mgrA, true)
+	}
+	confirm := func(d *signer) {
+		c.call(d, "POST", at+"/feed/confirm", vaultJSON(map[string]any{"checkpoint": c.forwardFeed(d, 0)}), 204)
+	}
+	reading := maps.Clone(readable)
+	reading["relay read"], reading["relay write"], reading["checkpoint read"] = 204, 403, 404
+	restore()
+	confirm(c.ed)
+	for _, d := range []*signer{c.ed, c.mgrA} {
+		c.want("opened by an editor", d, reading)
+	}
+	other, body := uuid.NewString(), c.seal([]byte("two"))
+	c.open(c.mgrA, c.revision("usr_upmgr", c.mgrKey, other, 1, vault.Digest(body), int64(len(body))), 409)
+	restore()
+	confirm(c.mgrA)
+	c.expect("opened by the manager", c.ed, false)
+	c.put(c.ed, "usr_upzed", c.edKey, other, 1, body)
 }
 
 // A manager opens the folder again also while somebody's key is to be changed out of it.
@@ -526,8 +588,15 @@ func TestMakingAPeopleFolder(t *testing.T) {
 		t.Errorf("somebody unknown: %v %v", n, err)
 	}
 
-	// Self-hosted servers have none.
-	s := newUploadVault(t)
+	// Self-hosted servers have none, whatever the switch says.
+	_, sst, scfg := setupTestServer(t)
+	_ = sst.Close()
+	scfg.Database.PeopleFolders = true
+	if sst, err = store.Open(t.Context(), scfg.Database, scfg.Security.EncryptionKey); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sst.Close() })
+	s := newUploadVaultOn(t, sst, scfg)
 	single := found(vault.People)
 	single.Org, single.Signature = s.org, nil
 	if single, err = vault.People.Sign(single, s.mgrKey); err != nil {
