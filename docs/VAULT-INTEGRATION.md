@@ -416,7 +416,11 @@ it, all encrypted before anything leaves the browser.
 - **Limits:** an account can be in 256 encrypted folders and workspaces together. The first try to open a
   folder on a new device asks whether to go on, as for a workspace.
 - **After a restore:** any member can open it again for reading, if nothing that a member signed is
-  missing. Saving waits until a manager has opened it.
+  missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
+  backup may be in it again, and the server can't know. The confirmation names the list by the hash of
+  its signed head (`feed/confirm` with `members`) and is refused if that list has changed meanwhile.
+  Accepting lost files doesn't replace it. Without a manager the folder stays readable, and nobody can
+  save in it.
 
 ### Record caps
 

@@ -235,7 +235,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   receipts for at most 32 links of one feed epoch (`{log, receipts}`, the anchor first, 404 for
   an epoch past the feed's) and `POST .../feed/restart` (`{restart, checkpoint,
   feed_checkpoint}`, 204) takes a manager's restart; `POST .../feed/confirm` (`{checkpoint}`, 204)
-  lifts the restore fence (manager only; `ErrFeedRestored` answers 409), and `GET .../feed`
+  lifts the restore fence (manager only, in a people folder only with `members`, else for reading; `ErrFeedRestored` answers 409), and `GET .../feed`
   adds `restored` and `membership_restored`; while a multi-tenant server gives out no content, only
   managers get it (`TestRestoredFolderIsClosedOnAHostedServer`) (rollback spec, "the feed log";
   `TestVaultFeedRollbackAndRestart`). The restart handler passes the configured notice trust

@@ -122,8 +122,10 @@ Own drive schema and domain operations over the application's database and blob 
     account must name another first (`ErrLastManager`); the last person deletes the folder by leaving.
   - A deleted folder opens for nobody, its managers can take it back, its trash does not age, and
     `PurgePeopleFolders` removes it after the server's trash age.
-  - After a restore any member may confirm the file feed, for reading only (`feed_read`; again is no
-    new event); writing needs a manager. In a workspace's vault only a manager confirms it.
+  - After a restore any member may confirm the file feed, for reading only (`feed_read`), and a restart
+    opens no more than that. Writing waits for a manager who names the list of people they looked at
+    (`ConfirmVaultFeed` with `members`), as somebody who left after the backup is in it again
+    (`TestReadingOnlyUntilAManagerConfirmsThePeople`). In a workspace's vault only a manager confirms it.
 
 - Schema 31 adds immutable `drive_orgs.home_region`, `drive_cells`, and org aggregate tables `drive_search_index`/`drive_search_queue` (foreign keys to `drive_orgs`, classified as derived; unused since server search was removed, until a later schema version drops them). PostgreSQL upgrades version 30 transactionally. `ConfigureCells`, called only after the replica configuration check succeeds, replaces served cells atomically, resetting the org cursor/freshness only when the set changes; `orgAvailable` fences every credential and export when the org's cell is dropped. Staff is served everywhere but retains its listed storage home. Unknown foreign-cell orgs are skipped; known rows remain gated; changing an assigned home fails closed.
 - `ObjectPrefix` validates canonical org UUIDs and home slugs before selecting storage. `Keys` scope blob/cache/staging access before I/O.
