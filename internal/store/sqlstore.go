@@ -681,8 +681,12 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 				}
-				if d.KeepFiles {
-					if err = u.store.drive.DropOldWipes(ctx, tx, id); err != nil {
+				if status == "inactive" || d.KeepFiles {
+					old := drive.ForbiddenWipes
+					if d.KeepFiles {
+						old = drive.AllWipes
+					}
+					if err = u.store.drive.DropOldWipes(ctx, tx, id, old); err != nil {
 						return nil, err
 					}
 				}
@@ -801,6 +805,9 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		defer tx.Rollback()
+		if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ForbiddenWipes); err != nil {
+			return err
+		}
 		q, args := `DELETE FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`, []any{id}
 		if revision != 0 {
 			q, args = q+" AND directory_rev "+newerThan(false)+" ?", append(args, revision)
@@ -845,6 +852,9 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 		case have != org:
 			return ErrOtherOrg
 		default:
+			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
 				return err
 			}
