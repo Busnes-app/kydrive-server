@@ -121,8 +121,7 @@ func vaultDocumentSignerChecked(ctx context.Context, q queryer, user string, doc
 		return nil, "", vault.ErrConflict
 	}
 	if pre != nil && pre.checkpointVerified {
-		age := clock().Sub(time.UnixMilli(cp.IssuedMS))
-		if witness == nil || cp.Head != head || age < 0 || age >= vault.MaxCheckpointAge {
+		if witness == nil || cp.Head != head || cp.CheckAge(clock()) != nil {
 			return nil, "", vault.ErrConflict
 		}
 	} else if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil {

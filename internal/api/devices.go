@@ -339,13 +339,19 @@ func (s *Server) driveSetDevicePolicy(w http.ResponseWriter, r *http.Request) {
 
 // deviceUser authenticates a device token. A revoked one is told whether to wipe (or
 // device_wipe_pending while a queued wipe awaits step-up confirmation); every other failure
-// is a plain 401. Dedicated installer administrators never hold one.
+// is a plain 401. Dedicated installer administrators never hold one. A request dated out of range
+// is device_clock whatever its token is, so a device that is to wipe learns it only once its clock
+// is within deviceSkew.
 func (s *Server) deviceUser(w http.ResponseWriter, r *http.Request, token string) (*store.User, bool) {
 	user, _, ok := s.devicePrincipal(w, r, token)
 	return user, ok
 }
 
 func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string) (drive.DevicePrincipal, bool) {
+	if s.deviceClockOff(r) {
+		s.writeJSON(w, 401, map[string]string{"error": "device_clock"})
+		return drive.DevicePrincipal{}, false
+	}
 	p, err := s.store.Drive().DeviceAuth(r.Context(), token, func(device string, key *drive.DeviceKey) error {
 		return s.verifyDeviceRequest(r, device, key)
 	})

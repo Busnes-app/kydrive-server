@@ -3,7 +3,6 @@ package vaultclient
 import (
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
@@ -44,8 +43,12 @@ func (b *Session) ConfirmReplay(in HistoryInput, server vault.Head) ([]Replay, e
 	}
 	witness, err := vault.ParsePublicKey(in.WitnessKey)
 	cp := in.Checkpoint
-	if err != nil || cp.RestoredMS == 0 || vault.VerifyCheckpoint(witness, cp, cp.Head, time.Now()) != nil || !verified.holds(cp.Head) {
-		return nil, errors.New("The vault witness checkpoint did not verify")
+	if err != nil || cp.RestoredMS == 0 || !verified.holds(cp.Head) {
+		return nil, errCheckpoint
+	}
+	dated := b.verifyCheckpoint(witness, cp, cp.Head)
+	if dated != nil && !errors.Is(dated, ErrClock) {
+		return nil, dated
 	}
 	if m, ok := verified.records[len(verified.records)-1].State.Member(b.user); !ok || m.Role != vault.Manager {
 		return nil, errors.New("Only a vault manager can confirm a restored head")
@@ -78,6 +81,9 @@ func (b *Session) ConfirmReplay(in HistoryInput, server vault.Head) ([]Replay, e
 				}
 			}
 		}
+	}
+	if dated != nil {
+		return nil, dated
 	}
 	return out, nil
 }
