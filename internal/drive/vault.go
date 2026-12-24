@@ -162,7 +162,7 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 		if err != nil {
 			return err
 		}
-		if err = vault.VerifyRecord(before, record, signer); err != nil {
+		if err = vault.Workspace.Verify(before, record, signer); err != nil {
 			return err
 		}
 		if before != nil {

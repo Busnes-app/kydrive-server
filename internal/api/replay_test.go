@@ -94,7 +94,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 		return out.Bytes()
 	}
 	sign := func(r vault.Record, key *hybridsig.PrivateKey) vault.Record {
-		signed, err := r.Sign(key)
+		signed, err := vault.Workspace.Sign(r, key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -350,7 +350,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 	f.do(mgr, "PUT", "/api/vault-keys", mgrKey.PublicKey(), 204)
 	f.do(late, "PUT", "/api/vault-keys", lateKey.PublicKey(), 204)
 
-	create := must(mgrSession.CreateVault())
+	create := must(mgrSession.CreateVault(vault.Workspace))
 	d := st.Drive()
 	snapshot := must(d.CommitVaultRecord(t.Context(), manager, create))
 	records := []vault.Record{create}
@@ -380,7 +380,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 		r.State.NameIndex = wrap(next.Recipient(), index)
 		r.State.Members = slices.Clone(r.State.Members)
 		r.State.Members[0].Wrap = wrap(mgrRecipient, []byte(next.String()))
-		r = must(r.Sign(signing))
+		r = must(vault.Workspace.Sign(r, signing))
 		must(d.CommitVaultRecord(t.Context(), manager, r))
 		records = append(records, r)
 		generationKey = next
@@ -390,7 +390,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 	lateRecipient := must(age.ParseHybridRecipient(lateKey.PublicKey().Recipient))
 	add.State.Members = append(slices.Clone(add.State.Members), vault.Member{User: member, Role: vault.Editor,
 		Fingerprint: lateKey.PublicKey().Fingerprint(), Wrap: wrap(lateRecipient, []byte(generationKey.String()))})
-	add = must(add.Sign(signing))
+	add = must(vault.Workspace.Sign(add, signing))
 	latest := must(d.CommitVaultRecord(t.Context(), manager, add))
 	records = append(records, add)
 	for chunk := range slices.Chunk(records, vault.MaxReceipts) {
@@ -490,7 +490,7 @@ func TestVaultReplayErasedRekey(t *testing.T) {
 	era := must(vaultclient.ReplaceIdentity(register.Record, authority, old))
 	f.do(member, "POST", "/api/vault-recovery", era, 204)
 
-	create := must(session.CreateVault())
+	create := must(session.CreateVault(vault.Workspace))
 	path := "/api/vaults/" + create.Vault
 	f.do(mgr, "POST", path+"/records", create, 200)
 	owner := pin(manager, mgrKey.PublicKey())

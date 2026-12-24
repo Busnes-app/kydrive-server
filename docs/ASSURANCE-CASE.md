@@ -263,7 +263,11 @@ accepts KyDrive and the witness rolling back together, and the web vault, whose 
 serves, cannot defend against KyDrive at all. The tree and its file versions are a witnessed feed log too: devices
 pin its head and refuse a feed older than the pin or the witness, and a restore that lost
 feed entries reopens only on a manager's signed restart (`internal/vault/feed.go`,
-`pkg/vaultclient/feed.go`). Native pin adoption, for membership and the feed, is an open
+`pkg/vaultclient/feed.go`). A browser may store the feed it verified, sealed with the account's own
+key: a later check then takes the signatures as verified and everything else as before, and shows
+nothing without the witness's current checkpoint (`pkg/vaultclient/stored.go`). Until that browser
+reads the whole feed again it does not notice that the server changed an entry it already holds;
+what it shows stays what it verified. Native pin adoption, for membership and the feed, is an open
 release gate (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`). Signed revision manifests bind the ciphertext digest and file revision
 to the exact vault head. A signed binding reserves fresh rooms and wraps each capability
 to its member and reserves the exact encrypted blob IDs. The staging gateway verifies

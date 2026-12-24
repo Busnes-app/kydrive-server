@@ -136,7 +136,16 @@ func (b *Session) Head() (Head, bool) {
 
 func (b *Session) Close() { b.active = nil }
 
-func (b *Session) CreateVault() (vault.Record, error) {
+// Kind is what the open vault is for, as its founder signed it, or "" with none open.
+func (b *Session) Kind() vault.Kind {
+	if b.active == nil {
+		return ""
+	}
+	return b.active.kind
+}
+
+// CreateVault makes the first record of a new vault of the kind, with this account as its founder.
+func (b *Session) CreateVault(kind vault.Kind) (vault.Record, error) {
 	if b.member == nil {
 		return vault.Record{}, errors.New("Unlock the vault key first")
 	}
@@ -161,7 +170,7 @@ func (b *Session) CreateVault() (vault.Record, error) {
 		State: vault.State{Generation: 1, Recipient: key.Recipient().String(), NameIndex: index,
 			Members: []vault.Member{{User: b.user, Fingerprint: b.publicKey().Fingerprint(), Role: vault.Manager, Wrap: wrapped}}},
 	}
-	return record.Sign(b.signing)
+	return kind.Sign(record, b.signing)
 }
 
 func encrypt(data []byte, recipient age.Recipient) ([]byte, error) {

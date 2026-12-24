@@ -63,7 +63,7 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 		must(device.OpenHistory(input(must(witness.Advance(ctx, head.Log, receipts)))))
 		return head
 	}
-	commit(must(device.CreateVault()))
+	commit(must(device.CreateVault(vault.Workspace)))
 	before := commit(must(device.ChangeMembership(vaultclient.MembershipChange{Action: "add",
 		Target: vaultclient.MemberPin{User: eve, Fingerprint: eveKey.PublicKey().Fingerprint()}, Key: eveKey.PublicKey()})))
 	if err := witness.Close(); err != nil {
@@ -186,7 +186,7 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	fork := records[2]
 	fork.State.NameIndex = append([]byte("another index "), fork.State.NameIndex...)
 	forked := batches[0]
-	forked.Records = []vault.Record{must(fork.Sign(signingKey(t, mgrKey)))}
+	forked.Records = []vault.Record{must(vault.Workspace.Sign(fork, signingKey(t, mgrKey)))}
 	forkHead := vault.Head{Log: removed.Log, Sequence: fork.Sequence, Hash: forked.Records[0].Link().Hash()}
 	forked.ConfirmHead = &forkHead
 	replay(mgr, forked, 409)
@@ -252,7 +252,7 @@ func TestVaultConfirmHeadBindsTargetAndManagerStages(t *testing.T) {
 		return head
 	}
 	// Seq 1: create (mgrA), Seq 2: add mgrB (manager), Seq 3: add eve (editor).
-	commit(must(sessA.CreateVault()))
+	commit(must(sessA.CreateVault(vault.Workspace)))
 	commit(must(sessA.ChangeMembership(vaultclient.MembershipChange{
 		Action: "add", Role: vault.Manager,
 		Target: vaultclient.MemberPin{User: mgrBUser, Fingerprint: mgrBKey.PublicKey().Fingerprint()}, Key: mgrBKey.PublicKey(),
@@ -440,7 +440,7 @@ func TestVaultReplayAfterKeyRotationAndCapsuleRestore(t *testing.T) {
 		}))
 		return head
 	}
-	commit(must(device.CreateVault()))
+	commit(must(device.CreateVault(vault.Workspace)))
 	before := commit(must(device.ChangeMembership(vaultclient.MembershipChange{
 		Action: "add", Target: vaultclient.MemberPin{User: eve, Fingerprint: eveKey.PublicKey().Fingerprint()}, Key: eveKey.PublicKey(),
 	})))
@@ -549,7 +549,7 @@ func TestVaultLostWitnessNonManagerCannotStageOrDelete(t *testing.T) {
 		return head
 	}
 	// Seq 1: create (mgrA); Seq 2: add eve (editor); Seq 3: add mgrB (manager).
-	seq1 := commit(must(sessA.CreateVault()))
+	seq1 := commit(must(sessA.CreateVault(vault.Workspace)))
 	commit(must(sessA.ChangeMembership(vaultclient.MembershipChange{
 		Action: "add", Role: vault.Editor,
 		Target: vaultclient.MemberPin{User: eveUser, Fingerprint: eveKey.PublicKey().Fingerprint()}, Key: eveKey.PublicKey(),

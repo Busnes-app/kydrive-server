@@ -83,6 +83,7 @@ func (in HistoryInput) replacement(user, from, to string) []RecoveryRecord {
 }
 
 type verifiedHistory struct {
+	kind     vault.Kind // by the founder's signature
 	head     vault.Head
 	records  []vault.Record
 	keys     map[string]MemberKey       // by fingerprint, each pinned by a verified record
@@ -123,6 +124,8 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 	proofs := make(map[int64][]RecoveryRecord)
 	var before *vault.Record
 	recipients := make(map[string]bool)
+	var kind vault.Kind
+	known := make(map[string]bool)
 	pinned := make(map[string]MemberKey) // only keys matching a signed fingerprint, by fingerprint
 	for i := range in.Records {
 		record := &in.Records[i]
@@ -133,7 +136,13 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		}
 		signing, _ := in.key(record.Signer, pin.Fingerprint)
 		signer, err := hybridsig.ParsePublicKey(signing.Signing)
-		if err != nil || record.Org != b.org || record.Vault != in.Invite.Vault || vault.VerifyRecord(before, *record, signer) != nil {
+		if err != nil || record.Org != b.org || record.Vault != in.Invite.Vault {
+			return verifiedHistory{}, refusal
+		}
+		if before == nil {
+			kind = vault.KindOf(*record, signer)
+		}
+		if kind.Verify(before, *record, signer) != nil {
 			return verifiedHistory{}, refusal
 		}
 		if record.Change == "rekey" {
@@ -153,17 +162,22 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 			recipients[record.State.Recipient] = true
 		}
 		for _, m := range record.State.Members {
+			// Each record names every member again, so a person and their key are looked up once.
+			if known[m.User+" "+m.Fingerprint] {
+				continue
+			}
 			key, found := in.key(m.User, m.Fingerprint)
 			if !found || !vault.ValidRecipient(key.Recipient) {
 				return verifiedHistory{}, errors.New("A vault member fingerprint does not match the signed record")
 			}
 			pinned[m.Fingerprint] = key
+			known[m.User+" "+m.Fingerprint] = true
 		}
 		before = record
 	}
 	current := in.Records[len(in.Records)-1]
 	head := vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}
-	verified := verifiedHistory{head, in.Records, pinned, proofs}
+	verified := verifiedHistory{kind, head, in.Records, pinned, proofs}
 	if in.Pin == nil && len(in.Pins) == 0 && !in.FirstOpen {
 		return verifiedHistory{}, errors.New("Pass the vault head this device saw last, or FirstOpen if it never opened the vault")
 	}
@@ -235,7 +249,12 @@ type MembershipChange struct {
 	Target MemberPin
 	Key    MemberKey
 	Role   string
+	// Clicked is the fingerprint of the key shown beside the person the manager clicked on. In a
+	// people folder nobody gets in or a higher role without it.
+	Clicked string
 }
+
+var roleRank = map[string]int{vault.Reader: 1, vault.Editor: 2, vault.Manager: 3}
 
 func (b *Session) ChangeMembership(in MembershipChange) (vault.Record, error) {
 	if b.active == nil || !vault.ValidUserID(in.Target.User) || in.Target.User == b.user {
@@ -256,6 +275,16 @@ func (b *Session) ChangeMembership(in MembershipChange) (vault.Record, error) {
 	}
 	if (in.Action == "add" || in.Action == "role") && role != vault.Reader && role != vault.Editor && role != vault.Manager {
 		return vault.Record{}, errors.New("Choose reader, editor or manager")
+	}
+	if b.active.kind != vault.Workspace {
+		// A role is raised for the key the member has in the folder; add checks the key itself.
+		key := in.Target.Fingerprint
+		if in.Action == "role" {
+			key = current.Fingerprint
+		}
+		if (in.Action == "add" || in.Action == "role" && roleRank[role] > roleRank[current.Role]) && (in.Clicked == "" || in.Clicked != key) {
+			return vault.Record{}, errors.New("A manager must choose this person first")
+		}
 	}
 	switch in.Action {
 	case "add":
@@ -298,11 +327,11 @@ func (b *Session) ChangeMembership(in MembershipChange) (vault.Record, error) {
 	default:
 		return vault.Record{}, errors.New("Invalid vault membership operation")
 	}
-	signed, err := record.Sign(b.signing)
+	signed, err := b.active.kind.Sign(record, b.signing)
 	if err != nil {
 		return vault.Record{}, err
 	}
-	if err := vault.VerifyRecord(&before, signed, b.signing.Public()); err != nil {
+	if err := b.active.kind.Verify(&before, signed, b.signing.Public()); err != nil {
 		return vault.Record{}, errors.New("The proposed membership change did not verify")
 	}
 	return signed, nil

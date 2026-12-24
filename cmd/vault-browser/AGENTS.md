@@ -1,7 +1,8 @@
 # Vault browser WebAssembly
 
 ## Purpose
-Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`, `kyDriveVaultAsync`). Under D13's 29 Nov
+Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`, `kyDriveVaultAsync`,
+`kyDriveVaultFeed`). Under D13's 29 Nov
 amendment it also ships inside the main web app, which shows the persistent unverified-code
 notice. The separate-origin site in `deploy/vault-browser` stays staging-only (Q13). The
 actions are the contract in `docs/superpowers/specs/2026-12-04-workspace-vaults.md` (Browser
@@ -21,6 +22,8 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - Revision bytes go through `kyDriveVaultBytes` with `js.CopyBytesToGo`/`CopyBytesToJS`, never
   base64. Handles are small integers, at most `maxStreams`; an error, `End`, `closeVault` or
   `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
+- `createVault` takes `{ Kind }` and signs nothing without it; `vaultKind` answers the open
+  vault's kind as its founder signed it, for the page's rules about members.
 - `xwingGenerate` and `xwingOpen` are the keyring handoff's X-Wing adapter (`ky-ui` `keyring`): a fresh pair, and a packet opened with a seed, info and AAD. The seed stays in the page for one sign-in. `TestXWingForKeyringHandoff`.
 - `keepKey` seals the account's key from an earlier link's sealed key under the browser's new link,
   for a server that no longer knows the old one, only for the same account (`TestKeepKey`).
@@ -37,6 +40,11 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.
+- `kyDriveVaultFeed(vault, device, bytes or null)` (`stored_js.go`): null seals the feed the last
+  check left (`browser.kept`) for the page to store, bytes open one an earlier page stored as
+  `browser.kept`, unconfirmed, for the next `rollbackOpen` to continue (`vaultclient.SealFeed`,
+  `OpenFeed`). Refused while a check runs or without an open vault. The page decides when, and
+  where it is stored. `TestWebConformance` reloads the page between all steps this way.
 - Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
   json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
   run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every

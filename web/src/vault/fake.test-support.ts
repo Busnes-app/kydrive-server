@@ -93,6 +93,7 @@ export class FakeVault {
   links = new Map<string, { link: Record<string, unknown>; parts: Uint8Array[] }>();
   private nextHandle = 1;
   private opened: Rec[] = [];
+  kind = 'workspace'; // what the founder's signature says the vault is for
   private active?: { vault: string; members: Member[]; sequence: number };
 
   bridge: Bridge = {
@@ -112,6 +113,19 @@ export class FakeVault {
         return xor(all.slice(0, Math.max(0, all.length - 1)));
       }
       return xor(data);
+    },
+    // As the adapter: it seals the feed its last check left, and opens one of this vault, browser
+    // and member list.
+    history: (vault, device, sealed) => {
+      if (sealed === null) {
+        if (!this.kept || this.locked) throw new Error('The stored vault history cannot be used');
+        return xor(new TextEncoder().encode(JSON.stringify({ device, ...this.kept })));
+      }
+      let kept: { device?: string; vault?: string; sequence?: number; entries: FeedEntry[] };
+      try { kept = JSON.parse(new TextDecoder().decode(xor(sealed))) as typeof kept; } catch { kept = { entries: [] }; }
+      if (kept.device !== device || kept.vault !== vault || kept.sequence !== this.active?.sequence) throw new Error('The stored vault history cannot be used');
+      this.kept = { vault, sequence: kept.sequence, entries: kept.entries };
+      return new Uint8Array();
     },
   };
 
@@ -300,6 +314,7 @@ export class FakeVault {
       case 'closeVault': this.active = undefined; this.kept = null; return null;
       case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
+      case 'vaultKind': return this.kind;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
       case 'openVault': { const recs = this.pinned(action, input); this.opened = recs; this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }

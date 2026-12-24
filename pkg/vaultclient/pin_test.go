@@ -38,7 +38,7 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 
 	mgrID, memberID := mustIdentity(t), mustIdentity(t)
 	mgr := must(NewSession("mgr", org, mgrID))
-	create := must(mgr.CreateVault())
+	create := must(mgr.CreateVault(vault.Workspace))
 	keys := map[string]MemberKey{"mgr": mgrID.PublicKey(), "member": memberID.PublicKey()}
 	invite := Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}}
 	log := create.Link().Hash()
@@ -158,7 +158,7 @@ func TestPinAcceptsHonestWitnessRestore(t *testing.T) {
 	witness := must(vault.InitializeWitness(ctx, db, marker, witnessKey, publisher.Public()))
 	mgrID, memberID := mustIdentity(t), mustIdentity(t)
 	mgr := must(NewSession("mgr", org, mgrID))
-	create := must(mgr.CreateVault())
+	create := must(mgr.CreateVault(vault.Workspace))
 	log := create.Link().Hash()
 	keys := map[string]MemberKey{"mgr": mgrID.PublicKey(), "member": memberID.PublicKey()}
 	in := func(records []vault.Record, pin *vault.Head) HistoryInput {

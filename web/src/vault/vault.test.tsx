@@ -1844,6 +1844,16 @@ describe('vault client', () => {
     expect(last.state.members.map(m => m.user)).toEqual(['u1']);
   });
 
+  it('never adds anybody from the server\'s list to a folder that people share', async () => {
+    const { s, vault } = await readyVault();
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }];
+    fake.kind = 'people';
+    const before = fake.records.get(vault)!.length;
+    await expect(s.reconcile()).rejects.toThrow('only changed by hand');
+    expect(fake.records.get(vault)!.length).toBe(before);
+  });
+
   it('finishes a restore although the people of the workspace changed since the backup', async () => {
     const { s, vault } = await readyVault();
     fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
@@ -1902,13 +1912,16 @@ describe('vault client', () => {
 
   it('wraps the WebAssembly exports and their errors', async () => {
     const b = wrap({ kyDriveVault: (a, j) => a === 'bad' ? '{"error":"nope"}' : JSON.stringify({ value: JSON.parse(j) }), kyDriveVaultBytes: (_a, h) => h === 1 ? { bytes: Uint8Array.of(7) } : { error: 'closed' },
-      kyDriveVaultAsync: async (a, j, t) => a === 'bad' ? '{"error":"refused"}' : JSON.stringify({ value: await t.echo(j) }) });
+      kyDriveVaultAsync: async (a, j, t) => a === 'bad' ? '{"error":"refused"}' : JSON.stringify({ value: await t.echo(j) }),
+      kyDriveVaultFeed: (v, _d, sealed) => v === 'bad' ? { error: 'unusable' } : { bytes: sealed ?? Uint8Array.of(9) } });
     expect(b.call('echo', { x: 1 })).toEqual({ x: 1 });
     expect(() => b.call('bad')).toThrow('nope');
     expect(b.bytes('sealWrite', 1, new Uint8Array())).toEqual(Uint8Array.of(7));
     expect(() => b.bytes('sealWrite', 2, new Uint8Array())).toThrow('closed');
     await expect(b.wait('open', { x: 2 }, { echo: async j => j })).resolves.toBe('{"x":2}');
     await expect(b.wait('bad', null, {})).rejects.toThrow('refused');
+    expect(b.history('v', 'd', null)).toEqual(Uint8Array.of(9));
+    expect(() => b.history('bad', 'd', null)).toThrow('unusable');
   });
 });
 

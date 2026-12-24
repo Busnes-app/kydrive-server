@@ -108,7 +108,7 @@ type Reference struct {
 	cfg     Config
 	storage Storage
 	// Kept is the feed the last open verified, nil in a new Reference. A caller that holds it for
-	// the next open of the same account, in memory only, saves reading it again: over a
+	// the next open of the same account, in memory or sealed (vaultclient.SealFeed), saves reading it again: over a
 	// FeedContinuer that open reads only what came after it, and a refusal counts only from the whole
 	// feed. It is nil after a refusal, so the next open reads the whole feed, except Behind (another
 	// device just wrote): a caller asks again, and believes that only without Kept.

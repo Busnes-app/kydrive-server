@@ -155,7 +155,7 @@ func (v *uploadVault) call(d *signer, method, path string, body []byte, want int
 // commit signs record as the manager, commits it and advances the witness to it.
 func (v *uploadVault) commit(record vault.Record) {
 	v.t.Helper()
-	signed, err := record.Sign(v.mgrKey)
+	signed, err := vault.Workspace.Sign(record, v.mgrKey)
 	if err != nil {
 		v.t.Fatal(err)
 	}

@@ -20,6 +20,18 @@ Interface and behaviour changes, newest first.
   as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
   restore**, instead of one command for each.
+- **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
+  checked, sealed with a key only the account has, and at the next opening reads only what is new.
+  Nothing is shown from it alone: every opening still compares the whole of it with the witness's
+  signed answer of that moment, and a workspace that is refused is read again from the start. On a
+  50 Mbit/s line a workspace of 5,000 files opens again in 2 s and one of 10,000 files in 3 s. The first
+  opening in a browser, the first one after the members change, and the first one after some updates
+  read everything. The histories of all workspaces take 64 MB at most. Signing out deletes them.
+- **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
+  takes 0.14 s instead of 0.8 s.
+- **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
+  and `Session.Kind` says what the founder signed. KyDrive serves `Workspace` vaults only, so
+  nothing changes for people. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
 - **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their
@@ -93,9 +105,8 @@ Interface and behaviour changes, newest first.
   now asks only for what is new since its last check, starting with the last entry it verified.
   If the answer does not start with that entry, it reads the whole history once more, and only
   that counts. The page shows only what it verified itself; if the server changed something older,
-  the next opening, or another device, notices it. With 2,000 files on a 50 Mbit/s line a refresh
-  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s. Opening a workspace after
-  loading the page still reads all of it.
+  another device, or the next opening that reads everything, notices it. With 2,000 files on a 50 Mbit/s line a refresh
+  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s.
 - **Saving to an encrypted workspace takes about half as long.** The page asked for the same
   things several times in each check, one after another. It now asks once and asks for things
   that don't depend on each other together. A small file needs 28 rounds of requests instead of
