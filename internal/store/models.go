@@ -45,6 +45,9 @@ type DirectoryUser struct {
 	Paused bool
 	// KeepFiles, with Active false: linked devices are unlinked but not told to wipe.
 	KeepFiles bool
+	// Deleted, with Active false: the person is gone for good, so the row gives up its username
+	// (freeUsername).
+	Deleted bool
 	// KeepStatus: this update of an account says nothing about its access (Active and Paused are
 	// not read). Its status stays as the row has it, so an edit of a name never ends or lifts a
 	// pause, nor lifts a disablement, one that came in meanwhile included.

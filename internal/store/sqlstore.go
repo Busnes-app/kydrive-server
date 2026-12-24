@@ -385,6 +385,14 @@ func caseVariantTaken(ctx context.Context, q interface {
 	return nil
 }
 
+// freeUsername is the SET clause that takes the username off a row whose person KyIdentity deleted:
+// it can be given to somebody new, or to the same person with a new ID. No directory can give the name
+// that replaces it (directoryUsername), so nobody can hold it. label, SQL, becomes the display name if
+// there was none.
+func freeUsername(label string) string {
+	return `username = 'removed:' || id, display_name = CASE WHEN display_name = '' THEN ` + label + ` ELSE display_name END`
+}
+
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
 	return u.insertUser(ctx, u.store.db, user)
 }
@@ -680,6 +688,9 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					set, args = "status = CASE WHEN status = 'inactive' THEN status ELSE ? END", []any{status}
 				default:
 					set, args = "status = ?", []any{status}
+					if d.Deleted {
+						set += ", " + freeUsername(`username`)
+					}
 				}
 				set, args = set+", updated_at = ?", append(args, now)
 				if d.Revision != 0 {
@@ -915,7 +926,7 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+freeUsername(`'a removed account'`)+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
 				return err
 			}
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {

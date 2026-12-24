@@ -194,9 +194,9 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		_, err = k.store.Users().ApplyDirectoryUser(ctx, du)
 	case "user.deleted":
 		if multi {
-			// A multi-tenant KyIdentity means "disable": its files stay, and only an erasure
-			// (user.erased) removes the person.
-			_, err = k.store.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: existing.ID, Subject: user.ID, Active: false, Revision: revision, OrgID: org})
+			// The account is disabled: its files stay, and only an erasure (user.erased) removes
+			// the person. The username is free, as in KyIdentity.
+			_, err = k.store.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: existing.ID, Subject: user.ID, Active: false, Deleted: true, Revision: revision, OrgID: org})
 			break
 		}
 		err = k.store.Users().DeleteDirectoryUser(ctx, existing.ID, revision)
