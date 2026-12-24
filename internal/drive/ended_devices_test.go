@@ -318,24 +318,27 @@ func TestDisabledAfterItsLogoutWipes(t *testing.T) {
 func TestOtherRevocationsDoNotWipe(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	for name, end := range map[string]func(e *ended) error{
-		"second factor reset": func(e *ended) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") },
-		"signed out everywhere": func(e *ended) error {
+	for name, c := range map[string]struct {
+		end  func(e *ended) error
+		told func(e *ended, when, token string)
+	}{
+		"second factor reset": {func(e *ended) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") }, (*ended).unknown},
+		"signed out everywhere": {func(e *ended) error {
 			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: time.Now().Add(time.Minute)})
 			return err
-		},
+		}, func(e *ended, when, token string) { e.told(when, token, false) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := endedAccount(t)
 			laptop := e.link("desktop")
-			if err := end(e); err != nil {
+			if err := c.end(e); err != nil {
 				t.Fatal(err)
 			}
-			e.told(name, laptop, false)
+			c.told(e, name, laptop)
 			if err := drive.ExecSQL(ctx, e.d, `UPDATE users SET status='paused' WHERE id='ann'`); err != nil {
 				t.Fatal(err)
 			}
-			e.told(name+", then paused", laptop, false)
+			c.told(e, name+", then paused", laptop)
 		})
 	}
 }

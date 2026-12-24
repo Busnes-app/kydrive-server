@@ -860,7 +860,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					return nil, err
 				}
 				if d.KeepFiles {
-					err = u.store.drive.RevokeUserCredentials(ctx, tx, id)
+					err = u.store.drive.RequireSignInAgain(ctx, tx, id)
 				} else {
 					err = u.store.drive.EndUserAccess(ctx, tx, id, ending)
 				}
@@ -1121,10 +1121,10 @@ func (u *userStore) RevokeDirectoryCredentials(ctx context.Context, id string) e
 		if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 			return err
 		}
-		if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+		if err := u.store.drive.RequireSignInAgain(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions and credentials revoked", "", time.Now().UTC()); err != nil {
+		if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions, device links and service tokens ended", "", time.Now().UTC()); err != nil {
 			return err
 		}
 		return tx.Commit()

@@ -4,6 +4,11 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A two-step reset in KyIdentity only asks the person to sign in again.** Their guest and public links and
+  the links' contents stay; before, all were revoked. Linked computers and phones get the plain refusal of an
+  expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
+  before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
+  serve nothing until it is active again. Disabling or deleting an account still ends all of them.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
   database ended; a changed local password ends a link as before. It gets
