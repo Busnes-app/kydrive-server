@@ -27,7 +27,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - The feed log: `treeFeed` returns the current epoch's head, the epochs the feed holds and their
   logs plus the next one's, `treeFeedLog` names one epoch's log, `treeCheckFeed` takes a
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
-  restart into the given epoch. `treeList`, `treeChange` and `openBegin` refuse a
+  restart into the given epoch. `treeHolds` takes a manifest and tells
+  whether the tree has exactly that version, placed or not. `treeList`, `treeHolds`,
+  `treeChange` and `openBegin` refuse a
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.

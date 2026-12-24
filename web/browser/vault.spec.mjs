@@ -348,3 +348,40 @@ test('a reload while an upload is still saving asks first', async ({ browser }, 
   expect(asked).toEqual(['beforeunload']);
   await context.close();
 });
+
+test('a connection lost while a file is being saved does not save it twice', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
+  test.setTimeout(180000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab = await unlockedTab(context);
+  let lost = false, step = null;
+  await tab.route('**/api/**', async route => {
+    if (lost) return route.abort('connectionfailed');
+    const request = route.request();
+    if (!step || request.method() !== 'POST' || !step.test(request.url())) return route.fallback();
+    // The server takes it, and its answer never comes.
+    step = null;
+    await route.fetch();
+    lost = true;
+    await route.abort('connectionfailed');
+  });
+  const suffix = randomBytes(3).toString('hex'), files = [];
+  for (const [at, retry] of [[/\/complete$/, false], [/\/items\//, false], [/\/items\//, true]]) {
+    const name = `lost-${files.length}-${suffix}.bin`;
+    files.push(name);
+    step = at;
+    await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
+    await expect(tab.getByText('This file may already be saved. Checking again…')).toBeVisible({ timeout: 30000 });
+    if (retry) await expect(tab.getByText(/^This file may already be saved, but the connection was lost/)).toBeVisible({ timeout: 60000 });
+    lost = false;
+    if (retry) await tab.getByRole('button', { name: 'Retry' }).click();
+    await expect(tab.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 40000 });
+  }
+  await tab.unroute('**/api/**');
+  await tab.getByRole('button', { name: 'Refresh' }).click();
+  for (const name of files) await expect(tab.getByRole('button', { name, exact: true })).toHaveCount(1);
+  await expect(tab.locator('.drive-table button.drive-file-name', { hasText: suffix })).toHaveCount(files.length);
+  await context.close();
+});

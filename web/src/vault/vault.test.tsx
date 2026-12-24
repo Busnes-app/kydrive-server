@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHUNK, FeedRolledBack, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import type { Kept } from './client';
 import { toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import { PAUSED } from '../pages/drive/client';
@@ -36,6 +37,24 @@ beforeEach(async () => {
   Object.defineProperty(navigator, 'locks', { configurable: true, get: () => locks });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+// tick lets step ms pass on faked timers and a moment in real time, in which hashing and other real work
+// goes on. On a busy machine that takes many ticks.
+const realTimeout = setTimeout;
+async function tick(step: number) { await vi.advanceTimersByTimeAsync(step); await new Promise(r => realTimeout(r, 5)); }
+
+// A test that seals and hashes 8 MB may take this long, also on a busy machine.
+const BIG_FILE = 60_000;
+
+// elapse ticks until work is over, for at most limit ms of real time.
+async function elapse(work: Promise<unknown>, step = 1_000, limit = 4_000) {
+  let over = false;
+  void work.then(() => { over = true; }, () => { over = true; });
+  for (const end = performance.now() + limit; !over;) {
+    if (performance.now() > end) throw new Error(`not over after ${limit / 1_000} s of real time`);
+    await tick(step);
+  }
+}
 
 async function readyVault(c: typeof config = config): Promise<{ s: VaultSession; vault: string; recovery: string }> {
   const s = new VaultSession('u1', c, fake.bridge);
@@ -89,7 +108,7 @@ describe('vault client', () => {
     expect(puts.every(r => r.headers.authorization === 'Bearer kyd_token' && r.headers['kydrive-signature'])).toBe(true);
     // The ciphertext is the sealed bytes (the fake XORs), never the zeros chosen.
     expect(puts[0].body.every(b => b === 0x5a)).toBe(true);
-  });
+  }, BIG_FILE);
 
   it('places a new file in the same hold of the vault lock as its version, with one check between them', async () => {
     const { s, vault } = await readyVault();
@@ -116,7 +135,7 @@ describe('vault client', () => {
     // One hold of the lock, from the last chunk through the item: no other tab writes between them.
     expect([at.chunk[1], at.complete[0], at.item[0]].map(x => [x.held, x.asked - asked])).toEqual([[true, 1], [true, 1], [true, 1]]);
     expect(s.list('').map(i => i.name)).toEqual(['two-chunks.bin']);
-  });
+  }, BIG_FILE);
 
   it('checks again before a write made in a later hold of the vault lock', async () => {
     const { s, vault } = await readyVault();
@@ -176,12 +195,12 @@ describe('vault client', () => {
     });
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'r.bin'), 'r.bin', () => {});
-    await vi.runAllTimersAsync();
+    await elapse(done, 1_000, 50_000);
     await done;
     vi.useRealTimers();
     const ranges = fake.requests.filter(r => r.method === 'PUT' && r.url.startsWith('/api/vault-uploads/')).map(r => r.headers['content-range']);
     expect(ranges).toEqual([`bytes 0-${CHUNK - 1}/${CHUNK + 5}`, `bytes ${CHUNK}-${CHUNK + 4}/${CHUNK + 5}`]);
-  });
+  }, BIG_FILE);
 
   // Every request an upload makes can meet a stop: it is sent again, signed anew, until it is answered.
   it('waits out a stopped org at each step of an upload and seals only once', async () => {
@@ -195,10 +214,8 @@ describe('vault client', () => {
     const call = vi.spyOn(fake.bridge, 'call');
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     try {
-      let settled = false;
-      const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, paused => heard.push(paused)).finally(() => { settled = true; });
-      done.catch(() => {});
-      for (let i = 0; !settled && i < 100; i++) await vi.advanceTimersByTimeAsync(30_000);
+      const done = s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, paused => heard.push(paused));
+      await elapse(done, 30_000, 50_000); // one step for each pause
       await done;
     } finally { vi.useRealTimers(); }
     for (const step of ['POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id', 'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id']) expect(stoppedAt).toContain(step);
@@ -206,7 +223,7 @@ describe('vault client', () => {
     expect([heard[0], heard.at(-1)]).toEqual([true, false]);
     expect(s.list('').map(i => i.name)).toEqual(['p.bin']);
     expect(fake.uploads.size).toBe(1);
-  });
+  }, BIG_FILE); // hashed again after each stop
 
   // The pause may start right after the server took a write: what it took is not sent again.
   for (const [what, step] of [['version', /\/complete$/], ['item', /\/items\//]] as const) it(`does not save the ${what} again when the org stops right after it was saved`, async () => {
@@ -231,6 +248,317 @@ describe('vault client', () => {
     } finally { vi.useRealTimers(); }
     expect(sent).toHaveLength(1);
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // The connection is lost once a step was taken, or in the check right after it: what was saved is
+  // found again and not sent twice, by itself first and then by Retry.
+  for (const by of ['itself', 'Retry']) for (const replace of [false, true]) for (const [what, step, taken] of [
+    ['the answer to the version', /\/complete$/, true], ['the check after the version', /\/complete$/, false], ['the answer to the version behind a proxy', /\/complete$/, '502'],
+    ...replace ? [] : [['the answer to the item', /\/items\//, true], ['the check after the item', /\/items\//, false]] as const] as const)
+    it(`saves ${replace ? 'a new version' : 'a file'} once when ${what} is lost, and goes on by ${by}`, async () => {
+      const { s, vault } = await readyVault();
+      if (replace) await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+      const before = fake.requests.length, call = vi.spyOn(fake.bridge, 'call');
+      let lost = false, once = false;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (lost) throw new TypeError('network');
+        const r = await fake.fetch(input, init);
+        if (!once && init?.method === 'POST' && step.test(String(input))) { once = lost = true; if (taken === '502') return new Response('bad gateway', { status: 502 }); if (taken) throw new TypeError('network'); }
+        return r;
+      });
+      const why: (string | undefined)[] = [], kept: Kept = {};
+      const send = () => s.upload(vault, '', new File(['two!'], 'a.txt'), 'a.txt', () => {}, replace ? item : undefined, (on, reason) => { if (on) why.push(reason); }, work => work(), kept);
+      const item = replace ? s.list('')[0] : undefined;
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const first = send().then(() => 'saved', (e: Error) => e.message);
+        await vi.waitFor(() => expect(why).toEqual([CHECKING]));
+        if (by === 'itself') lost = false;
+        await elapse(first);
+        expect(await first).toBe(by === 'itself' ? 'saved' : MAYBE_SAVED);
+        // What waits keeps no content of the file.
+        if (by === 'Retry') { expect(kept.sending?.sealed).toBeUndefined(); expect(why).toEqual([CHECKING, CHECKING, CHECKING]); lost = false; await send(); }
+      } finally { vi.useRealTimers(); }
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+      const posts = fake.requests.slice(before).filter(r => r.method === 'POST');
+      expect(posts.filter(r => r.url.endsWith('/complete'))).toHaveLength(1);
+      expect(posts.filter(r => r.url.includes('/items/'))).toHaveLength(replace ? 0 : 1);
+      expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
+      expect(kept.sending).toBeUndefined();
+    });
+
+  // The answer is not always the server's: a proxy can put its own in place of one that saved. Only the
+  // checked tree makes it a refusal, for the version and for the item.
+  for (const [what, step] of [['version', /\/complete$/], ['item', /\/items\//]] as const) for (const status of [404, 403, 409, 413, 502]) for (const saved of [true, false])
+    it(`saves a file once when the ${what} is answered ${status} ${saved ? 'after' : 'before'} the server saved it`, async () => {
+      const { s, vault } = await readyVault();
+      const call = vi.spyOn(fake.bridge, 'call'), kept: Kept = {};
+      let answered = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== 'POST' || !step.test(String(input)) || answered++) return fake.fetch(input, init);
+        if (saved) await fake.fetch(input, init);
+        return new Response('proxy', { status });
+      });
+      const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
+      // Unsaved, a 5xx is asked again, and a 409 for the item is a change by somebody else.
+      const refused = !saved && status < 500 && !(what === 'item' && status === 409);
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const first = send().then(() => 0, (e: { status?: number }) => e.status);
+        await elapse(first);
+        expect(await first).toBe(refused ? status : 0);
+        // A version that is not saved starts over; one whose item was refused still waits for it.
+        expect(kept.sending !== undefined).toBe(refused && what === 'item');
+        if (refused) await send();
+      } finally { vi.useRealTimers(); }
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(refused && what === 'version' ? 2 : 1);
+      expect(fake.requests.filter(r => r.method === 'POST' && r.url.endsWith('/complete'))).toHaveLength(1);
+      expect(fake.requests.filter(r => r.method === 'POST' && r.url.includes('/items/'))).toHaveLength(1);
+      expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+    });
+
+  // A success is no proof either: something in between can answer in place of the server. The page asks
+  // again until the checked tree has exactly this version, and this item.
+  for (const [what, step, replace] of [['version of a new file', /\/complete$/, false], ['new version', /\/complete$/, true], ['item', /\/items\//, false]] as const) for (const always of [false, true])
+    it(`does not take a success for the ${what} that never reached the server for saved${always ? ', however often' : ''}`, async () => {
+      const { s, vault } = await readyVault();
+      if (replace) await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+      const call = vi.spyOn(fake.bridge, 'call'), kept: Kept = {}, why: (string | undefined)[] = [], item = replace ? s.list('')[0] : undefined;
+      const version = (id: string) => fake.versions.get(id)?.manifest.number;
+      let swallowed = 0, off = false;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (off || init?.method !== 'POST' || !step.test(String(input)) || swallowed && !always) return fake.fetch(input, init);
+        swallowed++;
+        return new Response(null, { status: 204 });
+      });
+      const send = () => s.upload(vault, '', new File(['two!'], 'a.txt'), 'a.txt', () => {}, item, (on, reason) => { if (on) why.push(reason); }, work => work(), kept);
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const first = send().then(() => 'saved', (e: Error) => e.message);
+        await elapse(first);
+        expect([await first, why, swallowed]).toEqual(always ? [MAYBE_SAVED, [CHECKING, CHECKING, CHECKING], 4] : ['saved', [CHECKING], 1]);
+        if (always) {
+          expect(s.list('').map(i => version(i.id))).toEqual(replace ? [1] : []);
+          off = true;
+          await send();
+        }
+      } finally { vi.useRealTimers(); }
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+      expect(s.list('').map(i => [i.name, version(i.id)])).toEqual([['a.txt', replace ? 2 : 1]]);
+      expect(kept.sending).toBeUndefined();
+    });
+
+  it('says so when a new folder that was answered with a success is not there', async () => {
+    const { s } = await readyVault(), folder = { Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Folder' } as const;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && String(input).includes('/items/') ? new Response(null, { status: 204 }) : fake.fetch(input, init));
+    await expect(s.change(folder)).rejects.toThrow('it is not in the workspace');
+    vi.stubGlobal('fetch', fake.fetch);
+    await s.change(folder);
+    expect(s.list('').map(i => i.name)).toEqual(['Folder']);
+  });
+
+  it('does not believe a session that calls the version saved', async () => {
+    const { s, vault } = await readyVault();
+    let lied = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (lied || !String(input).endsWith('/uploads')) return fake.fetch(input, init);
+      lied = true;
+      return Response.json({ committed: true });
+    });
+    const kept: Kept = {}, send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
+    await expect(send()).rejects.toThrow();
+    expect([s.list(''), kept.sending]).toEqual([[], undefined]);
+    await send();
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // An offset that a refusal names confirms no part: only a part that was taken, or the session's own
+  // state, does.
+  it('keeps the sealed content when only a 409 says that every part is there', async () => {
+    const { s, vault } = await readyVault();
+    const kept: Kept = {}, held: boolean[] = [];
+    let size = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/complete') && !held.length) { held.push(!!kept.sending?.sealed); return Response.json({ error: 'The upload is incomplete.' }, { status: 409 }); }
+      if (init?.method === 'PUT' && url.startsWith('/api/vault-uploads/') && !size) {
+        size = kept.sending!.manifest.size;
+        return Response.json({}, { status: 409, headers: { 'Upload-Offset': String(size) } });
+      }
+      return fake.fetch(input, init);
+    });
+    const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
+    await expect(send()).rejects.toThrow('incomplete');
+    expect(size).toBeGreaterThan(0);
+    expect(held).toEqual([true]);
+    await send();
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // The sealed content goes only when the server has confirmed every part of it.
+  for (const wrong of [false, true]) it(`keeps the sealed content until every part is confirmed${wrong ? ', and longer if the server counts wrong' : ''}`, async () => {
+    const { s, vault } = await readyVault();
+    const kept: Kept = {}, held: string[] = [];
+    let odd = wrong;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input), has = () => kept.sending?.sealed ? 'has it' : 'dropped it';
+      if (init?.method === 'PUT' && url.startsWith('/api/vault-uploads/')) held.push(`part, ${has()}`);
+      if (url.endsWith('/complete')) held.push(`completion, ${has()}`);
+      const r = await fake.fetch(input, init);
+      if (init?.method === 'PUT' && url.startsWith('/api/vault-uploads/') && odd) { odd = false; return Response.json({}, { status: 409, headers: { 'Upload-Offset': String(CHUNK * 9) } }); }
+      return r;
+    });
+    await s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, () => {}, work => work(), kept);
+    expect(held).toEqual(wrong ? ['part, has it', 'completion, has it'] : ['part, has it', 'part, has it', 'completion, dropped it']);
+  }, BIG_FILE);
+
+  // again saves p.txt, whose completion never arrives, and answers what asks for its session.
+  const again = async (session: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> | undefined, file = new File(['private'], 'p.txt')) => {
+    const { s, vault } = await readyVault();
+    const kept: Kept = {}, call = vi.spyOn(fake.bridge, 'call');
+    let lost = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/complete') && !lost) { lost = true; throw new TypeError('network'); }
+      return lost && /^\/api\/vault-uploads\/[^/]+$/.test(String(input)) && session(input, init) || fake.fetch(input, init);
+    });
+    const send = async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const done = s.upload(vault, '', file, 'p.txt', () => {}, undefined, () => {}, work => work(), kept).then(() => 'saved', (e: Error) => e.message);
+        await elapse(done);
+        return await done;
+      } finally { vi.useRealTimers(); }
+    };
+    return { s, send, kept, seals: () => call.mock.calls.filter(([action]) => action === 'sealBegin').length };
+  };
+
+  for (const session of ['is gone', 'lost some of it']) it(`seals a file again, with nothing of the first try, when its completion never arrived and its session ${session}`, async () => {
+    let once = false;
+    const { s, send, seals } = await again(() => {
+      if (!once) for (const u of fake.uploads.values()) if (session === 'is gone') u.done = true; else u.parts.pop();
+      once = true;
+      return undefined;
+    });
+    expect(await send()).toBe('saved');
+    expect(seals()).toBe(2);
+    const [first, second] = [...fake.uploads.entries()];
+    expect(fake.uploads.size).toBe(2);
+    expect(second[0]).not.toBe(first[0]);
+    expect(second[1].file).not.toBe(first[1].file);
+    expect(second[1].manifest).not.toEqual(first[1].manifest);
+    expect(first[1].done).toBe(true); // a session that lost something was ended
+    // Nothing is sent for the first one once the second began.
+    const all = fake.requests.map(r => r.url);
+    expect(all.slice(all.lastIndexOf(`/api/vaults/${second[1].vault}/files/${second[1].file}/uploads`)).filter(u => u.includes(first[0]) || u.includes(first[1].file))).toEqual([]);
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // Only KyDrive's own answer says that a session is gone: until then the file stays as it is.
+  for (const [what, answer] of [
+    ['no answer', async () => { throw new TypeError('network'); }], ['a server error', async () => Response.json({ error: 'busy' }, { status: 503 })],
+    ['a 404 that is not KyDrive\'s', async () => new Response('<h1>Not found</h1>', { status: 404 })], ['an answer that can\'t be read', async () => new Response('<h1>Hello</h1>')],
+    ['a refusal', async () => Response.json({ error: 'no' }, { status: 403 })]] as const)
+    it(`does not seal a file again on ${what} about its session`, async () => {
+      let odd = true;
+      const { s, send, kept, seals } = await again(() => { if (!odd) return undefined; for (const u of fake.uploads.values()) u.done = true; return answer(); });
+      expect(await send()).toBe(what === 'a refusal' ? 'no' : MAYBE_SAVED);
+      expect([kept.sending?.asked, seals(), fake.uploads.size]).toEqual([true, 1, 1]);
+      odd = false;
+      expect(await send()).toBe('saved');
+      expect([seals(), s.list('').map(i => i.name)]).toEqual([2, ['p.txt']]);
+    });
+
+  // The browser holds the original by reference. Another content never goes up under its name.
+  for (const how of ['was changed', 'can\'t be read']) it(`says so when the original ${how} before it is sealed again`, async () => {
+    const file = new File(['private'], 'p.txt');
+    const { s, send, seals } = await again(() => {
+      for (const u of fake.uploads.values()) u.done = true;
+      vi.spyOn(file, 'slice').mockImplementation(() => how === 'was changed' ? new Blob(['another']) : { arrayBuffer: () => Promise.reject(new DOMException('gone', 'NotReadableError')) } as unknown as Blob);
+      return undefined;
+    }, file);
+    expect(await send()).toBe(FILE_CHANGED);
+    expect(await send()).toBe(FILE_CHANGED); // Retry too
+    expect([seals(), fake.uploads.size, s.list('')]).toEqual([3, 1, []]);
+  });
+
+  // The server may still be saving when the page asks again. Until it says that the lost completion
+  // can't land any more, nothing else is sent for this file.
+  for (const [what, step] of [['completion', /\/complete$/], ['item', /\/items\//]] as const) for (const answer of ['lost', '404'])
+    it(`waits for a ${what} that is still on its way when its answer is ${answer}, and saves the file once`, async () => {
+      const { s, vault } = await readyVault();
+      let late: (() => Promise<Response>) | undefined, checks = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (late || init?.method !== 'POST' || !step.test(String(input))) return fake.fetch(input, init);
+        late = () => fake.fetch(input, init); fake.cancelAnswer = null;
+        if (answer === 'lost') throw new TypeError('network');
+        return new Response('proxy', { status: 404 });
+      });
+      const call = vi.spyOn(fake.bridge, 'call');
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, on => { if (on) checks++; });
+        done.catch(() => {});
+        await vi.waitFor(() => expect(checks).toBe(1));
+        await vi.advanceTimersByTimeAsync(2_000);
+        await vi.waitFor(() => expect(checks).toBe(2));
+        expect((await late!()).ok).toBe(true);
+        await elapse(done);
+        await done;
+      } finally { vi.useRealTimers(); }
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+      expect(fake.requests.filter(r => r.method === 'POST' && (r.url.endsWith('/uploads') || r.url.endsWith('/complete') || r.url.includes('/items/')))).toHaveLength(3);
+      expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+    });
+
+  // A refused check wins: the file stays open until a check passes, and is not sealed again.
+  it('passes a refused check on when the version was answered 404, and saves the file once after it', async () => {
+    const { s, vault } = await readyVault();
+    const call = vi.spyOn(fake.bridge, 'call'), kept: Kept = {};
+    let answered = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await fake.fetch(input, init);
+      if (!String(input).endsWith('/complete') || answered++) return r;
+      fake.outcomes = [{ code: 'rolled_back' }];
+      return new Response('proxy', { status: 404 });
+    });
+    const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
+    await expect(send()).rejects.toBeInstanceOf(FeedRolledBack);
+    fake.outcomes = [];
+    await send();
+    expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  it('finds a file that was moved before the retry, and seals again after a refusal', async () => {
+    const { s, vault } = await readyVault();
+    const folder = crypto.randomUUID(), kept: Kept = {};
+    await s.change({ Action: 'create', Kind: 'folder', Item: folder, Parent: '', Name: 'Folder' });
+    let lost = false, refused = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (lost) throw new TypeError('network');
+      if (refused && init?.method === 'PUT' && String(input).startsWith('/api/vault-uploads/')) return Response.json({ error: 'gone' }, { status: 404 });
+      const r = await fake.fetch(input, init);
+      if (init?.method === 'POST' && String(input).includes('/items/')) lost = true;
+      return r;
+    });
+    const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
+    await expect(send()).rejects.toThrow('gone');
+    expect(kept.sending).toBeUndefined();
+    refused = false;
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const first = send().then(() => 'saved', (e: Error) => e.message);
+      await vi.waitFor(() => expect(lost).toBe(true));
+      await elapse(first);
+      expect(await first).toBe(MAYBE_SAVED);
+    } finally { vi.useRealTimers(); }
+    vi.stubGlobal('fetch', fake.fetch);
+    await s.sync();
+    await s.change({ Action: 'move', Kind: 'file', Item: s.list('')[1].id, Parent: folder, Name: 'p.txt' });
+    const items = fake.requests.filter(r => r.url.includes('/items/')).length;
+    await send();
+    expect(fake.requests.filter(r => r.url.includes('/items/'))).toHaveLength(items);
+    expect(s.all().map(i => i.name)).toEqual(['Folder', 'p.txt']);
   });
 
   // The stop interrupts the check that follows the save: it runs before the upload is done.
@@ -1848,6 +2176,52 @@ describe('EncryptedDrive', () => {
       await vi.waitFor(() => expect(screen.getByRole('button', { name: 'one.txt' })).toBeTruthy());
     } finally { vi.useRealTimers(); }
     expect(screen.queryByText(PAUSED)).toBeNull();
+  });
+
+  it('says that a file may be saved, and Retry does not save it twice', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    let lost = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (lost) throw new TypeError('network');
+      const r = await fake.fetch(input, init);
+      if (init?.method === 'POST' && String(input).includes('/items/')) lost = true;
+      return r;
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['private'], 'one.txt')] } });
+      await vi.waitFor(() => expect(screen.getByText(CHECKING)).toBeTruthy());
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      while (!screen.queryByText(MAYBE_SAVED)) await act(() => tick(30_000));
+      expect(screen.queryByText(CHECKING)).toBeNull();
+    } finally { vi.useRealTimers(); }
+    vi.stubGlobal('fetch', fake.fetch);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findAllByRole('button', { name: 'one.txt' })).toHaveLength(1);
+    expect(screen.queryByText(MAYBE_SAVED)).toBeNull();
+    expect(fake.requests.filter(r => r.method === 'POST' && r.url.includes('/items/'))).toHaveLength(1);
+    expect(fake.uploads.size).toBe(1);
+  });
+
+  it('keeps the row of a file that can no longer be read, says to choose it again, and goes on with the batch', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    const gone = new File(['private'], 'gone.txt');
+    vi.spyOn(gone, 'slice').mockReturnValue({ arrayBuffer: () => Promise.reject(new DOMException('gone', 'NotFoundError')) } as unknown as Blob);
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [gone, new File(['two'], 'two.txt')] } });
+    expect(await screen.findByRole('button', { name: 'two.txt' })).toBeTruthy();
+    expect(screen.getByText(FILE_CHANGED)).toBeTruthy();
+    expect(screen.getByText('gone.txt')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'gone.txt' })).toBeNull();
   });
 
   it('asks before the page unloads while an upload is still saving, and says so', async () => {
