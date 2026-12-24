@@ -345,6 +345,12 @@ Somebody who was removed from the folder after the backup, but still has access 
 the restored list too. They get what they could already read at the time of the backup, and nothing
 newer. This ends when the later records are back, or when the folder has been opened and they are removed again.
 
+**A workspace whose encrypted folder isn't in the backup** is refused in every browser that has shown the folder
+before: "This isn't the encrypted folder this browser knows". Find out first whether a later backup has it.
+If it is really lost, a manager starts a new one there by typing the workspace's name. The other members
+then clear this site's data in their browsers and sign in again; on a self-hosted server they need
+their recovery key for that.
+
 ## Finding and bringing back missing file content
 
 `kydrive-server missing-files` looks up the content of everything the database names: file

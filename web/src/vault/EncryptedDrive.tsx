@@ -15,12 +15,13 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, lockVaultSession, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, knownVault, lockVaultSession, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
 import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
 import { secureFetch } from '../api';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
+import { OtherVault } from './OtherVault';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession } from './client';
 
@@ -90,6 +91,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   // refused: the account's record refused this device in an existing workspace; the user may
   // re-check the device (KyIdentity #473 §7.5).
   const [refused, setRefused] = useState<SeenRefused | null>(null);
+  // other: the server shows another vault than this browser knows in the workspace, or none.
+  const [other, setOther] = useState<OtherVaultShown | null>(null);
   // offer: the notice-bound restart a manager may accept ('none': no restore was announced);
   // discard: the discard restart awaiting the typed workspace name; ack: a restart this device
   // must acknowledge before it opens.
@@ -176,6 +179,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       else if (e instanceof FeedRolledBack) setRolled(e);
       else if (e instanceof SignInAgain) setSignIn(true);
       else if (e instanceof AckRequired) setAck(e);
+      else if (e instanceof OtherVaultShown) setOther(e);
       else if (e instanceof SeenRefused && shown.current.vault) setRefused(e);
       else setMessage((e as Error).message);
       return;
@@ -186,7 +190,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
       setNewFolder(null); setEdit(null); setSharing(null); setPin(null);
-      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setNotice('');
+      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setOther(null); setNotice('');
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
       return;
@@ -221,6 +225,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     const { workspace: id, vault } = shown.current;
     if (!vault) {
       setPhase('opening');
+      s.expectKnown(id, '');
       let made = binding.get(id);
       if (!made) { made = serial(() => s.createWorkspaceVault(id)); binding.set(id, made); }
       try { await made; } catch (e) { binding.delete(id); if (e instanceof HttpError && e.status === 409) { onPlaintext(); return; } throw e; }
@@ -229,7 +234,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     }
     setPhase('opening');
     const left = await serial(async () => {
-      s.expectMade(id, vault);
+      s.expectVault(id, vault);
       await s.open(vault);
       const w = workspace.kind === 'shared' ? await s.reconcile(again) : { waiting: [], undecided: [] };
       await s.loadTree();
@@ -245,8 +250,12 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
-    if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setUploads([]);
+    if (!workspace.vault && workspace.role !== 'manager') {
+      if (knownVault(user, workspace.id) !== null) setOther(new OtherVaultShown(''));
+      setPhase('needs-manager');
+      return;
+    }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
       if (!live) return;
@@ -306,6 +315,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     setBusy(true); setMessage('');
     try { await action(); } catch (e) { fail(e); } finally { setBusy(false); }
   }
+  // The list of workspaces may be older than what another tab kept: it is read once more.
+  useEffect(() => { if (other) onBound(); }, [other]);
   // A manager facing older files sees Accept the restored copy only with an operator notice the
   // device accepts (rollback spec §5.1).
   useEffect(() => {
@@ -319,10 +330,23 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   const accept = (o: RestoreOffer) => session && run(async () => {
     await serial(() => session.acceptRestart(o)); setRolled(null); setOffer(null); setDiscard(null); await open(session);
   });
+  // replace opens what the server shows in place of the vault this browser knows, after the manager
+  // typed the workspace's name.
+  const replace = () => session && run(async () => {
+    const { workspace: id, vault } = shown.current;
+    binding.delete(id);
+    session.giveVault(id, vault ?? ''); setOther(null); await open(session);
+  });
   const acceptRestored = async (o: RestoreOffer) => {
     if (o.notice && await confirm({ title: 'Accept the restored copy?', confirm: 'Accept the restored copy', danger: true, body: <>
       <p>Your administrator announced this restore from a backup. Everyone will see this copy, and {range(o)} are lost for everyone.</p>
       <p>The backup was checked at {new Date(o.notice.checkpoint.issued_ms).toLocaleString()}. Restore ID: <code>{o.notice.restore_id}</code></p></> })) void accept(o);
+  };
+  // start is Open or Start on the question before a first opening.
+  const start = () => {
+    if (!session) return;
+    try { session.confirmReduced(); } catch (e) { fail(e); return; }
+    setAssurance(session.assurance()); setPhase('ready');
   };
   // recheck drops this device's record pin only, after the user confirms, and opens again: it keeps
   // what this device saw of each workspace, so older files are still refused.
@@ -521,6 +545,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
         <div className="button-row"><button className="btn-danger" disabled={busy} onClick={() => void acceptRestored(offer)}>Accept the restored copy</button></div>
       </>}
     </section>
+    : other ? <OtherVault now={other.now ? 'other' : 'none'} name={workspace.name} busy={busy} onCheck={onBound} onReplace={workspace.role === 'manager' ? () => void replace() : undefined} />
     : refused ? <section className="panel" role="alert" aria-labelledby="vault-refused-heading">
       <h2 id="vault-refused-heading">Can't check this workspace</h2>
       <p className="alert alert-error">{refused.message}</p>
@@ -536,7 +561,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
         <p>There is no earlier record of this workspace to compare with yet, so we can't check whether these are the newest files. From now on this browser will notice if older ones are shown.</p>
         <p>This is normal the first time you open a workspace in this browser, or after its data was cleared.</p>
       </>}
-      <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); }}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
+      <div className="button-row"><button className="btn-secondary" onClick={() => setPhase('declined')}>Cancel</button><button onClick={start}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>This workspace was not opened on this device. Open it again from the workspace list when you are ready.</p></div>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)

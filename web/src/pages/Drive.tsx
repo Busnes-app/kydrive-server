@@ -24,7 +24,8 @@ import type { MenuEntry } from '../components/Menu';
 import { When } from '../components/When';
 import { names } from '../brand';
 import { EncryptedDrive } from '../vault/EncryptedDrive';
-import { vaultConfigFrom } from '../vault/client';
+import { OtherVault } from '../vault/OtherVault';
+import { knownVault, vaultConfigFrom } from '../vault/client';
 import type { VaultConfig } from '../vault/client';
 
 export type { Workspace } from './drive/client';
@@ -368,6 +369,11 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   </>;
   // Every workspace is a vault (D14: one that still holds plaintext files stays as it is).
   const encrypted = current?.vault ? vaultConfig !== null : vaultConfig && current?.items === 0 && !plaintext.has(current.id);
+  // A workspace this browser knows as encrypted never gets the plaintext view, whatever the server says.
+  if (current?.role && userId && !current.vault && !encrypted && knownVault(userId, current.id) !== null) {
+    return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
+      {vaultConfig === undefined ? <p role="status">Loading…</p> : <OtherVault now="readable" name={current.name} busy={busy} onCheck={() => void run(async () => {})} />}</section>;
+  }
   // Hosted never shows the plaintext view of a workspace with files: only a state saying why.
   if (hosted && current?.role && vaultConfig !== undefined && !(userId && encrypted)) {
     const [title, body] = vaultConfig ? ['Encrypted files only', 'This workspace holds files that are not end-to-end encrypted, and this server stores only encrypted files.'] : ['Encrypted files are unavailable on this server right now', 'Try again later.'];
@@ -377,7 +383,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   if (current?.role && (hosted || userId && encrypted)) {
     return vaultConfig && userId ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === current.id}
       onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}
-      onPlaintext={() => setPlaintext(p => new Set(p).add(current.id))} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
+      onPlaintext={() => { setPlaintext(p => new Set(p).add(current.id)); void reload().catch(() => {}); }} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
   }
   const vaultNote = vaultConfig && current?.role && !current.vault ? 'This workspace already holds files that are not end-to-end encrypted, so it stays as it is.' : '';
   if (current?.vault && vaultConfig === null) return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
