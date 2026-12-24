@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
 import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Kept } from './client';
-import { toBase64, wrap } from './bridge';
+import { ClockWrong, toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Histories } from './history';
 import { PAUSED } from '../pages/drive/client';
@@ -932,6 +932,16 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  it('says that the clock is wrong while it gives the changes back, and gives them back once it is right', async () => {
+    const { s, vault, added } = await changedAfterBackup(), real = fake.bridge.call;
+    fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'replay') throw new ClockWrong(); return real<T>(action, input); };
+    await expect(s.open(vault)).rejects.toBeInstanceOf(ClockWrong);
+    expect(fake.replays).toHaveLength(0);
+    fake.bridge.call = real;
+    await s.open(vault);
+    expect(fake.records.get(vault)!.at(-1)).toEqual(added);
   });
 
   // tookBack: u2 (Editor) and u3 (Manager) are in the backup. Then u2 was removed and u3 made Reader,

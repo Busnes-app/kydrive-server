@@ -108,6 +108,17 @@ it.each(['open', 'room for a new workspace', 'restore offer'])('passes on the de
   await expect(ask()).rejects.toBeInstanceOf(VaultRefused);
 });
 
+// The clock can also go wrong between the device's answer and the comparison that ends the check.
+it('passes on the clock from the comparison at the end of a check', async () => {
+  const { s } = await ready(), real = fake.bridge.call;
+  fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'treeCheckFeed') throw new ClockWrong(); return real<T>(action, input); };
+  await expect(s.refresh()).rejects.toBeInstanceOf(ClockWrong);
+  expect(() => s.list('')).toThrow(); // nothing is listed until a check passes
+  fake.bridge.call = real;
+  await s.refresh();
+  expect(s.list('').map(i => i.name)).toEqual(['first']);
+});
+
 // The server's Date header only chooses the words: what does not fit stays refused either way.
 it.each([['agrees with this computer', () => new Date().toUTCString()], ['is missing', () => null], ['is no date', () => 'soon']])('keeps the strict words when the server\'s own date %s', async (_, date) => {
   const { s, vault } = await ready();
