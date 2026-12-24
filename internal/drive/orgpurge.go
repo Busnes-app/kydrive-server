@@ -161,11 +161,12 @@ func (s *Store) PurgeOrgs(ctx context.Context) (blobs []OrgBlob, err error) {
 	if err != nil {
 		return nil, errors.Join(append(errs, err)...)
 	}
+	until := time.Now().Add(patience)
 	for _, org := range orgs {
 		if ctx.Err() != nil {
 			break
 		}
-		b, err := s.purgeOrg(ctx, org)
+		b, err := s.purgeOrg(ctx, org, until)
 		blobs = append(blobs, inOrg(org, b)...)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("org %s: %w", org, err))
@@ -385,10 +386,10 @@ func hidden(ctx context.Context, st objects.Store, name string) error {
 	return err
 }
 
-func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err error) {
+func (s *Store) purgeOrg(ctx context.Context, org string, until time.Time) (blobs []string, err error) {
 	deleted := `SELECT 1 FROM drive_orgs WHERE id=? AND status='deleted' AND purged=0 AND seeded=0 AND ` + orgsRead(OrgsPurgeAge)
 	// What each device is told from now on, before anything goes: if this fails, nothing does.
-	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+	if err := s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
 			return err
 		}
@@ -402,7 +403,7 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 	}
 	for _, w := range workspaces {
 		var b []string
-		err := s.transaction(ctx, func(tx *sql.Tx) error {
+		err := s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 			b = nil
 			var one int
 			if err := tx.QueryRowContext(ctx, deleted+` AND EXISTS(SELECT 1 FROM drive_workspaces WHERE id=? AND org_id=?)`, org, w, org).Scan(&one); err != nil {
@@ -429,7 +430,7 @@ func (s *Store) purgeOrg(ctx context.Context, org string) (blobs []string, err e
 		storageErr = fmt.Errorf("object storage: %w", err)
 	}
 	var vaultBlobs []string
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 		vaultBlobs = nil
 		var one int
 		if err := tx.QueryRowContext(ctx, deleted, org).Scan(&one); err != nil {
@@ -552,12 +553,13 @@ JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND N
 	// One member's failure never holds up the next: it is recorded, the rest go on, and the
 	// next pass (every org poll) tries it again from the start, since erase is idempotent.
 	var errs []error
+	until := time.Now().Add(patience)
 	for _, p := range todo {
 		if ctx.Err() != nil {
 			break
 		}
 		var b []string
-		err := s.transaction(ctx, func(tx *sql.Tx) error {
+		err := s.patientTransaction(ctx, until, func(tx *sql.Tx) error {
 			var err error
 			b, err = s.erase(ctx, tx, p[0], p[1])
 			return err
@@ -572,10 +574,10 @@ JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND N
 }
 
 func (s *Store) erase(ctx context.Context, tx *sql.Tx, subject, user string) (blobs []string, err error) {
-	var org, owner string
-	err = tx.QueryRowContext(ctx, `SELECT u.org_id,`+ownerLabel+` FROM users u LEFT JOIN drive_personal_workspaces p ON p.owner=u.id
+	var org string
+	err = tx.QueryRowContext(ctx, `SELECT u.org_id FROM users u
 WHERE u.id=? AND u.sso_subject=? AND EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id)
-AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org, &owner)
+AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`)`, user, subject).Scan(&org)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // erased or the org stopped meanwhile
 	}
@@ -624,7 +626,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 	vaultBlobs = append(vaultBlobs, linkBlobs...)
 	moved, purged := 0, ""
 	if mine != "" {
-		if moved, err = s.handOn(ctx, tx, user, mine, org, owner); err != nil {
+		if moved, err = s.handOn(ctx, tx, user, mine, org); err != nil {
 			return nil, err
 		}
 		if blobs, purged, err = purgeWorkspace(ctx, tx, mine); err != nil {
@@ -697,7 +699,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2`, user, org
 
 // handOn moves each topmost shared item of workspace (user's My files) to its successor and
 // returns how many moved.
-func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org, owner string) (int, error) {
+func (s *Store) handOn(ctx context.Context, tx *sql.Tx, user, workspace, org string) (int, error) {
 	parents := map[string]string{} // item ID to parent folder ID ("" at the root)
 	kinds := map[string]string{}
 	for _, kind := range []string{"folder", "file"} {
@@ -772,13 +774,22 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 			return 0, err
 		}
 		folder := uuid.NewString()
-		if err := s.handoverFolder(ctx, tx, folder, target, owner); err != nil {
+		if err := s.handoverFolder(ctx, tx, folder, target); err != nil {
 			return 0, err
 		}
 		items := byHeir[heir]
 		slices.Sort(items)
+		keys, err := s.namesOf(ctx, tx, workspaceOrg("?"), target)
+		if err != nil {
+			return 0, err
+		}
+		free := handedOn{keys, map[string]bool{}, map[string]int{}}
 		for _, root := range items {
-			if err := s.moveSubtree(ctx, tx, workspace, target, folder, root, kinds[root], heir); err != nil {
+			name, mac, err := free.place(ctx, tx, kinds[root], root)
+			if err != nil {
+				return 0, err
+			}
+			if err := s.moveSubtree(ctx, tx, workspace, target, folder, root, kinds[root], heir, name, mac); err != nil {
 				return 0, err
 			}
 			moved++
@@ -797,6 +808,7 @@ ORDER BY x.resource_id,CASE x.role WHEN 'manager' THEN 3 WHEN 'editor' THEN 2 EL
 const (
 	subtreeFolders = `WITH RECURSIVE sub(id) AS (SELECT id FROM drive_folders WHERE id={root} AND workspace={ws} UNION SELECT d.id FROM drive_folders d JOIN sub ON d.parent=sub.id WHERE d.workspace={ws}) SELECT id FROM sub`
 	subtreeFiles   = `workspace={ws} AND (id={root} OR parent IN (` + subtreeFolders + `))`
+	rootName       = `name=CASE WHEN id={root} THEN {name} ELSE name END,name_hmac=CASE WHEN id={root} THEN {mac} ELSE name_hmac END`
 	subtreeItems   = `SELECT id FROM drive_files WHERE ` + subtreeFiles + ` UNION SELECT id FROM (` + subtreeFolders + `) folders`
 )
 
@@ -826,19 +838,20 @@ func named(q string, values map[string]any) (string, []any) {
 	}
 }
 
-// moveSubtree moves root (of kind) and its subtree from workspace into folder of target, with
+// moveSubtree moves root (of kind) and its subtree from workspace into folder of target, root under the
+// stored name and its mac, with
 // the subtree's shares and link rows, now owned by heir; guest links are revoked, as on any
 // move. Every moved item gets a change row in target, so a
 // synced client sees the whole tree; the source gets one for root.
-func (s *Store) moveSubtree(ctx context.Context, tx *sql.Tx, workspace, target, folder, root, kind, heir string) error {
-	values := map[string]any{"root": root, "ws": workspace, "target": target, "folder": folder, "heir": heir, "now": time.Now().Unix()}
+func (s *Store) moveSubtree(ctx context.Context, tx *sql.Tx, workspace, target, folder, root, kind, heir, name, mac string) error {
+	values := map[string]any{"name": name, "mac": mac, "root": root, "ws": workspace, "target": target, "folder": folder, "heir": heir, "now": time.Now().Unix()}
 	// Folders move last: the other statements find the subtree through them in workspace.
 	for _, q := range []string{
 		`UPDATE drive_links SET revoked=1 WHERE scope='guest' AND workspace={ws} AND resource_id IN (` + subtreeItems + `)`,
 		`UPDATE drive_links SET workspace={target},created_by={heir} WHERE workspace={ws} AND resource_id IN (` + subtreeItems + `)`,
 		`UPDATE drive_shares SET workspace={target},created_by={heir} WHERE workspace={ws} AND resource_id IN (` + subtreeItems + `)`,
-		`UPDATE drive_files SET workspace={target},parent=CASE WHEN id={root} THEN {folder} ELSE parent END WHERE ` + subtreeFiles,
-		`UPDATE drive_folders SET workspace={target},parent=CASE WHEN id={root} THEN {folder} ELSE parent END WHERE workspace={ws} AND id IN (` + subtreeFolders + `)`,
+		`UPDATE drive_files SET workspace={target},parent=CASE WHEN id={root} THEN {folder} ELSE parent END,` + rootName + ` WHERE ` + subtreeFiles,
+		`UPDATE drive_folders SET workspace={target},parent=CASE WHEN id={root} THEN {folder} ELSE parent END,` + rootName + ` WHERE workspace={ws} AND id IN (` + subtreeFolders + `)`,
 	} {
 		q, args := named(q, values)
 		if _, err := tx.ExecContext(ctx, q, args...); err != nil {

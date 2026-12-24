@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	protocol "github.com/elimity-com/scim"
 	protocolErrors "github.com/elimity-com/scim/errors"
@@ -163,7 +164,7 @@ func (h *userResourceHandler) Delete(r *http.Request, id string) error {
 	if _, err := h.directoryUser(r, id); err != nil {
 		return scimStoreError(err, id)
 	}
-	return scimStoreError(h.store.Users().DeleteDirectoryUser(r.Context(), id, 0), id)
+	return scimStoreError(h.store.Users().DeleteDirectoryUser(r.Context(), id, 0, time.Time{}), id)
 }
 
 func (h *userResourceHandler) Patch(r *http.Request, id string, operations []protocol.PatchOperation) (protocol.Resource, error) {

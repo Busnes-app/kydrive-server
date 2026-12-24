@@ -28,14 +28,11 @@ func (u unclear) Unwrap() error      { return u.error }
 // commitErr marks err, of a COMMIT, as ErrUnclear unless it says the transaction was rolled back:
 // PostgreSQL refused it for a constraint or a conflict, or on SQLite ctx ended first. Any other
 // code can come from a server that is going down or a pooler that lost it.
-func (s *Store) commitErr(err error) error { return CommitOutcome(s.pg, err) }
-
-// CommitOutcome is commitErr for a transaction outside this package; pg says it was PostgreSQL's.
-func CommitOutcome(pg bool, err error) error {
+func (s *Store) commitErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if pg {
+	if s.pg {
 		if code := qmark.SQLState(err); strings.HasPrefix(code, "23") || strings.HasPrefix(code, "40") && code != "40003" {
 			return err
 		}

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/Busnes-app/ky-primitives/applysetup"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"time"
@@ -19,7 +20,10 @@ var (
 	// ErrPauseSettling reports an update that says "active" too soon after PauseDirectoryUser.
 	ErrPauseSettling = errors.New("the account was just paused; the update must come again")
 	// ErrStale reports a directory event no newer than the last one applied to the account.
-	ErrStale           = errors.New("directory event is not newer than the applied state")
+	ErrStale = errors.New("directory event is not newer than the applied state")
+	// ErrOlder is ErrStale for an event with a lower revision than the applied one: it came late, or
+	// KyIdentity's clock was set back. An equal one is only sent again.
+	ErrOlder           = fmt.Errorf("%w: its revision is lower", ErrStale)
 	ErrInvalidUsername = errors.New("directory username must be 1-128 letters, digits or ._@+-")
 	// ErrErased refuses an account KyIdentity erased (Delete everything): never created or
 	// reactivated again.
@@ -94,8 +98,13 @@ type UserStore interface {
 	// PauseSettles an update that would lift the pause is ErrPauseSettling: it may have been sent
 	// before the stop. The stop's own update ends that wait.
 	PauseDirectoryUser(ctx context.Context, id string, revision int64) (bool, error)
-	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser.
-	DeleteDirectoryUser(ctx context.Context, id string, revision int64) error
+	// DeleteDirectoryUser deletes a directory account; revision orders it like ApplyDirectoryUser. signed
+	// is when KyIdentity signed the event, unused without a revision.
+	DeleteDirectoryUser(ctx context.Context, id string, revision int64, signed time.Time) error
+	// RemoveBeforeCreate remembers that the access of a person without an account ended at revision, in
+	// an event that KyIdentity signed at signed, so that an older update or sign-in makes none
+	// (ErrStale). ErrAlreadyExists if there is one by now, ErrOlder if a newer end is remembered already.
+	RemoveBeforeCreate(ctx context.Context, subject string, revision int64, signed time.Time) error
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
 	// for good, and disables its account if there is one. Repeating it changes nothing.
 	EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error
