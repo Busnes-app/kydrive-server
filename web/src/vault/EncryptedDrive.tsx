@@ -143,7 +143,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   shown.current = { workspace: workspace.id, vault: workspace.vault };
   // visit counts how often the workspace on the screen changed: back in the same one is another visit.
   const visit = useRef(0);
-  const role = session && phase === 'ready' ? session.role() : '';
+  const role = session && phase === 'ready' ? session.role(workspace.vault ?? undefined) : '';
   // Nothing is written while a change is not yet recorded, or in a browser without Web Locks.
   const canEdit = (role === 'editor' || role === 'manager') && !assurance.held;
   const canPurge = role === 'manager';
@@ -391,10 +391,10 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     await serial(() => session.acknowledge(shown.ack));
     show(session, '', false); setNotice(session.restoreNotice()); setPhase(session.assurance().reduced ? 'reduced' : 'ready');
   });
-  // act runs a tree change and shows the verified result.
-  const act = (action: (s: VaultSession) => Promise<unknown>) => {
+  // act runs a tree change in the vault on the screen, which it names, and shows the verified result.
+  const act = (action: (s: VaultSession, vault: string) => Promise<unknown>) => {
     const vault = shown.current.vault;
-    return session && run(() => serial(async () => { if (shown.current.vault !== vault) throw new VaultChanged(); if (vault && !session.role()) await session.renew(vault); await action(session); show(session); }));
+    return session && vault && run(() => serial(async () => { if (shown.current.vault !== vault) throw new VaultChanged(); if (!session.role(vault)) await session.renew(vault); await action(session, vault); show(session); }));
   };
 
   const keyStep = (work: (s: VaultSession) => Promise<string | null | void>) => session && run(async () => {
@@ -487,7 +487,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
               // Paused, it holds nothing up: the page's other actions are free.
               if (paused) setBusy(false);
               setUploads(us => us.map(u => u.key === key ? { ...u, waiting: paused ? why : '' } : u));
-            }, work => serial(async () => { await work(); list(); }), kept);
+            }, work => serial(async () => { if (!here()) throw new VaultChanged(); await work(); list(); }), kept);
             setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
             return true;
           } catch (err) {
@@ -515,7 +515,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     else if (phase === 'ready') void refresh();
     else setTries(n => n + 1);
   };
-  const refresh = () => { const { vault } = shown.current; return vault && act(s => s.renew(vault)); };
+  const refresh = () => act((s, vault) => s.renew(vault));
   // retry is one file again. Its row says what is wrong; the clock is also told where Try again is.
   const retry = (u: Upload) => void u.run().then(done => { if (session?.isChecked(shown.current.vault)) { show(session); if (done) goOn(session); } }).catch(fail);
   const clockAlert = clock && <section className="panel" role="alert" aria-labelledby="vault-clock-heading" style={{ marginBottom: '1rem' }}>
@@ -541,7 +541,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       { label: 'Move', icon: <FolderInput size={16} />, onSelect: () => setEdit({ mode: 'move', item, name: item.name, parent: item.parent }) },
       ...(linksAllowed && item.kind === 'file' && !item.name_error && shown.current.vault ? [{ label: 'Public link', icon: <Link2 size={16} />, onSelect: () => setSharing({ item, vault: shown.current.vault! }) }] : []),
       'separator' as const,
-      { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void act(s => s.change({ Action: 'trash', Kind: item.kind, Item: item.id })) }] : []),
+      { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void act((s, vault) => s.change({ Action: 'trash', Kind: item.kind, Item: item.id }, vault)) }] : []),
   ];
   const letIn = async (p: Undecided) => {
     const name = p.name || p.user_id;
@@ -552,7 +552,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   };
   const purge = async (item: Item) => {
     if (await confirm({ title: `Delete ${item.name} permanently?`, body: 'It is removed from the drive at once and cannot be restored here; only a backup can bring it back.', confirm: 'Delete permanently', danger: true }))
-      void act(s => s.change({ Action: 'purge', Kind: item.kind, Item: item.id, Revision: 0 }));
+      void act((s, vault) => s.change({ Action: 'purge', Kind: item.kind, Item: item.id, Revision: 0 }, vault));
   };
 
   const ready = phase === 'ready';
@@ -680,7 +680,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
           <span className="drive-row-meta">{item.kind === 'folder' ? 'Folder' : `Encrypted file${size(item) ? ` · ${size(item)}` : ''}`}</span></span></span></td>
         <td className="num">{size(item) || '—'}</td>
         <td className="col-actions">{trash ? <div className="button-row">
-          {canEdit && <button className="btn-secondary" disabled={busy} onClick={() => void act(s => s.change({ Action: 'restore', Kind: item.kind, Item: item.id }))}><RotateCcw size={16} aria-hidden="true" />Restore</button>}
+          {canEdit && <button className="btn-secondary" disabled={busy} onClick={() => void act((s, vault) => s.change({ Action: 'restore', Kind: item.kind, Item: item.id }, vault))}><RotateCcw size={16} aria-hidden="true" />Restore</button>}
           {canPurge && <button className="btn-danger-quiet" disabled={busy} onClick={() => void purge(item)}>Delete permanently</button>}</div>
           : <Menu className="row-menu" label={`Actions for ${item.kind === 'folder' ? 'folder ' : ''}${label(item)}`} items={actions(item)} />}</td>
       </tr>)}</tbody></table></div>
@@ -770,13 +770,13 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     </Tabs.Root> : filesView}
 
     {newFolder !== null && <Dialog title="New folder" description={`Create in ${parent ? folderPath(parent) : workspace.name}`} onClose={() => setNewFolder(null)}
-      onSubmit={() => void act(async s => { await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: parent, Name: newFolder.trim() }); setNewFolder(null); })}
+      onSubmit={() => void act(async (s, vault) => { await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: parent, Name: newFolder.trim() }, vault); setNewFolder(null); })}
       footer={<><button type="button" className="btn-secondary" onClick={() => setNewFolder(null)}>Cancel</button><button disabled={busy || !newFolder.trim()}>Create</button></>}>
       {clock && <Alert>{clock}</Alert>}
       <label className="field">Folder name<input autoFocus required value={newFolder} onChange={e => setNewFolder(e.target.value)} /></label>
     </Dialog>}
     {edit && <Dialog title={edit.mode === 'rename' ? `Rename ${edit.item.name}` : `Move ${edit.item.name}`} onClose={() => setEdit(null)}
-      onSubmit={() => void act(async s => { await s.change({ Action: 'move', Kind: edit.item.kind, Item: edit.item.id, Parent: edit.parent, Name: edit.name.trim() }); setEdit(null); })}
+      onSubmit={() => void act(async (s, vault) => { await s.change({ Action: 'move', Kind: edit.item.kind, Item: edit.item.id, Parent: edit.parent, Name: edit.name.trim() }, vault); setEdit(null); })}
       footer={<><button type="button" className="btn-secondary" onClick={() => setEdit(null)}>Cancel</button><button disabled={busy || !edit.name.trim()}>{edit.mode === 'rename' ? 'Rename' : 'Move'}</button></>}>
       {clock && <Alert>{clock}</Alert>}
       {edit.mode === 'rename' ? <label className="field">Name<input autoFocus required value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></label>

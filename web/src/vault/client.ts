@@ -390,7 +390,8 @@ export class VaultSession {
     this.assured = { ...this.assured, reduced: false };
   }
   isUnlocked(): boolean { return this.unlocked; }
-  role(): string { return this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
+  // role is this account's in the open vault, or in none while another than vault is open.
+  role(vault = this.active?.vault): string { return this.active?.vault !== vault ? '' : this.active?.state.members.find(m => m.user === this.user)?.role ?? ''; }
 
   // stops counts the answers of a stopped org (org_not_active): a paused upload tells by it that
   // its step failed for that reason, also where a check turned the answer into another refusal.
@@ -1050,8 +1051,9 @@ export class VaultSession {
   // refresh picks up membership and tree changes made elsewhere.
   async refresh() { await this.fresh(); await this.sync(); }
 
-  // renew does the same after a check that did not pass, also one that left no vault open.
-  async renew(vault: string) { if (!this.active) return this.reopen(vault); this.need(vault); return this.refresh(); }
+  // renew does the same after a check that did not pass, also one that left no vault open. The
+  // caller names the vault on the screen: another one that is open gives way to it.
+  async renew(vault: string) { return this.active?.vault === vault ? this.refresh() : this.reopen(vault); }
 
   // reconcile, run by a manager, makes the vault's members match the workspace's: it adds
   // entitled people with enrolled keys, changes roles and removes (rotating the key) the rest.

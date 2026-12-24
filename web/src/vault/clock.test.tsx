@@ -9,7 +9,7 @@ import type { Workspace } from '../pages/drive/client';
 // §4.3): a little off changes nothing, and further off is said as what it is, on open and on save.
 let fake: FakeVault;
 vi.mock('./bridge', async original => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
-const { AckRequired, FeedRolledBack, SeenRefused, SignInAgain, VaultRefused, VaultSession, fingerprint, resetVaultSession } = await import('./client');
+const { AckRequired, CHECKING, FeedRolledBack, SeenRefused, SignInAgain, VaultRefused, VaultSession, fingerprint, resetVaultSession } = await import('./client');
 const { EncryptedDrive } = await import('./EncryptedDrive');
 
 const config = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
@@ -413,7 +413,7 @@ async function two() {
     expect(fake.feed.get(team) ?? []).toEqual([]);
     expect(screen.queryByText(/Trip|inside\.txt|late\.txt/)).toBeNull();
   };
-  return { vault, hold, leave, back, untouched };
+  return { vault, team, hold, leave, back, untouched };
 }
 
 it('takes an upload that the clock stops after a switch into no other workspace', async () => {
@@ -487,6 +487,40 @@ it('shows a file that was saved only after somebody came back to its workspace',
   first.release();
   expect(await screen.findByRole('button', { name: 'late.txt' })).toBeTruthy();
   expect(screen.queryByText(SWITCHED)).toBeNull();
+});
+
+// The first workspace's upload got no answer that tells, and waits before it asks again. Meanwhile
+// the clock closes the second workspace, which stays on the screen.
+it('opens no workspace that somebody left for an upload that still waits', async () => {
+  const { vault, team, leave } = await two();
+  let lost = true;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (lost && String(input).endsWith('/complete')) { lost = false; return Response.json({}, { status: 502 }); }
+    return fake.fetch(input, init);
+  });
+  choose('late.txt');
+  expect(await screen.findByText(CHECKING)).toBeTruthy();
+  const asks = Date.now() + 2_000;
+  leave();
+  expect(await screen.findByText('No files here yet')).toBeTruthy();
+  await free();
+  fireEvent.click(screen.getByRole('button', { name: 'New' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'New folder' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New folder' }));
+  fireEvent.change(dialog.getByLabelText('Folder name'), { target: { value: 'Holiday' } });
+  await joined(team);
+  answering(url => url.includes('/records'));
+  fireEvent.click(dialog.getByRole('button', { name: 'Create' }));
+  expect(await dialog.findByText(WRONG)).toBeTruthy();
+  const entries = fake.feed.get(vault)!.length;
+  right();
+  await new Promise(r => setTimeout(r, asks - Date.now() + 200));
+  await waitFor(() => expect((dialog.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(dialog.getByRole('button', { name: 'Create' }));
+  expect(await screen.findByRole('button', { name: 'Holiday' })).toBeTruthy();
+  expect(fake.feed.get(vault)).toHaveLength(entries);
+  expect(fake.feed.get(team)).toHaveLength(1);
+  expect(screen.queryByText('first')).toBeNull();
 });
 
 // With the clock over 5 minutes off the server itself refuses, before any checkpoint is compared.
