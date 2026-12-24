@@ -425,7 +425,8 @@ func (r *Reference) readFeed(s *vaultclient.Session, t Transport) (tree *vaultcl
 		if entries, whole, err = c.FeedAfter(r.Kept.Resume(), r.Kept.Lengths()); err != nil {
 			return nil, nil, err
 		}
-		if s.ContinueFeed(r.Kept, entries) == nil {
+		// A whole answer is only the first part: that it also continues Kept says nothing of the rest.
+		if !whole && s.ContinueFeed(r.Kept, entries) == nil {
 			r.continued = true
 			return r.Kept, nil, nil
 		}
@@ -437,8 +438,18 @@ func (r *Reference) readFeed(s *vaultclient.Session, t Transport) (tree *vaultcl
 		}
 	}
 	tree = vaultclient.NewTree(r.vault())
-	if err := s.VerifyFeed(tree, entries); err != nil {
-		return nil, err, nil
+	parts, more := t.(FeedParts)
+	for {
+		// A part that fails takes the ones before it along: nothing of this tree is kept or shown.
+		if err := s.VerifyFeed(tree, entries); err != nil {
+			return nil, err, nil
+		}
+		if !more || len(entries) == 0 {
+			break
+		}
+		if entries, err = parts.MoreFeed(); err != nil {
+			return nil, nil, err
+		}
 	}
 	r.Kept = tree
 	return tree, nil, nil

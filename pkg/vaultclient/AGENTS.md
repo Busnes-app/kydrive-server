@@ -50,6 +50,10 @@ and the WebAssembly adapter.
   after a read of the whole feed. A continued tree holds only what this device verified: that the
   server changed an entry before the last one held shows at the next whole read, not before. `vaulttest.Reference.Kept`
   does this over a `FeedContinuer`, and `TestKeptFeedConformance` runs the whole suite with it.
+  A Transport that is also `FeedParts` gives a whole feed in parts, verified one after the other
+  into one tree; any part that fails or does not come leaves no tree (`TestFeedInPartsConformance`,
+  `TestFeedPartFailureKeepsNothing`). An answer to a continuation that says it is whole is such a
+  first part: it never continues the kept feed (`TestWholeAnswerIsReadToItsEnd`).
   Floors (rollback protection spec §4.3, `docs/superpowers/specs/2026-12-17-vault-rollback-protection-design.md`):
   `FeedCheck.Pin`, `Pins`, the seen-heads `Record` slot and the Session's floor are each checked
   on their own (`Tree.checkFloor`): held, or covered by a verified restart. The same log and

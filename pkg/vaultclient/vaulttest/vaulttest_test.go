@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"slices"
@@ -97,6 +98,180 @@ func TestKeptFeedConformance(t *testing.T) {
 				t.Errorf("only %d opens continued a kept feed", continued)
 			}
 		})
+	}
+}
+
+// inParts gives a whole feed an entry at a time, and fails at part fail (from 1) when it is set.
+type inParts struct {
+	*ServedTransport
+	rest       []vault.FeedEntry
+	part, fail int
+}
+
+var errPart = errors.New("lost")
+
+func (p *inParts) Feed() ([]vault.FeedEntry, error) {
+	p.rest, _ = p.ServedTransport.Feed()
+	p.part = 0
+	return p.MoreFeed()
+}
+
+func (p *inParts) MoreFeed() ([]vault.FeedEntry, error) {
+	if p.part++; p.part == p.fail {
+		return nil, errPart
+	}
+	n := min(1, len(p.rest))
+	out := p.rest[:n]
+	p.rest = p.rest[n:]
+	return out, nil
+}
+
+type partsDevice struct{ *Reference }
+
+func (d partsDevice) Open(t Transport, ack bool) (Result, error) {
+	return d.Reference.Open(&inParts{ServedTransport: t.(*ServedTransport)}, ack)
+}
+
+// Reading the feed in parts changes no outcome.
+func TestFeedInPartsConformance(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("the WebAssembly device reads its feed in parts in cmd/vault-browser's TestWebConformance")
+	}
+	for _, name := range failures(exported(t), func(cfg Config) Device { return partsDevice{NewReference(cfg, NewMemoryStorage())} }) {
+		t.Error(name)
+	}
+}
+
+// A part that is lost or does not verify takes the parts before it along: nothing is shown and
+// nothing kept, so the next open reads everything again.
+func TestFeedPartFailureKeepsNothing(t *testing.T) {
+	w, err := newWorld(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c", "d"} {
+		e, err := w.change(w.tree, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: uuid.NewString(), Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.push(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	served := func() *ServedTransport {
+		s := w.honest(w.entries)
+		s.Seen = w.noRecord()
+		tr, err := NewServedTransport(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tr
+	}
+	r := NewReference(w.config(editorUser), NewMemoryStorage())
+	if _, err := r.Open(&inParts{ServedTransport: served(), fail: 3}, false); !errors.Is(err, errPart) || r.Kept != nil {
+		t.Fatalf("a lost third part: %v, kept %v", err, r.Kept != nil)
+	}
+	changed := served()
+	changed.Served.Feed = slices.Clone(changed.Served.Feed)
+	op := *changed.Served.Feed[2].Op
+	op.Signature = slices.Clone(op.Signature)
+	op.Signature[40] ^= 1
+	changed.Served.Feed[2].Op = &op
+	if res, err := r.Open(&inParts{ServedTransport: changed}, false); err != nil || res.Shown != nil || r.Kept != nil {
+		t.Fatalf("a changed third part: %+v, %v, kept %v", res, err, r.Kept != nil)
+	}
+	if res, err := r.Open(&inParts{ServedTransport: served()}, false); err != nil || res.Code != OK || r.Kept == nil || r.Kept.Cursor() != int64(len(w.entries)) {
+		t.Fatalf("all parts: %+v, %v", res, err)
+	}
+}
+
+// restarted answers a continuation with the first part of the whole feed, as the page does when the
+// server reports a restore.
+type restarted struct {
+	*ServedTransport
+	rest       []vault.FeedEntry
+	part, fail int
+}
+
+const partSize = 4
+
+func (p *restarted) FeedAfter(int64, []int64) ([]vault.FeedEntry, bool, error) {
+	p.rest, p.part = p.Served.Feed, 0
+	entries, err := p.MoreFeed()
+	return entries, true, err
+}
+
+func (p *restarted) MoreFeed() ([]vault.FeedEntry, error) {
+	if p.part++; p.part == p.fail {
+		return nil, errPart
+	}
+	n := min(partSize, len(p.rest))
+	out := p.rest[:n]
+	p.rest = p.rest[n:]
+	return out, nil
+}
+
+// A whole feed that comes in answer to a continuation counts only once every part of it was read,
+// also when its first part continues what was kept.
+func TestWholeAnswerIsReadToItsEnd(t *testing.T) {
+	w, err := newWorld(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(w.entries); i < 2*partSize+2; i++ {
+		e, err := w.change(w.tree, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: uuid.NewString(), Name: fmt.Sprint("f", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.push(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	all := w.entries
+	changed := slices.Clone(all)
+	op := *changed[partSize+2].Op
+	op.Signature = slices.Clone(op.Signature)
+	op.Signature[40] ^= 1
+	changed[partSize+2].Op = &op
+	for _, kept := range []int{1, partSize, 2 * partSize, len(all)} {
+		for name, c := range map[string]struct {
+			feed []vault.FeedEntry
+			fail int
+			code string
+			err  error
+		}{
+			"all of it":      {all, 0, OK, nil},
+			"a changed part": {changed, 0, Refused, nil},
+			"a lost part":    {all, 2, "", errPart},
+			"no last answer": {all, 4, "", errPart},
+			"a part less":    {all[:partSize], 0, RolledBack, nil},
+			"cut in a part":  {all[:partSize+2], 0, RolledBack, nil},
+		} {
+			served := w.honest(all)
+			served.Seen = w.noRecord()
+			tr, err := NewServedTransport(served)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := NewReference(w.config(editorUser), NewMemoryStorage())
+			if res, err := r.Open(tr, false); err != nil || res.Code != OK {
+				t.Fatalf("first open: %+v %v", res, err)
+			}
+			tr.Served.Feed = all[:kept]
+			r.Kept = nil
+			_, _, _ = r.open(tr)
+			if r.Kept == nil || r.Kept.Cursor() != int64(kept) {
+				t.Fatalf("%d entries are not kept", kept)
+			}
+			tr.Served.Feed = c.feed
+			res, err := r.Open(&restarted{ServedTransport: tr, fail: c.fail}, false)
+			if res.Code != c.code || !errors.Is(err, c.err) || (res.Shown != nil) != (c.code == OK) {
+				t.Errorf("%d kept, %s: %+v, %v", kept, name, res, err)
+			}
+			if c.code == OK && r.Kept.Cursor() != int64(len(all)) || c.code != OK && r.Kept != nil && c.fail == 0 {
+				t.Errorf("%d kept, %s: something is kept", kept, name)
+			}
+		}
 	}
 }
 

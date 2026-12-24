@@ -44,6 +44,8 @@ type Manifest = { number: number; size: number };
 type Pins = { vaults: Record<string, Pin>; keys: Record<string, string> };
 // FeedFrom is where the device continues a feed it verified (cmd/vault-browser feedFrom).
 type FeedFrom = { after: number; lengths: number[] };
+// Pending is what the server says about a restore from a backup that is not finished.
+type Pending = { feed: boolean; membership: boolean; closed: boolean };
 type Restart = { signer: string; from: Head; lost: Head; epoch: number; notice?: string };
 // noticed is internal/vault FeedRestart.Noticed: a discard restart names no notice, or NoNotice.
 const NO_NOTICE = '0'.repeat(64);
@@ -101,6 +103,24 @@ const recordLock = (user: string) => `kydrive-vault-seen-lock:${user}`;
 // archiveName holds a sealed key replaced while the server held no key for the account (relinkHosted):
 // kept, never read by the app, in case it was the only copy.
 export const archiveName = (user: string, at: number) => `kydrive-vault-archive:${user}:${at}`;
+// Run is one run of the device: asked collects the requests that may be going when it answers, so
+// check can stop them (stop) and wait for them. early asks for several things before it does.
+type Run = { asked: Promise<unknown>[]; stop: AbortSignal; early: boolean };
+const FEED_PART = 64; // entries the device verifies before the page takes a turn, some 30 ms
+// turn lets the page receive data and answer the user between two parts.
+const turn = () => new Promise<void>(done => { const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); done(); }; port2.postMessage(0); });
+// countFeed adds entries to the lengths of the epochs' logs: each is its anchor and its entries, and
+// a restart is the first entry of the next epoch.
+function countFeed(lengths: number[], entries: unknown[]): number[] {
+  for (const e of entries) {
+    const epoch = record(e) && record(e.restart) ? e.restart.epoch : 0;
+    // Nothing of the feed is verified yet: its number must not decide how long this runs.
+    if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 0 || epoch >= MAX_FEED_EPOCHS) throw invalid();
+    while (lengths.length <= epoch) lengths.push(1);
+    lengths[lengths.length - 1]++;
+  }
+  return lengths;
+}
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 const b64url = (bytes: Uint8Array) => toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const isMember = (v: unknown): v is Member => record(v) && typeof v.user === 'string' && typeof v.fingerprint === 'string' && typeof v.role === 'string';
@@ -222,6 +242,9 @@ class Held extends Error { constructor() { super('An earlier change to this work
 const NO_LOCKS = 'This browser can\'t keep two tabs from changing this workspace\'s records at once, so encrypted files don\'t open here. Use a current browser.';
 // MEMBERS_MOVED: the membership head moved during a check; the vault is opened again first.
 const MEMBERS_MOVED = 'The workspace\'s members changed while it was checked.';
+// RESTORE_MOVED: the server said something else about a restore on one page of the feed than on
+// another; the check runs again from the first.
+const RESTORE_MOVED = 'What the server says about a restore of this workspace changed while it was read. Try again in a moment.';
 // BUSY: other devices wrote during every run of a check, so no run ended at the heads it began with.
 const BUSY = 'This workspace keeps changing on another device right now. Try again in a moment.';
 // UNCHECKED: no check has passed since the last one began, so there is no verified tree to list.
@@ -288,7 +311,7 @@ export class VaultSession {
   private active?: { vault: string; checkpoint: Checkpoint; state: State; records: VaultRecord[]; keys: Record<string, Key>; recovery: Record<string, unknown[]>; owner: Pin };
   // restore: what the server still holds back after a restore from a backup (GET .../feed): the
   // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
-  private pending = { feed: false, membership: false, closed: false };
+  private pending: Pending = { feed: false, membership: false, closed: false };
   private notice = '';
   // The rollback device's marks for the open vault, and what one check saw: the feed witness
   // checkpoints by log, the request error that failed it, the notice a restore signs with.
@@ -998,20 +1021,21 @@ export class VaultSession {
 
   // transport is the device's request layer (cmd/vault-browser jsTransport). A request error is
   // kept, so the check passes it on as it is (a wipe, a device the server no longer knows).
-  // The device reads the record, then the members, then the feed. With early, the last two are asked
+  // The device reads the record, then the members, then the feed. With run.early, the last two are asked
   // for together with the record; check runs the device again, in order, before it believes a
-  // refusal of that. early collects them, so check can stop and wait for what the device did not use.
-  private transport(vault: string, seen: SeenRecord, early?: { asked: Promise<unknown>[]; stop: AbortSignal }): Transport {
+  // refusal of that.
+  private transport(vault: string, seen: SeenRecord, run?: Run): Transport {
     const kept = <T,>(work: (arg: string) => Promise<T>) => async (arg: string) => {
       try { return JSON.stringify(await work(arg)); } catch (e) { this.failure = e; throw e; }
     };
-    let first: { members?: ReturnType<VaultSession['membership']>; feed?: ReturnType<VaultSession['feed']> } = {};
+    let rest: AsyncGenerator<unknown[]> | undefined, first: { members?: ReturnType<VaultSession['membership']>; feed?: ReturnType<VaultSession['feed']> } = {};
     // Asked before the run: during it the device has the kept feed.
-    const from = early ? this.b.call<FeedFrom | null>('treeKept') : null;
+    const from = run?.early ? this.b.call<FeedFrom | null>('treeKept') : null;
     const take = <K extends 'members' | 'feed'>(k: K) => { const p = first[k]; first[k] = undefined; return p; };
     return {
       membership: kept(async () => take('members') ?? this.membership(vault)),
-      feed: kept(async arg => take('feed') ?? this.feed(vault, JSON.parse(arg) as FeedFrom | null)),
+      feed: kept(async arg => { const { entries, whole, rest: r } = await (take('feed') ?? this.feed(vault, JSON.parse(arg) as FeedFrom | null, run)); rest = r; return { entries, whole }; }),
+      moreFeed: kept(async () => ({ entries: (await rest?.next())?.value ?? [] })),
       checkpoint: kept(async arg => {
         const log = JSON.parse(arg) as string;
         if (!this.newest.has(log)) { // the device asks for each of the feed's logs in turn
@@ -1031,10 +1055,10 @@ export class VaultSession {
         } catch (e) { if (e instanceof DeviceWiped || e instanceof HttpError && e.status === 401) throw e; return {}; }
       }),
       seenHeads: arg => {
-        if (early && !early.asked.length) {
-          first = { members: this.membership(vault, early.stop), feed: this.feed(vault, from, early.stop) };
-          early.asked.push(first.members!, first.feed!);
-          void Promise.allSettled(early.asked); // a failure is the device's to meet, when it asks
+        if (run?.early && !run.asked.length) {
+          first = { members: this.membership(vault, run.stop), feed: this.feed(vault, from, run) };
+          run.asked.push(first.members!, first.feed!);
+          void Promise.allSettled(run.asked); // a failure is the device's to meet, when it asks
         }
         return seen.heads(arg);
       },
@@ -1081,32 +1105,73 @@ export class VaultSession {
     return true;
   }
 
-  // feed reads the vault's feed and gives the witness the receipts it lacks for every epoch up to
-  // the newest restart's, skipped ones included. With from it reads only what follows the feed the
+  // feed reads the vault's feed for the device. With from it reads only what follows the feed the
   // last check verified, that feed's last entry first: the device refuses an answer that does not
   // start with it, and asks for the whole feed. A restore the server reports is read whole too.
-  private async feed(vault: string, from?: FeedFrom | null, stop?: AbortSignal): Promise<{ entries: unknown[]; whole: boolean }> {
-    const entries: unknown[] = [];
-    for (let after = from?.after ?? 0; ;) {
-      const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop);
-      if (!record(page) || !Array.isArray(page.entries)) throw invalid();
-      this.pending = { feed: page.restored === true, membership: page.membership_restored === true, closed: page.closed === true };
-      if (from && (this.pending.feed || this.pending.membership)) return this.feed(vault, null, stop);
-      entries.push(...page.entries);
-      const next = Number(page.next);
-      if (!page.entries.length || page.more !== true) break;
-      if (!(next > after)) throw invalid();
-      after = next;
+  // The whole feed comes in parts: this answers with the first, and rest gives the others.
+  // What the first page says about a restore (pending) holds for the whole read: a page that says
+  // something else ends it (RESTORE_MOVED), as its pages would be of two states.
+  private async feed(vault: string, from?: FeedFrom | null, run?: Run): Promise<{ entries: unknown[]; whole: boolean; rest?: AsyncGenerator<unknown[]> }> {
+    if (from) {
+      const entries: unknown[] = [];
+      for (let after = from.after; ;) {
+        const page = await this.feedPage(vault, after, run?.stop);
+        if (page.pending.feed || page.pending.membership) return this.restored(vault, page.pending, run);
+        this.pending = page.pending;
+        entries.push(...page.entries);
+        if (page.next === null) break;
+        after = page.next;
+      }
+      const lengths = [...from.lengths];
+      if (entries.length) lengths[lengths.length - 1]--; // it counts the last entry verified, which comes first here
+      await this.receipts(countFeed(lengths, entries), run?.stop);
+      return { entries, whole: false };
     }
-    // Each epoch's log is its anchor and its entries; a restart is the first of the next epoch.
-    const lengths = from ? [...from.lengths] : [1];
-    for (const [i, e] of entries.entries()) {
-      const epoch = record(e) && record(e.restart) ? e.restart.epoch : 0;
-      // Nothing of the feed is verified yet: its number must not decide how long this runs.
-      if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 0 || epoch >= MAX_FEED_EPOCHS) throw invalid();
-      while (lengths.length <= epoch) lengths.push(1);
-      if (!from || i > 0) lengths[lengths.length - 1]++; // from counts its last entry already
+    return this.restored(vault, null, run);
+  }
+
+  // restored reads the whole feed, of which an answer before may have said that it was restored.
+  private async restored(vault: string, said: Pending | null, run?: Run) {
+    const rest = this.wholeFeed(vault, said, run);
+    return { entries: (await rest.next()).value ?? [], whole: true, rest };
+  }
+
+  // wholeFeed gives the feed from its start in parts small enough that the page goes on receiving
+  // while the device verifies one. Of the pages it reads only one ahead, and none that nothing
+  // could stop (run). The witness has its receipts before the last page's parts.
+  private async *wholeFeed(vault: string, said: Pending | null, run?: Run): AsyncGenerator<unknown[]> {
+    const lengths = [1];
+    let page = await this.feedPage(vault, 0, run?.stop);
+    this.pending = said ?? page.pending;
+    for (;;) {
+      if (page.pending.feed !== this.pending.feed || page.pending.membership !== this.pending.membership) throw new Error(RESTORE_MOVED);
+      const { entries, next } = page, ahead = next !== null && run ? this.feedPage(vault, next, run.stop) : null;
+      if (ahead) { run!.asked.push(ahead); ahead.catch(() => {}); } // a failure counts when the device gets there
+      countFeed(lengths, entries);
+      if (next === null) await this.receipts(lengths, run?.stop);
+      for (let at = 0; at < entries.length; at += FEED_PART) {
+        yield entries.slice(at, at + FEED_PART);
+        if (ahead) await turn();
+      }
+      if (next === null) return;
+      page = await (ahead ?? this.feedPage(vault, next, run?.stop));
     }
+  }
+
+  // feedPage reads one page; next is where the following one starts, null after the last.
+  private async feedPage(vault: string, after: number, stop?: AbortSignal): Promise<{ entries: unknown[]; next: number | null; pending: Pending }> {
+    const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop);
+    if (!record(page) || !Array.isArray(page.entries)) throw invalid();
+    const pending = { feed: page.restored === true, membership: page.membership_restored === true, closed: page.closed === true };
+    if (!page.entries.length || page.more !== true) return { entries: page.entries, next: null, pending };
+    const next = Number(page.next);
+    if (!(next > after)) throw invalid();
+    return { entries: page.entries, next, pending };
+  }
+
+  // receipts gives the witness the receipts it lacks for every epoch up to the newest restart's,
+  // skipped ones included. lengths are the epochs' logs' (countFeed).
+  private async receipts(lengths: number[], stop?: AbortSignal): Promise<void> {
     this.newest.clear();
     const logs = [...lengths, 0].map((_, Epoch) => this.b.call<string>('treeFeedLog', { Epoch })), next = logs[lengths.length];
     this.feedLogs = logs;
@@ -1115,7 +1180,6 @@ export class VaultSession {
       // An epoch the feed does not hold but the witness knows is a restart the server hides.
       this.known(next, stop).then(cp => { this.newest.set(next, cp); }),
     ]);
-    return { entries, whole: !from };
   }
 
   // check runs the WebAssembly's device (rollback spec §4.3–§5.2): every floor, the cancelled list,
@@ -1148,20 +1212,21 @@ export class VaultSession {
       this.uncheck(vault);
       this.checkpoints.clear();
       this.failure = null;
-      const seen = this.seenRecord(), early: Promise<unknown>[] = [], unused = new AbortController();
+      const seen = this.seenRecord(), asked: Promise<unknown>[] = [], unused = new AbortController();
       // The device has its answer: what it did not use is stopped, however long it would take. A
       // wipe one of those requests was answered with counts like any other.
-      const settled = async () => { unused.abort(); await Promise.allSettled(early); if (this.isWiped()) throw new DeviceWiped(); };
+      const settled = async () => { unused.abort(); await Promise.allSettled(asked); if (this.isWiped()) throw new DeviceWiped(); };
       let r: Outcome;
       try {
         r = await this.recordLocked(async () => {
-          const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [], Whole: ordered }, this.transport(vault, seen, ordered ? undefined : { asked: early, stop: unused.signal }));
+          const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [], Whole: ordered }, this.transport(vault, seen, { asked, stop: unused.signal, early: !ordered }));
           if (SHOWN.has(r.code) && r.shown) this.reportPin(seen);
           return r;
         });
       } catch (e) {
         await settled();
         if (this.failure instanceof Error && this.failure.message === MEMBERS_MOVED && attempt < 2) { await this.open(vault); continue; }
+        if (this.failure instanceof Error && this.failure.message === RESTORE_MOVED && ++moved <= 4) { attempt--; continue; }
         throw this.failure ?? e;
       }
       await settled();
@@ -1170,7 +1235,7 @@ export class VaultSession {
       // acknowledge a restart, also the last that is behind. An unrecorded vault is one whose record had no answer,
       // whatever the order.
       const refused = r.code === 'behind' ? attempt > 0 : r.code !== 'unrecorded' && !(SHOWN.has(r.code) && r.shown);
-      if (refused && early.length) { ordered = true; attempt--; continue; }
+      if (refused && !ordered && asked.length) { ordered = true; attempt--; continue; }
       if (r.code === 'behind' && attempt < 2) continue;
       if (SHOWN.has(r.code) && r.shown) {
         if (!await this.unmoved(vault, seen, r.shown)) {
