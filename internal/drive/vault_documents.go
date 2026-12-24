@@ -160,6 +160,11 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 	if current != r.Number-1 {
 		return vault.ErrConflict
 	}
+	if r.Number == 1 {
+		if gone, err := cleanedUp(ctx, q, r.Org, r.Vault, r.File); err != nil || gone {
+			return cmp.Or(err, vault.ErrConflict)
+		}
+	}
 	// A trashed or purged file, or one inside a trashed folder, takes no new version until it
 	// is restored. A folder takes none.
 	item, _, err := vaultItemRow(ctx, q, r.Org, r.Vault, r.File)
@@ -372,6 +377,11 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 	}
 	if err != nil {
 		return err
+	}
+	if r.Number == 1 {
+		if err := markUnplaced(ctx, tx, r.Org, r.Vault, r.File, clock()); err != nil {
+			return err
+		}
 	}
 	if err := s.appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "version", manifest, &vault.FeedEntry{Revision: &r}, in, clock()); err != nil {
 		return err

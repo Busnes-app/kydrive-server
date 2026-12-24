@@ -178,6 +178,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	removalsSchema,
 	unreadAccountsSchema,
 	orgExportSchema,
+	// Encrypted files nobody placed yet (vault_unplaced.go); drive schema 64.
+	vaultUnplacedSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser

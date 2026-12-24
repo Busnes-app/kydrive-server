@@ -271,7 +271,7 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 		if method != "GET" {
 			body = []byte(`{}`)
 		}
-		return serve(v.srv, b.request(method, path, body, "Origin", b.origin, "KyIdentity-Device-Key", "k", "KyIdentity-Date", "1", "KyIdentity-Nonce", "n", "KyIdentity-Signature", "s"))
+		return serve(v.srv, b.request(method, path, body, "Origin", b.origin, "KyDrive-Vault", id, "KyIdentity-Device-Key", "k", "KyIdentity-Date", "1", "KyIdentity-Nonce", "n", "KyIdentity-Signature", "s"))
 	}
 	for _, route := range reads {
 		if w := call(route); strings.Contains(w.Body.String(), exportRefusal) || w.Code == 401 {
@@ -355,7 +355,7 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 		nobody := send(t, v.srv, method, path, body, nil, "").Code
 		for who, code := range map[string]int{
 			"session": send(t, v.srv, method, path, body, cookie, "").Code,
-			"browser": serve(v.srv, b.request(method, path, []byte(body), "Origin", b.origin)).Code,
+			"browser": serve(v.srv, b.request(method, path, []byte(body), "Origin", b.origin, "KyDrive-Vault", v.head.Vault)).Code,
 		} {
 			if code != http.StatusUnauthorized && code != http.StatusForbidden && code != nobody {
 				got = append(got, fmt.Sprintf("%s: %s %d", who, route, code))

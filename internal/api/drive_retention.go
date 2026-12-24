@@ -84,6 +84,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("vault retention blob cleanup: %s", qmark.LogText(err))
 		}
+		blobs, err = s.store.Drive().PurgeUnplaced(ctx, time.Now())
+		if err != nil && ctx.Err() == nil {
+			log.Printf("unplaced file cleanup: %s", qmark.LogText(err))
+		}
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
+			log.Printf("unplaced file blob cleanup: %s", qmark.LogText(err))
+		}
 		// Deleted workspaces wait the drive-wide trash age too; 0 keeps them until restored.
 		blobs, err = s.store.Drive().PurgeDeletedWorkspaces(ctx, time.Now(), days)
 		if err != nil && ctx.Err() == nil {

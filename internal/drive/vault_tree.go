@@ -213,6 +213,12 @@ func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement s
 		if found && (item.kind != "" || item.state == vaultPurged) {
 			return nil, vault.ErrConflict
 		}
+		if gone, err := cleanedUp(ctx, tx, org, id, d.File); err != nil || gone {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_unplaced WHERE org_id=? AND vault_id=? AND file_id=?`, org, id, d.File); err != nil {
+			return nil, err
+		}
 		// Versions uploaded before placement make the ID a file's.
 		if latest, err := vaultLatest(ctx, tx, org, id, d.File); err != nil || (latest > 0 && d.Kind == vault.FolderItem) {
 			return nil, cmp.Or(err, vault.ErrConflict)

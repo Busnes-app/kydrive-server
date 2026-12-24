@@ -425,6 +425,8 @@ var noChange = map[string]string{
 	"PruneVaultIntents":          "write intent bookkeeping",
 	"VaultTree":                  "read",
 	"ApplyVaultRetention":        "separate vault catalogue",
+	"PurgeUnplaced":              "separate vault catalogue",
+	"VaultWitnessLog":            "read",
 	"VaultNotices":               "read",
 	"FencedVaultFeeds":           "read",
 	"PendingVaultRestartReports": "report outbox only",
