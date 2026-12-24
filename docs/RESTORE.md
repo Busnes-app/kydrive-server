@@ -156,13 +156,17 @@ them (logged `ALERT storage pool`). Never change a sequence by hand: list them w
 report applies, and the org writes again once it is answered. To do it for every org at once,
 stop every KyDrive server and run `kydrive-server storage-seq -all`: each org's next report counts
 from the current time in milliseconds, which is past any number KyIdentity holds, and orgs that
-were already answered `stale` are reported again. It writes one line to the platform log.
+were already answered `stale` are reported again. It writes one line to the platform log. With `-all`
+the command waits until nobody else is connected to the database, and refuses if the database's clock
+is more than 5 seconds away from this computer's.
 
-The restore reset clears the bulk suite-group cursor and staged memberships. No customer
-organization is served until the elected worker has scanned KyIdentity's group feed from
-`since=0` through its tail and applied that organization's changes. The scan does not
-archive a workspace whose group is absent rather than explicitly archived. Reconcile
-such workspaces and any restored permissions with the current directory before reopening.
+The restore reset clears the bulk suite-group cursor and staged memberships, and on a multi-tenant
+database who is in which group: that is as old as the backup, and somebody taken out of a group since
+must not reach its workspace again. The groups and their workspaces stay. On a self-hosted server let
+the elected worker scan KyIdentity's group feed from `since=0` through its tail before exposing the
+restored cell, and check that the staged changes applied. The scan does not archive a workspace whose
+group is absent rather than explicitly archived. Reconcile such workspaces and any restored permissions
+with the current directory before reopening.
 
 ## Restoring a hosted database in place
 
@@ -192,14 +196,17 @@ and member lists from the time of the backup.
      -restore-id <label of the backup> -reason "<why it was restored>"
    ```
 
-   In one transaction it ends every session, linked computer and phone, service token, sharing
-   link, public link and unfinished upload; keeps what an offline device must still be told (below); closes every encrypted folder; makes KyDrive read
+   In one transaction it ends every session, linked computer and phone, app password, service token,
+   sharing link, public link, KyPost ticket and unfinished upload; keeps what an offline device must still be
+   told (below); marks every account as not yet sent by KyIdentity (step 6); empties the groups;
+   closes every encrypted folder; makes KyDrive read
    KyIdentity's organizations and erasures again from the start; starts new numbers for the storage
    reports of every organization (as `storage-seq -all` does); and records the restore in the
    platform log. It is done completely or not at all. The same `-restore-id` a second time changes
-   nothing, so a run whose end you did not see can be repeated. If the database was used since that
-   fence, it refuses the old label: a backup of a fenced database carries it too. Give every restore
-   a label of its own.
+   nothing, so a run whose end you did not see can be repeated, until a KyDrive server has started on
+   the database: from then on the old label is refused, as a backup of a fenced database carries it
+   too. Give every restore a label of its own. A server from a release that doesn't know this command
+   leaves no trace of its start, so after one ran on the database, use a new label in any case.
 
    While another session is connected to the database it waits, for up to 2 minutes, and prints which
    database users are connected and how often. It needs that also when every server has stopped:
@@ -212,20 +219,33 @@ and member lists from the time of the backup.
    It refuses, before it changes anything (the schema included), when somebody else stays connected to
    the database, when the cells are not
    the ones the database served, when none of the files it looks for is in the configured storage,
-   when the database is from a newer release, and when the clock of the database or of the witness is
+   when the deployment key or the staff organization is not the database's, when a bulk restore has
+   superseded the database, when the database is from a newer release, and when the clock of the database or of the witness is
    more than 5 seconds away from this computer's: set the clocks right first. If the witness is ahead of no folder, nothing shows
    that this database was restored; add `-without-evidence` if you know that it was. The
    platform log keeps that.
 4. Run `missing-files` to the end (below) and bring back what the database names.
-5. Start KyDrive. It serves customers once it has read both lists to their end and has then applied
-   KyIdentity's groups, so that nobody taken out of a group since reaches its workspace again. It logs
-   its progress, and alerts after 30 minutes. If one group can't be applied, its organization waits;
-   the log names the group.
-6. Have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under the connected systems
-   in KyIdentity's administration. Its lists of organizations and deleted accounts don't say who is
-   disabled. Until then an account that was disabled after the backup looks active in KyDrive, but nobody
-   gets in with it: step 3 ended its sign-ins, devices, tokens and links, and a new sign-in goes through
-   KyIdentity, which refuses it.
+5. Start KyDrive. It serves customers once it has read both lists to their end. It logs its progress,
+   and alerts after 30 minutes.
+6. **Right after that**, have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under
+   the connected systems in KyIdentity's administration. Its lists of organizations and deleted accounts
+   don't say who is disabled, so this step can't be left out. Until it is done:
+
+   - An account that was disabled after the backup is still shown as active, in the lists of people and
+     members and to KyPost. Nobody gets in with it: step 3 ended its sign-ins, devices, tokens and links,
+     and a new sign-in goes through KyIdentity, which refuses it.
+   - Every computer and phone that was linked gets "try again" instead of being signed out.
+   - Who deleted their account loses their access at once, but their files are erased only when everybody
+     they had shared some of them with has been sent. **After 24 hours that is no longer waited for**, and
+     whoever has not been sent by then doesn't get those files.
+
+   Six hours after step 3 the server logs `ALERT restore: KyIdentity has not sent … accounts`, with their
+   number and the time of the restore, once an hour until none is left. If accounts are left although the resync ran to
+   its end, KyIdentity doesn't know them at this connection, or couldn't deliver them. Look there for
+   failed deliveries and run it again. You need not do anything about the rest: 30 days after the
+   restore they count as what the backup says, which signs their devices out, and the alert ends.
+   Accounts of people for whom KyDrive is turned off are not in the number. They are sent when it is
+   turned on again.
 
 If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
 number above this computer's clock (the clock was ahead before the restore). It has refused one more
@@ -233,14 +253,15 @@ report, and the number it holds is now recorded. Stop every KyDrive server, run
 `kydrive-server storage-seq -all`, which starts from that number, and start them. It is safe to
 repeat.
 
-**What offline devices are told.** A device that was linked at the time of the backup is only signed
-out. One that was to delete its copies at that time still does so:
+**What offline devices are told.** A device that was linked at the time of the backup
+gets "try again" and keeps its files until step 6 has shown what its account is now, and is then only
+signed out if the account is active. One that was to delete its copies at that time still does so:
 
 - if somebody confirmed "sign out and delete" for it, or its account or organization was
   deleted for good: at its next contact;
 - if its account was disabled, then or earlier: once step 6 has shown that it is disabled now. Until
   then the device gets "try again" and keeps its files. If the account is active, the device is only
-  signed out, and a removal the person had asked for but not confirmed waits for them again.
+  signed out. A removal the person had asked for but not confirmed can be confirmed all along.
 
 An account that was disabled or deleted after the backup is treated the same way once KyIdentity has
 sent it.

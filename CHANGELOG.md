@@ -10,8 +10,12 @@ Interface and behaviour changes, newest first.
   the start, and storage reports get new numbers. An offline device that was to delete its copies still learns
   so. Without `-confirm` it only reports
   (`docs/RESTORE.md`, "Restoring a hosted database in place").
-- **After a restore, a hosted server serves an organization only once KyIdentity's groups are applied.**
-  Until then somebody taken out of a group since the backup could have opened its workspace.
+- **After a restore of a hosted database, KyIdentity has to send every account again** ("Resync directory"). Until an
+  account has come, its devices are told to try again, and an erasure waits up to a day for the people
+  the files were shared with. The server alerts after six hours (`docs/RESTORE.md`, step 6).
+- **A restore of a hosted database empties its groups.** Who was in them is as old as the backup, and a hosted
+  server doesn't read KyIdentity's groups. The groups and their workspaces stay.
+- **Nothing is removed from the trash of an encrypted folder that a restore closed** until it is open again.
 - **A confirmed "sign out and delete" holds for a year from the day the account is disabled**, if that
   comes later, as it already does when an account is deleted. A server whose policy keeps files on
   devices doesn't extend it.
@@ -19,7 +23,7 @@ Interface and behaviour changes, newest first.
   The page says so to everybody else, and only managers get the list of files until then. On a self-hosted server restored folders can be read meanwhile,
   as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
-  restore**, instead of one command for each.
+  restore**, instead of one command for each. It runs only while nobody else is connected to the database.
 - **KyDrive sets its transaction level itself once it is connected to PostgreSQL,** no longer as a
   startup parameter, so PgBouncer needs no exception for it. PgBouncer must be in session mode. A
   direct connection behaves as before.

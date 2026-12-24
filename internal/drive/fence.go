@@ -155,7 +155,7 @@ func CheckRestored(ctx context.Context, db *sql.DB, key []byte, t Tenancy) error
 
 // restoredTables are the grants a fence ends, by what an operator calls them.
 var restoredTables = []struct{ name, table string }{
-	{"sessions", "sessions"}, {"computers and phones", "drive_devices WHERE revoked_at=0"}, {"service tokens", "drive_service_tokens"},
+	{"sessions", "sessions"}, {"computers and phones", "drive_devices WHERE revoked_at=0"}, {"app passwords", "drive_app_passwords"}, {"service tokens", "drive_service_tokens"},
 	{"sharing links", "drive_links"}, {"public links", "drive_public_links"}, {"unfinished uploads", "drive_upload_sessions"},
 	{"unfinished encrypted uploads", "drive_vault_uploads"}, {"group memberships", "group_members"},
 }

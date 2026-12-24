@@ -2,15 +2,12 @@ package drive_test
 
 import (
 	"context"
-	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
-	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
@@ -117,91 +114,6 @@ func TestRestoreReplayHoldsCustomerOrgs(t *testing.T) {
 	noErr(t, "head", err)
 	if _, replaying, _ := o.d.RestoreReplay(o.ctx); replaying || !served("org-a") {
 		t.Fatal("reaching the feed's head did not end the replay")
-	}
-}
-
-// A restored database knows who was in a group when it was backed up. Its customer orgs are served
-// only once KyIdentity's groups were read to the end and applied: somebody taken out since never
-// reaches the group's workspace again. A group that fails holds its own org only.
-func TestRestoredOrgsWaitForTheirGroups(t *testing.T) {
-	t.Parallel()
-	o := poolOrgs(t)
-	for _, u := range []string{"a1", "a2", "b1"} {
-		o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-'||id WHERE id=?`, u)
-	}
-	group := func(org, id, state string, members ...string) suitedir.GroupChange {
-		return suitedir.GroupChange{OrgID: org, Group: suitedir.Group{ID: id, Name: id, Slug: id, State: state, Members: members}}
-	}
-	read := func(position string, groups ...suitedir.GroupChange) error {
-		t.Helper()
-		from, err := o.d.SuiteFeedCursor(o.ctx)
-		noErr(t, "cursor", err)
-		to := drive.SuiteFeedCursor{Position: position}
-		noErr(t, "stage", o.d.StageSuiteFeed(o.ctx, from, to, groups))
-		return o.d.ReconcileSuiteFeed(o.ctx, to)
-	}
-	noErr(t, "groups", read("1", group("org-a", "g-a", suitedir.GroupActive, "sub-a1", "sub-a2"), group("org-b", "g-b", suitedir.GroupActive, "sub-b1")))
-	workspace := strs(t, o.db, `SELECT workspace FROM drive_suite_groups WHERE kyid='g-a'`)[0]
-	reach := func(user string) error { _, err := o.d.Files(o.ctx, user, workspace, false); return err }
-	noErr(t, "before", reach("a1"))
-
-	st, err := store.Open(o.ctx, o.cfg, testdb.Key)
-	noErr(t, "open", err)
-	defer st.Close()
-	if _, err := st.(*store.SQLStore).FenceRestored(o.ctx, drive.RestoredFence{Restore: "r1", Reason: "test", At: time.Now()}, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	waits := func(when string, orgs ...string) {
-		t.Helper()
-		for _, org := range []string{"org-a", "org-b"} {
-			want := error(nil)
-			if slices.Contains(orgs, org) {
-				want = drive.ErrHeld
-			}
-			if _, err := o.d.OrgStanding(o.ctx, org); !errors.Is(err, want) {
-				t.Fatalf("%s, %s: %v, want %v", when, org, err, want)
-			}
-		}
-	}
-	waits("fenced", "org-a", "org-b")
-	noErr(t, "groups before the orgs", read("1"))
-	waits("the groups came first", "org-a", "org-b")
-	_, err = o.d.ApplyOrgs(o.ctx, nil, 1)
-	noErr(t, "orgs", err)
-	waits("orgs read", "org-a", "org-b")
-	if err := reach("a1"); !errors.Is(err, drive.ErrHeld) {
-		t.Fatalf("before the groups: %v", err)
-	}
-	if testdb.Postgres() {
-		o.exec(t, `CREATE FUNCTION keep_b1() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN IF OLD.user_id='b1' THEN RAISE EXCEPTION 'boom'; END IF; RETURN OLD; END$t$`)
-		o.exec(t, `CREATE TRIGGER keep_b1 BEFORE DELETE ON group_members FOR EACH ROW EXECUTE FUNCTION keep_b1()`)
-	} else {
-		o.exec(t, `CREATE TRIGGER keep_b1 BEFORE DELETE ON group_members WHEN OLD.user_id='b1' BEGIN SELECT RAISE(ABORT,'boom'); END`)
-	}
-	if err := read("2", group("org-a", "g-a", suitedir.GroupActive, "sub-a2"), group("org-b", "g-b", suitedir.GroupActive)); err == nil || !strings.Contains(err.Error(), "g-b") {
-		t.Fatalf("the failure was not reported: %v", err)
-	}
-	waits("one group failed", "org-b")
-	if err := reach("a1"); err == nil || errors.Is(err, drive.ErrHeld) {
-		t.Fatalf("a1 was taken out of the group: %v", err)
-	}
-	noErr(t, "a2", reach("a2"))
-	o.exec(t, `DROP TRIGGER keep_b1`+map[bool]string{true: ` ON group_members`}[testdb.Postgres()])
-	noErr(t, "the next pass", read("2"))
-	waits("all applied")
-
-	// What a stopped or deleted org is told does not wait for its groups.
-	o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES('groups_unread:org-a','1',CURRENT_TIMESTAMP),('groups_unread:org-b','1',CURRENT_TIMESTAMP)`)
-	o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
-	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
-	for org, want := range map[string]error{"org-a": drive.ErrOrgNotActive, "org-b": drive.ErrDenied} {
-		if _, err := o.d.OrgStanding(o.ctx, org); !errors.Is(err, want) {
-			t.Fatalf("%s: %v, want %v", org, err, want)
-		}
-	}
-	noErr(t, "groups", read("3"))
-	if got := strs(t, o.db, `SELECT key FROM server_settings WHERE key LIKE 'groups_unread:%'`); !slices.Equal(got, []string{"groups_unread:org-a"}) {
-		t.Fatalf("still waiting: %v", got)
 	}
 }
 

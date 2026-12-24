@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,16 +9,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
+	"github.com/Busnes-app/ky-primitives/syncauth"
+	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -83,6 +90,11 @@ func newRestored(t *testing.T) *restored {
 	r.exec(`INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used) VALUES('d','ann',?,'Phone','android','h',?,?)`, fenceOrg, time.Now().UTC().Format(time.RFC3339Nano), time.Now().Unix())
 	r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_since','4',CURRENT_TIMESTAMP),(?,'3',CURRENT_TIMESTAMP),(?,?,CURRENT_TIMESTAMP)`,
 		store.ErasedSince, drive.OrgsFreshUntil, fmt.Sprint(time.Now().Add(time.Hour).Unix()))
+	r.exec(`INSERT INTO groups(id,display_name,external_id,created_at,updated_at,org_id) VALUES('g','Family','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, fenceOrg)
+	r.exec(`INSERT INTO group_members VALUES('g','ann')`)
+	r.exec(`INSERT INTO drive_suite_feed(org_id,kyid,name,slug,state,pending) VALUES(?,'family','Family','family','active',?)`, fenceOrg, true)
+	r.exec(`INSERT INTO drive_peer_tickets(id,token_hash,owner,name,size,expires,pairing,org_id) VALUES('t','t','ann','x',1,?,'p',?)`, time.Now().Add(time.Hour).Unix(), fenceOrg)
+	r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('suite_groups_cursor','{}',CURRENT_TIMESTAMP)`)
 	for _, name := range []string{"agree", "ahead"} {
 		first := vault.Link{Sequence: 1, Record: vault.Digest([]byte(name))}
 		log := first.Hash()
@@ -286,60 +298,161 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if n := r.count(`SELECT COUNT(*) FROM drive_events WHERE action='platform.restore_fenced' AND resource LIKE '%20261223-010203F%rehearsal%ahead of 1 encrypted folders%ended=%1 sessions%'`); n != 1 {
 		t.Error("not in the platform log")
 	}
-	// Again for the same restore: a retry.
+	for what, q := range map[string]string{
+		"KyPost tickets": `SELECT COUNT(*) FROM drive_peer_tickets`, "group memberships": `SELECT COUNT(*) FROM group_members`,
+		"group changes": `SELECT COUNT(*) FROM drive_suite_feed`, "groups' cursor": `SELECT COUNT(*) FROM server_settings WHERE key='suite_groups_cursor'`,
+	} {
+		if n := r.count(q); n != 0 {
+			t.Errorf("%d %s left", n, what)
+		}
+	}
+	if groups, unread := r.count(`SELECT COUNT(*) FROM groups`), r.count(`SELECT COUNT(*) FROM drive_unread_accounts WHERE user_id='ann'`); groups != 1 || unread != 1 {
+		t.Errorf("%d groups and %d unread accounts, want 1 and 1", groups, unread)
+	}
+	// Again for the same restore: a retry, before a server runs.
 	if out, err = r.run(confirmed("20261223-010203F")); err != nil || !strings.Contains(out, "Already done for 20261223-010203F") {
 		t.Fatalf("again: %v\n%s", err, out)
 	}
-	fenceAgain := func() (bool, error) { // what a second run at the same moment meets in its transaction
-		st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
+	fenceAgain := func(open func() (store.Store, error)) (bool, error) { // what a second run meets that read its report before the first one ended
+		r.db.Close()
+		defer func() { r.db = testdb.Open(t, r.cfg.Database) }()
+		st, err := open()
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer st.Close()
-		r.db.Close()
-		done, err := st.FenceRestored(t.Context(), drive.RestoredFence{Restore: "20261223-010203F"}, "", "")
-		r.db = testdb.Open(t, r.cfg.Database)
-		return done, err
+		return st.FenceRestored(t.Context(), drive.RestoredFence{Restore: "20261223-010203F"}, "", "again")
 	}
-	if done, err := fenceAgain(); err != nil && !errors.Is(err, store.ErrFenceSessions) || done {
-		t.Fatalf("at the same moment: %v %v", done, err)
+	t.Setenv("PGAPPNAME", "again")
+	if done, err := fenceAgain(func() (store.Store, error) {
+		return store.OpenAlone(t.Context(), r.cfg.Database, testdb.Key, "again")
+	}); err != nil || done {
+		t.Fatalf("in the transaction: %v %v", done, err)
 	}
-	// Used since, it may be a backup of that use that was restored: the old label is no answer.
+	// A server used it since: it may be a backup of that use that was restored, so the old label is no answer.
+	if done, err := fenceAgain(func() (store.Store, error) { return store.Open(t.Context(), r.cfg.Database, testdb.Key) }); !errors.Is(err, drive.ErrFenceUsed) || done {
+		t.Fatalf("in the transaction, after a server's start: %v %v", done, err)
+	}
 	now := time.Now().UTC()
-	for name, q := range map[string][3]any{
-		"a sign-in":       {`INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at) VALUES('new','ann','','',?,?)`, now, now.Add(time.Hour)},
-		"a linked device": {`INSERT INTO drive_devices(id,user_id,org_id,name,platform,hash,created,last_used) VALUES('new','ann',?,'Phone','ios','new',?,1)`, fenceOrg, now.Format(time.RFC3339Nano)},
-		"activity":        {`INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES('new','ann','file.created','f',?,?)`, now.Add(time.Second).Format(time.RFC3339Nano), fenceOrg},
-		"a server ran":    {`DELETE FROM server_settings WHERE key=? AND ?<>''`, drive.RestoreReplaySetting, "x"},
-	} {
-		r.exec(q[0].(string), q[1:]...)
-		if out, err = r.run(confirmed("20261223-010203F")); !errors.Is(err, drive.ErrFenceUsed) || !strings.Contains(err.Error(), "-restore-id of its own") || !strings.Contains(out, "Since then: ") {
-			t.Fatalf("%s: %v\n%s", name, err, out)
-		}
-		if done, err := fenceAgain(); err == nil || done {
-			t.Fatalf("%s, at the same moment: %v %v", name, done, err)
-		}
-		if name == "a sign-in" && r.count(`SELECT COUNT(*) FROM sessions`) != 1 {
-			t.Fatal("the refusal ended a session")
-		}
-		r.exec(`DELETE FROM sessions`)
-		r.exec(`DELETE FROM drive_devices WHERE id='new'`)
-		r.exec(`DELETE FROM drive_events WHERE id='new'`)
-		r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1',CURRENT_TIMESTAMP) ON CONFLICT(key) DO NOTHING`, drive.RestoreReplaySetting)
-	}
 	r.exec(`INSERT INTO sessions(token_hash,user_id,user_agent,ip_address,created_at,expires_at) VALUES('new','ann','','',?,?)`, now, now.Add(time.Hour))
+	if out, err = r.run(confirmed("20261223-010203F")); !errors.Is(err, drive.ErrFenceUsed) || !strings.Contains(err.Error(), "-restore-id of its own") || !strings.Contains(out, "Since then: ") {
+		t.Fatalf("after a server's start: %v\n%s", err, out)
+	}
+	if r.count(`SELECT COUNT(*) FROM sessions`) != 1 {
+		t.Fatal("the refusal ended a session")
+	}
 	if out, err = r.run(confirmed("20261224-010203F")); err != nil || !strings.Contains(out, "\nDone.") || r.count(`SELECT COUNT(*) FROM sessions`) != 0 {
 		t.Fatalf("another restore: %v\n%s", err, out)
 	}
+	// Restored from a backup made before any server ran on it: nothing used it, but it is another restore.
+	if out, err = r.run(confirmed("20261225-010203F")); err != nil || !strings.Contains(out, "\nDone.") {
+		t.Fatalf("a third restore: %v\n%s", err, out)
+	}
 }
 
-// What offline devices are told after a fence. A link that was live is unknown, and one that was to
-// wipe is neither told to nor forgotten, until KyIdentity has sent the account's state again.
+// Two operators, or a Job that ran twice, fence the same restore at the same moment: one does it, and the
+// other says so. Both are processes of their own, as each names its sessions in its environment.
+func TestTwoFencesAtOnce(t *testing.T) {
+	const which = "KYDRIVE_TEST_FENCE_ON"
+	if dsn := os.Getenv(which); dsn != "" { // one of the two
+		aloneEvery = 50 * time.Millisecond
+		cfg := &config.Config{Database: config.DatabaseConfig{Driver: "postgres", DSN: dsn, Tenancy: drive.TenancyMulti, StaffOrg: fenceStaff, Cells: []string{"eu-1"}, MaxOpenConns: 10, DataDir: t.TempDir()}}
+		cfg.Security.EncryptionKey = testdb.Key
+		in := confirmed("one")
+		in.force = true
+		if err := fenceOn(t.Context(), cfg, in, os.Stdout); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if !testdb.Postgres() {
+		t.Skip("SQLite has one process at a time (store.LockSQLite)")
+	}
+	r := newRestored(t)
+	r.db.Close()
+	outs, errs := make([]string, 2), make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range outs {
+		wg.Go(func() {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTwoFencesAtOnce$")
+			cmd.Env = append(os.Environ(), which+"="+r.cfg.Database.DSN)
+			out, err := cmd.CombinedOutput()
+			outs[i], errs[i] = string(out), err
+		})
+	}
+	wg.Wait()
+	r.db = testdb.Open(t, r.cfg.Database)
+	both := outs[0] + outs[1]
+	if errs[0] != nil || errs[1] != nil || strings.Count(both, "\nDone.") != 1 || strings.Count(both, "Already done") != 1 {
+		t.Fatalf("%v %v\n%s\n---\n%s", errs[0], errs[1], outs[0], outs[1])
+	}
+	if n := r.count(`SELECT COUNT(*) FROM drive_events WHERE action='platform.restore_fenced'`); n != 1 {
+		t.Fatalf("fenced %d times", n)
+	}
+}
+
+// serve starts a server on the fenced database as runServer does, with KyIdentity's lists of organizations
+// and deleted accounts, and returns once it has read them.
+func (r *restored) serve(erased string) *api.Server {
+	r.t.Helper()
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		body := map[string]string{
+			"/api/suite/orgs":   fmt.Sprintf(`{"orgs":[{"id":%q,"status":"active","revision":4,"enabled":true,"home_region":"eu-1","quotas":{}}]}`, fenceOrg),
+			"/api/suite/erased": fmt.Sprintf(`{"subjects":[{"sub":%q,"org_id":%q,"revision":3}]}`, erased, fenceOrg),
+		}[q.URL.Path]
+		if since, _ := strconv.Atoi(q.URL.Query().Get("since")); since > 0 { // nothing after the backup
+			body = map[string]string{"/api/suite/orgs": `{"orgs":[]}`, "/api/suite/erased": `{"subjects":[]}`}[q.URL.Path]
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	r.t.Cleanup(idp.Close)
+	cfg := *r.cfg
+	cfg.Security.SessionSecret = strings.Repeat("s", 32)
+	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret, cfg.SSO.KySignOnHMACSecret = true, idp.URL, "drive", "secret", fenceHook
+	st, err := store.Open(r.t.Context(), cfg.Database, testdb.Key)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { st.Close() })
+	srv := api.NewServer(&cfg, st)
+	r.t.Cleanup(srv.Close)
+	ctx, stop := context.WithCancel(r.t.Context())
+	jobs := startJobs(ctx, st, srv.RunSuiteOrgs)
+	r.t.Cleanup(func() { stop(); <-jobs[0] })
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, active, err := st.Drive().OrgActive(ctx, fenceOrg); err == nil && active {
+			return srv
+		} else if time.Now().After(end) {
+			r.t.Fatal("the organization is not served", err)
+		}
+	}
+}
+
+const fenceHook = "0123456789abcdef0123456789abcdef"
+
+// send delivers KyIdentity's signed notice about user, whose subject is "sub-"+user.
+func (r *restored) send(srv http.Handler, user string, active bool, rev int, reason string) {
+	r.t.Helper()
+	body := fmt.Appendf(nil, `{"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"id":%q,"userName":%q,"active":%t,"meta":{"version":"W/\"%d\""},"org_id":%q,"ky_reason":%q}`, "sub-"+user, user, active, rev, fenceOrg, reason)
+	q := httptest.NewRequest(http.MethodPost, "/api/sso/kysignon/sync", bytes.NewReader(body))
+	h, err := syncauth.Sign([]byte(fenceHook), time.Now(), "user.updated", uuid.NewString(), body)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	h.Apply(q)
+	w := httptest.NewRecorder()
+	if srv.ServeHTTP(w, q); w.Code != http.StatusOK {
+		r.t.Fatalf("%s at %d: %d %s", user, rev, w.Code, w.Body)
+	}
+}
+
+// What offline devices are told after a fence, by a server started on that database: "try again" for a
+// link that was live and for one that was to wipe, until KyIdentity has sent the account's state again.
 func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	r := newRestored(t)
 	ago := func(days int) int64 { return time.Now().AddDate(0, 0, -days).Unix() }
-	for _, user := range []string{"still-off", "back", "off-later", "deleted-later"} {
-		status := map[bool]string{true: "active", false: "inactive"}[strings.HasSuffix(user, "later")]
+	for _, user := range []string{"still-off", "back", "off-later", "still-on", "deleted-later"} {
+		status := map[bool]string{true: "active", false: "inactive"}[strings.HasSuffix(user, "later") || user == "still-on"]
 		r.exec(`INSERT INTO users(id,username,email,display_name,role,status,sso_provider,sso_subject,directory_rev,created_at,updated_at,org_id) VALUES(?,?,?,'','user',?,'kysignon',?,5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`,
 			user, user, user+"@local.test", status, "sub-"+user, fenceOrg)
 	}
@@ -352,88 +465,58 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 	stillOff, stillOffPC := token("still-off", "ios", ago(200), 3), token("still-off", "windows", ago(2), 3)
 	back, backPC := token("back", "android", ago(200), 3), token("back", "linux", ago(2), 3)
 	offLater, offLaterPC, deletedLater := token("off-later", "ios", 0, 0), token("off-later", "macos", 0, 0), token("deleted-later", "ios", 0, 0)
-	lost, asked, lifted := token("back", "ios", ago(3), 1), token("ann", "ios", ago(3), 2), token("ann", "linux", ago(3), 3)
+	stillOn, unlinked := token("still-on", "ios", 0, 0), token("still-on", "macos", ago(2), 0)
+	lost, asked := token("back", "ios", ago(3), 1), token("still-on", "windows", ago(3), 2)
 	askedOff, askedBack := token("still-off", "linux", ago(40), 4), token("back", "macos", ago(40), 4)
 	r.exec(`INSERT INTO drive_ended_devices(hash,ended,wipe) VALUES(?,?,1)`, fenceHash("kyd_gone"), ago(300))
 	if out, err := r.run(confirmed("one")); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	const held, unknown = "try again", "unknown"
-	want := func(when, token string, want any) {
+	srv := r.serve("sub-deleted-later")
+	const (
+		later   = `503 {"code":"unavailable","error":"KyDrive is temporarily unavailable; try again"}`
+		unknown = `401 {"error":"Invalid device credential"}`
+		wipe    = `401 {"error":"device_revoked","wipe":true}`
+		keep    = `401 {"error":"device_revoked","wipe":false}`
+		pending = `401 {"error":"device_wipe_pending"}`
+	)
+	hears := func(when string, want map[string][]string) {
 		t.Helper()
-		_, err := st.Drive().DeviceUser(t.Context(), token, func(string, *drive.DeviceKey) error { return nil })
-		var told drive.ErrDeviceRevoked
-		var got any
-		switch {
-		case errors.As(err, &told):
-			got = told
-		case errors.Is(err, drive.ErrHeld):
-			got = held
-		case errors.Is(err, drive.ErrDenied):
-			got = unknown
-		}
-		if got != want {
-			t.Errorf("%s, %s: %v (%v), want %v", when, token, got, err, want)
+		for answer, tokens := range want {
+			for _, token := range tokens {
+				q := httptest.NewRequest(http.MethodGet, "/api/drive/device", nil)
+				q.Header.Set("Authorization", "Bearer "+token)
+				w := httptest.NewRecorder()
+				srv.ServeHTTP(w, q)
+				if got := fmt.Sprintf("%d %s", w.Code, strings.TrimSpace(w.Body.String())); got != answer {
+					t.Errorf("%s, %s: %s, want %s", when, token, got, answer)
+				}
+			}
 		}
 	}
-	wipe, only := drive.ErrDeviceRevoked{Wipe: true}, drive.ErrDeviceRevoked{}
-	disabledBefore := func(when string, off, on, onAsked any) {
+	always := func(when string) { // nothing that KyIdentity can say changes these
 		t.Helper()
-		want(when+": a wipe not confirmed when it was disabled", askedOff, off)
-		want(when+": a wipe not confirmed when it was disabled", askedBack, onAsked)
-		for _, d := range []string{stillOff, stillOffPC} {
-			want(when, d, off)
-		}
-		want(when, backPC, on)
-		want(when, back, on)
-		want(when+": a wipe somebody confirmed", lost, wipe)
-		want(when+": one not confirmed yet", asked, drive.ErrDeviceRevoked{WipePending: true})
-		want(when+": deleted before the backup", "kyd_gone", wipe)
+		hears(when, map[string][]string{wipe: {lost, "kyd_gone", deletedLater}, pending: {asked}, keep: {unlinked}})
 	}
-	disabledBefore("fenced", held, held, held)
-	want("fenced: active again before the backup", lifted, held)
-	for _, d := range []string{offLater, offLaterPC, deletedLater} {
-		want("fenced", d, unknown)
-	}
-	// The organizations and the deleted accounts are read again. That says nothing about a disabled one.
-	r.exec(`DELETE FROM server_settings WHERE key=? OR key LIKE 'groups_unread:%'`, drive.RestoreReplaySetting)
-	r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, drive.OrgsFreshUntil, fmt.Sprint(time.Now().Add(time.Hour).Unix()))
-	disabledBefore("lists read", held, held, held)
-	update := func(user string, rev int64, active, paused bool) {
-		t.Helper()
-		if _, err := st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{ID: user, Provider: "kysignon", Subject: "sub-" + user, Username: user, Email: user + "@local.test", Active: active, Paused: paused, Revision: rev}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	always("lists read")
+	hears("lists read", map[string][]string{later: {stillOff, stillOffPC, back, backPC, offLater, offLaterPC, stillOn, askedOff, askedBack}})
 	// The app is off for the org: that says nothing about the person.
-	update("still-off", 5, false, true)
-	update("back", 6, false, true)
-	disabledBefore("app off", held, held, held)
-	// KyIdentity sends every account again: the disabled one at the revision it had.
-	update("still-off", 5, false, false)
-	update("back", 7, true, false)
-	update("off-later", 6, false, false)
-	disabledBefore("sent again", wipe, only, drive.ErrDeviceRevoked{WipePending: true})
-	want("disabled after the backup", offLater, wipe)
-	want("disabled after the backup", offLaterPC, wipe)
-	// The list of deleted accounts is read from the start.
-	if err := st.Users().EraseDirectoryUser(t.Context(), "sub-deleted-later", fenceOrg, 6); err != nil {
-		t.Fatal(err)
+	r.send(srv, "still-off", false, 5, "org_not_active")
+	r.send(srv, "back", false, 6, "org_not_active")
+	hears("app off", map[string][]string{later: {stillOff, stillOffPC, back, backPC, askedOff, askedBack}})
+	// KyIdentity sends every account again, those unchanged at the revision they had.
+	r.send(srv, "still-off", false, 5, "")
+	r.send(srv, "still-on", true, 5, "")
+	r.send(srv, "back", true, 7, "")
+	r.send(srv, "off-later", false, 6, "")
+	always("sent")
+	hears("sent", map[string][]string{wipe: {stillOff, stillOffPC, askedOff, offLater, offLaterPC}, keep: {back, backPC}, pending: {askedBack}, unknown: {stillOn}})
+	if n := r.count(`SELECT COUNT(*) FROM drive_unread_accounts WHERE user_id<>'ann'`); n != 0 {
+		t.Errorf("%d accounts are still unread", n)
 	}
-	want("deleted after the backup", deletedLater, wipe)
 	// Disabled once more: as without a restore, what an earlier disabling said counts again.
-	update("back", 8, false, false)
-	want("disabled again", back, wipe)
-	want("disabled again", backPC, wipe)
-	if err := st.Drive().PruneDevices(t.Context(), time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	want("after the hourly clean-up", stillOff, wipe)
+	r.send(srv, "back", false, 8, "")
+	hears("disabled again", map[string][]string{wipe: {back, backPC, askedBack}})
 }
 
 // Each doubt stops it before it changes anything.
@@ -481,6 +564,36 @@ func TestFenceRefuses(t *testing.T) {
 			}
 			if strings.HasPrefix(name, "a conflicting") && (!strings.Contains(out, "agrees with 0 folders, is ahead of 0, has another history of 1 and gave no usable answer for 1") || !strings.Contains(out, "conflict\t"+fenceOrg+"/ahead\n")) {
 				t.Errorf("report:\n%s", out)
+			}
+			r.untouched(name)
+		})
+	}
+	// What opening the database refuses is found before that changes the schema.
+	for name, c := range map[string]struct {
+		change func(*restored)
+		want   string
+	}{
+		"another key":                {func(r *restored) { r.cfg.Security.EncryptionKey = bytes.Repeat([]byte("k"), 32) }, "key does not match"},
+		"another staff organization": {func(r *restored) { r.cfg.Database.StaffOrg = uuid.NewString() }, "this database's staff org is " + fenceStaff},
+		"superseded": {func(r *restored) {
+			r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'restore-1 1 imported',CURRENT_TIMESTAMP)`, drive.RestoreFenceSetting)
+		}, "a bulk restore superseded this database"},
+		"a fence nobody can read": {func(r *restored) {
+			r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,'restore-1 soon held',CURRENT_TIMESTAMP)`, drive.RestoreFenceSetting)
+		}, "is malformed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRestored(t)
+			r.exec(`DELETE FROM drive_schema WHERE version=(SELECT MAX(version) FROM drive_schema)`)
+			older := r.count(`SELECT MAX(version) FROM drive_schema`)
+			c.change(r)
+			in := confirmed("one")
+			in.force = true
+			if out, err := r.run(in); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("%v, want %q\n%s", err, c.want, out)
+			}
+			if n := r.count(`SELECT MAX(version) FROM drive_schema`); n != older {
+				t.Fatalf("schema %d, was %d", n, older)
 			}
 			r.untouched(name)
 		})
@@ -541,6 +654,23 @@ func TestFenceRefuses(t *testing.T) {
 			t.Fatalf("%v\n%s", err, out)
 		}
 		r.untouched("the database's clock")
+	})
+	t.Run("the database's clock, 90 seconds ahead", func(t *testing.T) {
+		if !testdb.Postgres() {
+			t.Skip("PostgreSQL has a clock of its own")
+		}
+		r := newRestored(t)
+		r.exec(`CREATE SCHEMA wrong`)
+		r.exec(`CREATE FUNCTION wrong.clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE AS 'SELECT pg_catalog.clock_timestamp()+interval ''90 seconds'''`)
+		r.exec(`DO $$BEGIN EXECUTE 'ALTER DATABASE '||current_database()||' SET search_path=wrong,pg_catalog,public'; END$$`)
+		out, err := r.run(confirmed("one"))
+		if err == nil || !strings.Contains(err.Error(), "the clock of the database is 1m") || !strings.Contains(err.Error(), "ahead of this computer's") {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		r.untouched("a wrong clock")
+		if st, err := openForSeq(t.Context(), r.cfg, true, io.Discard); err == nil || !strings.Contains(err.Error(), "the clock of the database is 1m") {
+			t.Fatalf("storage-seq -all: %v %v", st, err)
+		}
 	})
 	t.Run("a server is still connected", func(t *testing.T) {
 		if !testdb.Postgres() {
@@ -645,6 +775,36 @@ func TestFenceArguments(t *testing.T) {
 			t.Errorf("%q: %v", args, err)
 		}
 	}
+}
+
+// storage-seq -all runs alone, as a server that still counts from the old number would be refused. The
+// other forms run beside servers.
+func TestStorageSeqAllRunsAlone(t *testing.T) {
+	r := newRestored(t)
+	t.Setenv("PGAPPNAME", "") // openForSeq sets it
+	wait, every := aloneWait, aloneEvery
+	defer func() { aloneWait, aloneEvery = wait, every }()
+	aloneWait, aloneEvery = 50*time.Millisecond, 10*time.Millisecond
+	open := func(all bool) error {
+		st, err := openForSeq(t.Context(), r.cfg, all, io.Discard)
+		if err == nil {
+			err = st.Close()
+		}
+		os.Unsetenv("PGAPPNAME")
+		return err
+	}
+	r.count(`SELECT 1`) // connected
+	if err := open(true); testdb.Postgres() && (!errors.Is(err, store.ErrFenceSessions) || !strings.Contains(err.Error(), "Stop every KyDrive server")) {
+		t.Fatalf("beside a server: %v, want %v", err, store.ErrFenceSessions)
+	}
+	if err := open(false); err != nil {
+		t.Fatalf("one org beside a server: %v", err)
+	}
+	r.db.Close()
+	if err := open(true); err != nil {
+		t.Fatalf("alone: %v", err)
+	}
+	r.db = testdb.Open(t, r.cfg.Database)
 }
 
 // storage-seq -all lets every customer report again after a restore, whatever KyIdentity holds.

@@ -25,6 +25,7 @@ const (
 	wait     = "wait"    // it is unlinked, and a wipe waits for its user
 	confirm  = "wait!"   // and the user can confirm it
 	later    = "later"   // the server can't tell now
+	laterYet = "later!"  // and a wipe can be confirmed meanwhile
 	unlogged = "refused" // after another word: its wipe is listed, but a deleted organization logs nothing any more
 	unknown  = "unknown" // nothing is known of it any more: like "keep", without the reason
 )
@@ -77,6 +78,9 @@ func (e *ended) hears(token, id string) string {
 		}
 		if got == wait {
 			return confirm
+		}
+		if got == later {
+			return laterYet
 		}
 	}
 	return got
@@ -291,6 +295,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 	enable := exec(`UPDATE users SET status='active' WHERE id='a1'`)
 	erasure := func(first bool) step { // KyIdentity's notice that the member deleted their account
 		return func(o *orgs, e *ended) {
+			exec(`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-a1','org-a',1) ON CONFLICT DO NOTHING`)(o, e)
 			do(func(o *orgs) error { return drive.EraseAccess(o.ctx, o.d, "a1", first) })(o, e)
 			inactive(o, e)
 		}
@@ -334,11 +339,19 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 			return tx.Commit()
 		})
 	}
-	restore := inTx(func(o *orgs, tx *sql.Tx) error { return drive.FenceDevices(o.ctx, tx, start) })
+	restore := func(o *orgs, e *ended) {
+		// eraseFixture lists the erasure, which the erasure step does here.
+		exec(`DELETE FROM drive_erasures`)(o, e)
+		inTx(func(o *orgs, tx *sql.Tx) error {
+			_, err := drive.FenceAccounts(o.ctx, tx, start)
+			return errors.Join(drive.FenceDevices(o.ctx, tx, start), err)
+		})(o, e)
+	}
 	sent := inTx(func(o *orgs, tx *sql.Tx) error { return o.d.AccessRead(o.ctx, tx, "a1") }) // KyIdentity sent the account
 	all := [4]string{wipe, wipe, wipe, wipe}
 	dropOld := inTx(func(o *orgs, tx *sql.Tx) error { return o.d.DropOldWipes(o.ctx, tx, "a1", drive.ForbiddenWipes) })
-	waits, back := [4]string{later, later, wipe, later}, [4]string{keep, keep, wipe, confirm}
+	waits, back := [4]string{later, later, wipe, laterYet}, [4]string{keep, keep, wipe, confirm}
+	asked := [4]string{later, keep, wipe, confirm}
 	for _, c := range []struct {
 		when             string
 		steps            []step
@@ -350,8 +363,8 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"disabled after 300 days, disabled again after 340, 60 days", []step{after(300), disable, after(340), disable, after(400)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, wipe, unknown}},
 
 		{"held", []step{held}, [4]string{later, keep, wipe, confirm}, [4]string{later, keep, wipe, confirm}},
-		{"disabled, held", []step{disable, held}, [4]string{later, later, wipe, later}, [4]string{later, later, wipe, later}},
-		{"disabled, back, held", []step{disable, enable, held}, [4]string{later, later, wipe, later}, [4]string{later, later, wipe, later}},
+		{"disabled, held", []step{disable, held}, waits, waits},
+		{"disabled, back, held", []step{disable, enable, held}, waits, waits},
 
 		{"account deleted by its owner", []step{erase}, all, [4]string{keep, keep, wipe, confirm}},
 		{"the same, purged", []step{erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
@@ -387,19 +400,25 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"disabled, organization deleted", []step{disable, gone, purgeOrg}, all, all},
 		{"disabled, back, organization deleted", []step{disable, enable, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
 
-		{"database restored", []step{restore}, [4]string{unknown, keep, wipe, confirm}, [4]string{unknown, keep, wipe, confirm}},
+		{"database restored", []step{restore}, asked, asked},
 		{"the same, account sent", []step{restore, sent}, [4]string{unknown, keep, wipe, confirm}, [4]string{unknown, keep, wipe, confirm}},
+		{"the same, account never sent", []step{restore, after(31)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, wipe, unknown}},
+		{"database restored, organization stopped", []step{restore, stopped}, asked, asked},
+		{"database restored, organization deleted", []step{restore, gone}, all, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
 		{"database restored, disabled since", []step{restore, disable}, all, all},
 		{"database restored, deleted since", []step{restore, erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
 		{"disabled, database restored", []step{disable, restore}, waits, waits},
 		{"the same, still disabled", []step{disable, restore, sent}, all, all},
-		{"the same, after 40 days", []step{disable, restore, after(40), sent}, all, all},
+		{"the same, never sent", []step{disable, restore, after(31)}, all, all},
+		{"the same, sent after 20 days", []step{disable, restore, after(20), sent}, all, all},
 		{"the same, restored twice", []step{disable, restore, restore, sent}, all, all},
 		{"the same, active again", []step{disable, restore, enable, sent}, back, back},
 		{"the same, still disabled, then active", []step{disable, restore, disable, enable}, back, back},
-		{"the same, deleted since", []step{disable, restore, erase, purgeMember}, all, all},
+		{"the same, deleted since", []step{disable, restore, erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
+		{"the same, organization deleted", []step{disable, restore, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
 		{"disabled, back, database restored", []step{disable, enable, restore}, waits, waits},
 		{"the same, still active", []step{disable, enable, restore, sent}, back, back},
+		{"the same, never sent", []step{disable, enable, restore, after(31)}, back, back},
 		{"the same, disabled since", []step{disable, enable, restore, disable}, all, all},
 		{"the same, disabled since, no wipes", []step{disable, enable, noWipes, restore, dropOld, disable}, back, back},
 		{"the same, organization deleted", []step{disable, enable, restore, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},

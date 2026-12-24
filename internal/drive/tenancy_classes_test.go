@@ -25,7 +25,7 @@ var (
 		"drive_vault_file_states": "drive_vaults", "drive_vault_version_purges": "drive_vaults", "drive_vault_nonces": "drive_vaults", "drive_vault_feed": "drive_vaults", "drive_vault_intents": "drive_vaults",
 		"drive_vault_notices": "drive_vaults", "drive_vault_restart_reports": "drive_vaults", "drive_vault_window_probes": "drive_vaults",
 		"drive_vault_usage": "drive_orgs", "drive_vault_rates": "drive_vaults", "drive_workspace_vaults": "drive_vaults",
-		"sessions": "users", "group_members": "groups", "mfa_challenges": "users",
+		"sessions": "users", "drive_unread_accounts": "users", "group_members": "groups", "mfa_challenges": "users",
 		"drive_personal_workspaces": "drive_workspaces", "drive_grants": "drive_workspaces",
 		"drive_folders": "drive_workspaces", "drive_files": "drive_workspaces",
 		"drive_versions": "drive_files", "drive_editor_sessions": "drive_files",

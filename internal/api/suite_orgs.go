@@ -69,10 +69,11 @@ func (s *Server) RunSuiteOrgs(ctx context.Context) {
 // but its resync, which an operator starts, brings it. last is when it said so.
 func (s *Server) alertUnread(ctx context.Context, last *time.Time) {
 	n, since, err := s.store.Drive().UnreadAccounts(ctx)
-	if err != nil || n == 0 || time.Since(since) < drive.UnreadAlertAfter || time.Since(*last) < time.Hour {
+	now := s.now()
+	if err != nil || n == 0 || now.Sub(since) < drive.UnreadAlertAfter || now.Sub(*last) < time.Hour {
 		return
 	}
-	*last = time.Now()
+	*last = now
 	log.Printf("ALERT restore: KyIdentity has not sent %d accounts since the restore at %s; their devices wait. Resync the directory there (docs/RESTORE.md, step 6)", n, since.UTC().Format(time.RFC3339))
 }
 
