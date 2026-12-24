@@ -236,11 +236,13 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 			}
 		}
 	}
+	noCleanUp := func(days int) step {
+		return func(o *orgs, _ *ended) { o.d.SetClock(func() time.Time { return start.AddDate(0, 0, days) }) }
+	}
 	after := func(days int) step {
 		return func(o *orgs, e *ended) {
-			at := start.AddDate(0, 0, days)
-			o.d.SetClock(func() time.Time { return at })
-			e.prune(at)
+			noCleanUp(days)(o, e)
+			e.prune(start.AddDate(0, 0, days))
 		}
 	}
 	inactive := exec(`UPDATE users SET status='inactive' WHERE id='a1'`)
@@ -323,6 +325,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"deleted by its owner after 300 days, organization stopped, 100 days", []step{after(300), erase, stopped, after(400)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, unknown, unknown}},
 		{"the same, read again, 364 days", []step{after(300), erase, stopped, after(400), eraseAgain, after(664)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, unknown, unknown}},
 		{"the same, read again, 366 days", []step{after(300), erase, stopped, after(400), eraseAgain, after(666)}, [4]string{unknown, unknown, unknown, unknown}, [4]string{unknown, unknown, unknown, unknown}},
+		{"40 days, not cleaned up, deleted by its owner", []step{noCleanUp(40), erase}, [4]string{wipe, unknown, wipe, unknown}, [4]string{keep, unknown, wipe, unknown}},
 		{"disabled, back, deleted by its owner after 300 days, 100 days", []step{disable, enable, after(300), erase, after(400)}, all, [4]string{unknown, unknown, unknown, unknown}},
 
 		{"organization deleted", []step{gone}, [4]string{wipe, wipe, wipe, wipe + " " + unlogged}, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
