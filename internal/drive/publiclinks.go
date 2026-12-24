@@ -695,6 +695,9 @@ func (s *Store) RecordStrike(ctx context.Context, staff, account, link, notice s
 			// KyDrive cannot close a KyIdentity account: KyIdentity acts on this event.
 			return event(ctx, tx, staff, "account.close_required", fmt.Sprintf("account=%s strike=%s notice=%s", account, k.ID, notice))
 		}
+		if err := s.DropOldWipes(ctx, tx, account, AllWipes); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=? AND org_id=?`, account, org); err != nil {
 			return err
 		}

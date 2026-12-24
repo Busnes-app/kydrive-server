@@ -21,7 +21,8 @@ Interface and behaviour changes, newest first.
   keeps the hash of the device's token, a date and whether to remove, and nothing about the
   person. This also holds for a removal the person asked for. No files are removed for a suspended
   organization, a sign-out everywhere, a password change or a KyIdentity or KyDrive restored from a
-  backup. An administrator's locked "keep files" policy goes on counting here. Drive schema 59 adds
+  backup. An administrator's locked "keep files" policy goes on counting here, also for a device
+  that an earlier disabling, lifted since, had told to remove its files. Drive schema 59 adds
   `drive_ended_devices`. **Update the desktop and phone apps first** (`docs/PERMISSIONS.md`).
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes

@@ -8,6 +8,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 // ended is one account with linked devices, and what each is told when it asks.
@@ -560,4 +561,125 @@ func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
 			e.unknown("a year later", laptop)
 		})
 	}
+}
+
+// setWipePolicy sets the administrator's wipe policy.
+func (e *ended) setWipePolicy(wipes, locked bool) {
+	e.t.Helper()
+	for k, v := range map[string]bool{drive.DeviceWipeDefaultSetting: wipes, drive.DeviceWipeLockedSetting: locked} {
+		if err := e.st.Settings().SetSetting(context.Background(), k, map[bool]string{true: "true", false: "false"}[v]); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// What a disabling said about the devices was lifted when the account became active again. The next
+// end of access follows the policy as it is then, and says again only what it wants to say.
+func TestAnOldWipeFollowsTheNextEndOfAccess(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remove := func(e *ended) {
+		e.t.Helper()
+		if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	unlinked := func(e *ended, token string, days int) {
+		e.t.Helper()
+		if err := drive.ExecSQL(ctx, e.d, `UPDATE drive_devices SET revoked_at=? WHERE hash=?`, time.Now().AddDate(0, 0, -days).Unix(), drive.TokenHash(token)); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	t.Run("wipes forbidden since", func(t *testing.T) {
+		e := endedAccount(t)
+		laptop, before := e.link("desktop"), e.link("phone")
+		e.directory(false)
+		e.directory(true)
+		unlinked(e, before, 40)
+		e.setWipePolicy(false, true)
+		e.directory(false)
+		e.told("disabled", laptop, false)
+		e.unknown("disabled, unlinked long before", before)
+		remove(e)
+		e.told("disabled, then deleted", laptop, false)
+	})
+	t.Run("wipes forbidden since, deleted", func(t *testing.T) {
+		e := endedAccount(t)
+		laptop := e.link("desktop")
+		e.directory(false)
+		e.directory(true)
+		e.setWipePolicy(false, true)
+		remove(e)
+		e.told("deleted", laptop, false)
+		if n, err := drive.QueryInt(ctx, e.d, `SELECT COUNT(*) FROM drive_ended_devices WHERE wipe=0`); err != nil || n != 1 {
+			t.Fatalf("%d records without a wipe, %v", n, err)
+		}
+	})
+	t.Run("wipes allowed", func(t *testing.T) {
+		for _, locked := range []bool{false, true} {
+			e := endedAccount(t)
+			disabled, deleted := e.link("desktop"), e.link("desktop")
+			e.directory(false)
+			e.directory(true)
+			e.setWipePolicy(locked, locked) // locked to wipe, or free with "keep files" preset
+			unlinked(e, disabled, 40)
+			unlinked(e, deleted, 40)
+			e.directory(false)
+			e.told("disabled, unlinked 40 days before", disabled, true)
+			e.directory(true)
+			remove(e)
+			e.told("deleted, unlinked 40 days before", deleted, true)
+		}
+	})
+	t.Run("forbidden while disabled", func(t *testing.T) {
+		e := endedAccount(t)
+		laptop := e.link("desktop")
+		e.directory(false)
+		e.setWipePolicy(false, true)
+		e.directory(false)
+		e.told("disabled before the lock, and told again", laptop, true)
+		remove(e)
+		e.told("then deleted", laptop, true)
+	})
+	t.Run("closed by a strike", func(t *testing.T) {
+		e := endedAccount(t)
+		laptop := e.link("desktop")
+		e.directory(false)
+		e.directory(true)
+		for range 3 {
+			if _, err := e.d.RecordStrike(ctx, "admin", "ann", "", "N1"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.told("closed", laptop, false)
+	})
+	// The owner's own deletion clears their phones; computers keep their synced files.
+	t.Run("deleted by its owner", func(t *testing.T) {
+		o, _, _, _, _ := eraseFixture(t)
+		st, err := store.Open(o.ctx, o.cfg, testdb.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		e := &ended{t: t, st: st, d: o.d}
+		month := time.Now().AddDate(0, 0, -40).Unix()
+		computer, phone := o.device(t, "a1", "computer", "linux", time.Now().AddDate(0, 0, -20).Unix(), 3), o.device(t, "a1", "phone", "ios", month, 3)
+		still := o.device(t, "a2", "computer", "linux", month, 3)
+		o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a2',status='inactive' WHERE id='a2'`)
+		for _, sub := range []string{"sub-a1", "sub-a2"} {
+			if err := st.Users().EraseDirectoryUser(o.ctx, sub, "org-a", 2); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(when string) {
+			e.told(when+", a computer", computer, false)
+			e.told(when+", a phone", phone, true)
+			e.told(when+", a computer of a disabled account", still, true)
+		}
+		check("deleted")
+		if _, err := o.d.EraseMembers(o.ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("erased")
+	})
 }

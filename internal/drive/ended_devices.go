@@ -58,18 +58,27 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 	return err
 }
 
-// DropOldWipes, in the transaction that ends access for a reason that wipes nothing and before it
-// changes the account, takes back what an earlier disabling said about user's devices. That was
-// lifted when the account became active again, and must not return now. An account that is still
-// disabled keeps it. The row lock keeps another replica from changing the account meanwhile.
-func (s *Store) DropOldWipes(ctx context.Context, tx *sql.Tx, user string) error {
+// The old wipes of user's devices that an end of access must not bring back: all if it wipes
+// nothing itself, the forbidden ones if the policy decides, those of computers if only phones wipe.
+var (
+	AllWipes       = `1=1`
+	ForbiddenWipes = wipeForbidden
+	ComputerWipes  = `NOT ` + phoneOf("drive_devices")
+)
+
+// DropOldWipes, in the transaction that ends user's access and before it changes the account, takes
+// back which of what an earlier disabling said about their devices. That was lifted when the account
+// became active again. An account that is still disabled keeps it. A mark that stays is needed: it
+// is all that tells a device whose link ended more than deviceRevokedKeep ago. The row lock keeps
+// another replica from changing the account meanwhile.
+func (s *Store) DropOldWipes(ctx context.Context, tx *sql.Tx, user, which string) error {
 	if s == nil {
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET status=status WHERE id=?`, user); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND wipe=? AND NOT (`+accessEnded("drive_devices.user_id")+`)`, wipeNone, user, wipeEnded)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND wipe=? AND `+which+` AND NOT (`+accessEnded("drive_devices.user_id")+`)`, wipeNone, user, wipeEnded)
 	return err
 }
 
