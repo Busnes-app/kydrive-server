@@ -2635,3 +2635,172 @@ describe('EncryptedDrive', () => {
     expect(leave()).toBe(false);
   });
 });
+
+// A page that closes between saving an upload's version and placing its file leaves a sealed note of
+// where the file belongs (remind), which the next opening in this browser goes by (finishUploads).
+describe('an upload whose page closed before its file was placed', () => {
+  const notes = () => Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-upload:'));
+  const posts = (part: string) => fake.requests.filter(r => r.method === 'POST' && r.url.includes(part));
+  const role = (r: string) => { for (const recs of fake.records.values()) recs.at(-1)!.state.members[0].role = r; };
+  const folder = async (s: VaultSession, vault: string, name: string) => { const id = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: name }, vault); return id; };
+
+  // closed uploads Budget.xlsx and closes the page once a request matches step, before the server has
+  // it or, with taken, after.
+  async function closed(s: VaultSession, vault: string, parent = '', step = /\/items\//, taken = false) {
+    let gone = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'POST' || !step.test(String(input))) return fake.fetch(input, init);
+      if (taken) await fake.fetch(input, init);
+      gone = true;
+      return new Promise<Response>(() => {});
+    });
+    void s.upload(vault, parent, new File(['private'], 'Budget.xlsx'), 'Budget.xlsx', () => {});
+    await vi.waitFor(() => expect(gone).toBe(true));
+    vi.stubGlobal('fetch', fake.fetch);
+    locks = new FakeLocks(); // the browser frees a closed page's locks
+  }
+  async function reopened(vault: string) {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.unlock(PASSPHRASE);
+    await s.open(vault);
+    await s.loadTree();
+    return s;
+  }
+
+  it('is placed once at the next opening, and its note says nothing in the clear', async () => {
+    const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
+    await closed(s, vault, parent);
+    expect(notes()).toHaveLength(1);
+    const kept = localStorage.getItem(notes()[0])!;
+    for (const secret of ['Budget', parent]) for (const text of [kept, atob(kept)]) expect(text).not.toContain(secret);
+    const again = await reopened(vault);
+    expect(again.list(parent)).toEqual([]);
+    expect(await again.finishUploads()).toEqual([]);
+    expect(again.list(parent).map(i => i.name)).toEqual(['Budget.xlsx']);
+    expect(notes()).toEqual([]);
+    expect(await again.finishUploads()).toEqual([]);
+    expect(await (await reopened(vault)).finishUploads()).toEqual([]);
+    expect(posts('/items/')).toHaveLength(2); // the folder and the file
+  });
+
+  it('is not placed again when it was placed, nor when its version was never saved', async () => {
+    for (const [step, taken, files] of [[/\/items\//, true, 1], [/\/complete$/, false, 0], [/\/complete$/, true, 1]] as const) {
+      const { s, vault } = await readyVault();
+      await closed(s, vault, '', step, taken);
+      expect(notes()).toHaveLength(1);
+      const again = await reopened(vault), before = posts('/items/').length;
+      expect(await again.finishUploads()).toEqual([]);
+      expect(again.list('')).toHaveLength(files);
+      expect(posts('/items/').length - before).toBe(step.test('/complete') && taken ? 1 : 0);
+      expect(notes()).toEqual([]);
+      cleanup(); localStorage.clear(); fake = new FakeVault(); fake.keyFP = await fingerprint({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' }); vi.stubGlobal('fetch', fake.fetch);
+    }
+  });
+
+  it('leaves no note behind when it went through, or was refused', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'one.txt'), 'one.txt', () => {});
+    expect(notes()).toEqual([]);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/complete') ? Response.json({ error: 'no' }, { status: 403 }) : fake.fetch(input, init));
+    await expect(s.upload(vault, '', new File(['two'], 'two.txt'), 'two.txt', () => {})).rejects.toThrow('no');
+    expect(notes()).toEqual([]);
+  });
+
+  it('gets a free name when its own was taken meanwhile', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault);
+    const again = await reopened(vault);
+    await again.upload(vault, '', new File(['other'], 'Budget.xlsx'), 'Budget.xlsx', () => {});
+    await again.finishUploads();
+    expect(again.list('').map(i => i.name).sort()).toEqual(['Budget (2).xlsx', 'Budget.xlsx']);
+  });
+
+  it('goes where the person says when its folder is gone, or to the trash', async () => {
+    const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
+    await closed(s, vault, parent);
+    let again = await reopened(vault);
+    await again.change({ Action: 'trash', Kind: 'folder', Item: parent }, vault);
+    const [left, ...more] = await again.finishUploads();
+    expect([left.name, left.parent, more]).toEqual(['Budget.xlsx', parent, []]);
+    expect(notes()).toHaveLength(1);
+    again = await reopened(vault); // asked again until it is decided
+    const [still] = await again.finishUploads();
+    await again.placeUpload(still, '');
+    expect(again.list('').filter(i => i.state === 'live').map(i => i.name)).toEqual(['Budget.xlsx']);
+    expect(notes()).toEqual([]);
+    await closed(again, vault, parent);
+    const last = await reopened(vault);
+    await last.discardUpload((await last.finishUploads())[0]);
+    expect(last.all().filter(i => i.kind === 'file').map(i => i.state).sort()).toEqual(['live', 'trashed']);
+    expect(notes()).toEqual([]);
+  });
+
+  it('writes nothing for a person who may only read by now', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault);
+    role('reader');
+    const again = await reopened(vault), before = posts('').length, left = await again.finishUploads();
+    expect(left.map(u => u.name)).toEqual(['Budget.xlsx']);
+    await again.discardUpload(left[0]);
+    expect(posts('').length).toBe(before);
+    expect([notes(), again.list('')]).toEqual([[], []]);
+  });
+
+  it('opens the workspace also when placing it is refused, and tries again the next time', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/items/') ? Response.json({ error: 'no' }, { status: 403 }) : fake.fetch(input, init));
+    const again = await reopened(vault);
+    expect((await again.finishUploads()).map(u => u.name)).toEqual(['Budget.xlsx']);
+    expect(again.list('')).toEqual([]);
+    vi.stubGlobal('fetch', fake.fetch);
+    expect(await (await reopened(vault)).finishUploads()).toEqual([]);
+    expect(notes()).toEqual([]);
+  });
+
+  it('waits while a change of this browser has no answer', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault, '', /\/complete$/);
+    fake.cancelAnswer = null;
+    const again = await reopened(vault), before = posts('/items/').length;
+    expect(await again.finishUploads()).toEqual([]);
+    expect([notes().length, posts('/items/').length]).toEqual([1, before]);
+  });
+
+  it('forgets a note it can\'t open', async () => {
+    const { s, vault } = await readyVault();
+    localStorage.setItem(`kydrive-vault-upload:u1:${vault}:x`, 'bm90aGluZw==');
+    expect(await s.finishUploads()).toEqual([]);
+    expect(notes()).toEqual([]);
+  });
+
+  it('is forgotten at sign-out and by a wipe', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault);
+    localStorage.setItem('kydrive-vault-upload:u2:other:x', 'y');
+    const again = await reopened(vault);
+    again.useKeyring({ seal: async (_p, b) => b, open: async (_p, b) => b }); // hosted: a wipe deletes
+    vi.stubGlobal('fetch', async () => Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }));
+    await expect(again.sync()).rejects.toThrow('removed from your account');
+    expect(notes()).toEqual(['kydrive-vault-upload:u2:other:x']);
+    await lockVaultSession();
+    expect(notes()).toEqual([]);
+  });
+
+  it('shows what can\'t be placed, with both ways out', async () => {
+    const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
+    await closed(s, vault, parent);
+    await (await reopened(vault)).change({ Action: 'trash', Kind: 'folder', Item: parent }, vault);
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText('Budget.xlsx was uploaded, but its folder is gone.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Discard' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Choose another folder' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Place here' }));
+    expect(await screen.findByRole('button', { name: 'Budget.xlsx' })).toBeTruthy();
+    expect(screen.queryByText(/its folder is gone/)).toBeNull();
+    expect(notes()).toEqual([]);
+  });
+});

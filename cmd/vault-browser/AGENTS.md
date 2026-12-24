@@ -40,6 +40,8 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.
+- `localSeal` (`Vault`, `Device`, `Note`) and `localOpen` (with `Sealed` for `Note`) seal and open a
+  note the page keeps for itself (`vaultclient.SealLocal`).
 - `kyDriveVaultFeed(vault, device, bytes or null)` (`stored_js.go`): null seals the feed the last
   check left (`browser.kept`) for the page to store, bytes open one an earlier page stored as
   `browser.kept`, unconfirmed, for the next `rollbackOpen` to continue (`vaultclient.SealFeed`,

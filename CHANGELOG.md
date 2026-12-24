@@ -4,6 +4,12 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An upload whose page was closed too early is finished the next time.** An upload saves the file
+  and then puts it into its folder. A page that closed in between left the file in no folder, where
+  nobody could find it. The browser now remembers, sealed, where the file belongs, and puts it there
+  when the workspace is opened again in the same browser. If the folder is gone or the person may not
+  write there any more, the page says so and offers another folder or to discard the file. Signing
+  out forgets it.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore
   does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from

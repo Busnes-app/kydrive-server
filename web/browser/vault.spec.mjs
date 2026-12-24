@@ -349,6 +349,35 @@ test('a reload while an upload is still saving asks first', async ({ browser }, 
   await context.close();
 });
 
+test('a page closed between saving a file and placing it: the next opening puts it into its folder', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab = await unlockedTab(context);
+  let reached, drop;
+  const placing = new Promise(r => { reached = r; }), dropped = new Promise(r => { drop = r; });
+  await tab.route(ITEM, async route => { reached(); await dropped; await route.abort(); });
+  const name = `closed-${randomBytes(3).toString('hex')}.bin`, content = randomBytes(1000);
+  await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: content });
+  await placing;
+  const notes = t => t.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('kydrive-vault-upload:')));
+  const [[, sealed], ...more] = await notes(tab);
+  expect(more).toEqual([]);
+  expect(Buffer.from(sealed, 'base64').toString('latin1')).not.toContain(name);
+  const cdp = await context.newCDPSession(tab); // as in the test of two tabs
+  await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
+  drop();
+  await tab.close();
+  const next = await unlockedTab(context);
+  await expect(next.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  expect(await notes(next)).toEqual([]);
+  const [download] = await Promise.all([next.waitForEvent('download'), next.getByRole('button', { name, exact: true }).click()]);
+  expect(Buffer.compare(await readFile(await download.path()), content)).toBe(0);
+  await context.close();
+});
+
 test('a connection lost while a file is being saved does not save it twice', async ({ browser }, info) => {
   test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
   test.setTimeout(180000);

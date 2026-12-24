@@ -45,6 +45,9 @@ and the WebAssembly adapter.
   make it one to show, so an older stored feed only means more to read (`TestStoredFeedPutBack`).
   Raise `StoredRules` with every change to those rules or to how a signature is checked, a fixed
   mistake above all; `TestStoredRulesVersion` fails when their sources change and it does not.
+- `local.go`: a note a device keeps for itself about a vault, such as where an unfinished upload
+  belongs (`SealLocal`, `OpenLocal`). Under the same key as `stored.go`, bound to the account, device
+  and vault. It proves nothing about the vault: check it against a confirmed tree.
 - `feed.go`: the feed log (rollback spec, "the feed log"). `VerifyFeed` links every entry into
   `vault.FeedLink`'s chain, one witness log per restart epoch, and unconfirms the tree.
   `CheckFeed` confirms it only when the feed holds the caller's `Pin` (or `FirstOpen`) and the
