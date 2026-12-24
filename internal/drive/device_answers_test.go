@@ -139,6 +139,7 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 			e.t.Fatal(err)
 		}
 	}
+	all := [4]string{wipe, wipe, wipe, wipe}
 	for _, c := range []struct {
 		when  string
 		steps []step
@@ -156,6 +157,9 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		{"disabled for 40 days", []step{disable, after(40)}, [4]string{wipe, wipe, wipe, wipe}},
 		{"disabled for 366 days", []step{disable, after(366)}, [4]string{unknown, unknown, unknown, unknown}},
 		{"disabled after 40 days", []step{after(40), disable}, [4]string{wipe, unknown, wipe, unknown}},
+		{"disabled after 300 days, 100 days ago", []step{after(300), disable, after(400)}, [4]string{unknown, unknown, wipe, unknown}},
+		{"disabled, back, disabled after 300 days, 100 days ago", []step{disable, enable, after(300), disable, after(400)}, all},
+		{"no wipes, disabled after 300 days, 100 days ago", []step{noWipes, after(300), disable, after(400)}, [4]string{unknown, unknown, unknown, unknown}},
 		{"disabled, back", []step{disable, enable}, [4]string{keep, keep, wipe, confirm}},
 		{"disabled, back after 40 days", []step{disable, after(40), enable}, [4]string{keep, keep, wipe, confirm}},
 		{"disabled, back for 40 days", []step{disable, enable, after(40)}, [4]string{keep, keep, wipe, confirm}},
@@ -249,7 +253,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 	}
 	enable := exec(`UPDATE users SET status='active' WHERE id='a1'`)
 	erase := func(o *orgs, e *ended) { // KyIdentity's notice that the member deleted their account
-		do(func(o *orgs) error { return drive.EraseAccess(o.ctx, o.d, "a1") })(o, e)
+		do(func(o *orgs) error { return drive.EraseAccess(o.ctx, o.d, "a1", true) })(o, e)
 		inactive(o, e)
 	}
 	purgeMember := do(func(o *orgs) error { _, err := o.d.EraseMembers(o.ctx); return err })
@@ -297,6 +301,9 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"ended without wipes, back after 40 days, deleted by its owner", []step{endedOnly, after(40), enable, erase}, [4]string{unknown, unknown, wipe, wipe}, [4]string{unknown, unknown, wipe, confirm}},
 		{"the same, purged", []step{endedOnly, after(40), enable, erase, purgeMember}, [4]string{unknown, unknown, wipe, wipe}, [4]string{unknown, unknown, wipe, keep}},
 		{"disabled, back after 40 days, deleted by its owner", []step{disable, after(40), enable, erase, purgeMember}, all, all},
+
+		{"deleted by its owner after 300 days, purged 100 days later", []step{after(300), erase, after(400), purgeMember, after(700)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, unknown, unknown}},
+		{"disabled, back, the same", []step{disable, enable, after(300), erase, after(400)}, all, [4]string{unknown, unknown, unknown, unknown}},
 
 		{"organization deleted", []step{gone}, [4]string{wipe, wipe, wipe, wipe + " " + unlogged}, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
 		{"the same, 40 days later, not purged", []step{gone, after(40)}, all, [4]string{keep, keep, wipe, keep}},

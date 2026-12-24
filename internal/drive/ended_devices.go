@@ -43,10 +43,11 @@ func accessEnded(user string) string {
 }
 
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
-// phones wipe when they next ask, unless the access is back by then. Links that ended in the last
-// 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
-// They are dated anew, so that they are told to wipe for all of deviceEndedKeep. A wipe the person had
-// asked for stays asked for, should the access come back.
+// phones wipe when they next ask, unless the access is back by then. Every device that is still told
+// something counts, a link that ended in the last 30 days too: a disabled account's logout can
+// arrive before the news that it is disabled. They are dated anew, so that they are told to wipe for
+// all of deviceEndedKeep. A wipe the person had asked for stays asked for, should the access come
+// back, and a confirmed one stays confirmed.
 func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil
@@ -55,9 +56,9 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 		return err
 	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
-WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?) AND NOT (`+wipeForbidden+`)`,
-		s.nowTime().Unix(), user, VaultBrowserPlatform, wipeNow, month, year)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=1 THEN 1 WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
+WHERE user_id=? AND platform<>? AND `+stillTold+` AND NOT (`+wipeForbidden+`)`,
+		s.nowTime().Unix(), user, VaultBrowserPlatform, month, year)
 	return err
 }
 
@@ -91,18 +92,22 @@ WHERE user_id=? AND (wipe IN (3,4) OR wipe=2 AND revoked_at>?) AND `+which+` AND
 // was (multi-tenant only): KyIdentity's notice does not say which, and it is final. The owner
 // decided that every app then clears their phones, so the server's wipe policy has no say, nor
 // anything said about a link that ended in the last 30 days, or a wipe that is still asked for;
-// computers keep their synced files.
-func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
+// computers keep their synced files. The year they are told so starts with the first erasure, for a
+// wipe confirmed long before too; KyIdentity can repeat it until the purge, which starts it anew.
+func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string, first bool) error {
 	if s == nil {
 		return nil
 	}
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
-	// Dated anew, as the year starts here; only once, however often the erasure is read.
+	repeated := -1 // no wipe state
+	if !first {
+		repeated = wipeNow
+	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND `+phoneOf("drive_devices")+` AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?)`,
-		wipeNow, s.nowTime().Unix(), user, wipeNow, month, year)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND `+phoneOf("drive_devices")+` AND wipe<>? AND `+stillTold,
+		wipeNow, s.nowTime().Unix(), user, repeated, month, year)
 	return err
 }
 

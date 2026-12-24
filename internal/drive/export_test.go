@@ -139,13 +139,13 @@ func EndAccess(ctx context.Context, s *Store, user string) error {
 	})
 }
 
-// EraseAccess ends user's access as store.EraseDirectoryUser does.
-func EraseAccess(ctx context.Context, s *Store, user string) error {
+// EraseAccess ends user's access as store.EraseDirectoryUser does, when it reads the erasure first or again.
+func EraseAccess(ctx context.Context, s *Store, user string, first bool) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
 			return err
 		}
-		return s.EraseUserAccess(ctx, tx, user)
+		return s.EraseUserAccess(ctx, tx, user, first)
 	})
 }
 
