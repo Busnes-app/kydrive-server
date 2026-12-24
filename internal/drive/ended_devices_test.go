@@ -190,6 +190,46 @@ func TestExpiredLinkIsNoDevice(t *testing.T) {
 	e.told("access revoked again", again, true)
 }
 
+// A browser past its limit follows its sign-in and is told nothing, so its row goes; a phone's stays.
+func TestExpiredBrowserRowGoes(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	check := func(t *testing.T, d *drive.Store, exec func(string, ...any), idle time.Duration) {
+		t.Helper()
+		exec(`UPDATE drive_devices SET last_used=? WHERE name<>'in use'`, now.Add(-idle).Unix())
+		if err := d.PruneDevices(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]int{"browser": 0, "in use": 1, "phone": 1} {
+			if n, err := drive.QueryInt(context.Background(), d, `SELECT COUNT(*) FROM drive_devices WHERE name=?`, name); err != nil || n != want {
+				t.Errorf("%s: %d rows, want %d, %v", name, n, want, err)
+			}
+		}
+	}
+	t.Run("hosted", func(t *testing.T) {
+		t.Parallel()
+		o := poolOrgs(t)
+		o.device(t, "a1", "browser", drive.VaultBrowserPlatform, 0, 0)
+		o.device(t, "a1", "in use", drive.VaultBrowserPlatform, 0, 0)
+		o.device(t, "a1", "phone", "android", 0, 0)
+		check(t, o.d, func(q string, args ...any) { o.exec(t, q, args...) }, drive.HostedNativeDeviceIdle+time.Minute)
+	})
+	t.Run("self-hosted", func(t *testing.T) {
+		t.Parallel()
+		e := endedAccount(t)
+		exec := func(q string, args ...any) {
+			t.Helper()
+			if err := drive.ExecSQL(context.Background(), e.d, q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for name, platform := range map[string]string{"browser": drive.VaultBrowserPlatform, "in use": drive.VaultBrowserPlatform, "phone": "android"} {
+			exec(`INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used) VALUES(?,'ann',?,?,?,?,?)`, name, name, platform, name, now.UTC().Format(time.RFC3339Nano), now.Unix())
+		}
+		check(t, e.d, exec, 91*24*time.Hour)
+	})
+}
+
 // Nothing that ends an expired link tells it to wipe while the account is active, or when the
 // account only has to sign in again: a mark left by an earlier disabling does not come back.
 func TestExpiredLinkKeepsFilesOfAnActiveAccount(t *testing.T) {

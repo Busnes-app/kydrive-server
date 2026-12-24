@@ -380,6 +380,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"password changed", []step{newPassword}, signIn, signIn},
 		{"password changed, 40 days", []step{newPassword, after(40)}, gonePart, gonePart},
 		{"password changed, back in 40 days, disabled", []step{newPassword, after(40), disable}, [5]string{wipe, unknown, wipe, unknown, wipe}, [5]string{wipe, unknown, wipe, unknown, wipe}},
+		{"password changed twice, 364 days between, disabled", []step{newPassword, after(364), newPassword, after(366), disable}, none, none},
 		{"password changed, access revoked", []step{newPassword, revoke}, all, unlinked},
 		{"access revoked", []step{revoke}, all, unlinked},
 		{"access revoked, password changed", []step{revoke, newPassword}, all, unlinked},
