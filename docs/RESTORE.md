@@ -201,7 +201,15 @@ and member lists from the time of the backup.
    fence, it refuses the old label: a backup of a fenced database carries it too. Give every restore
    a label of its own.
 
-   It refuses, before it changes anything (the schema included), when another session is connected to
+   While another session is connected to the database it waits, for up to 2 minutes, and prints which
+   database users are connected and how often. It needs that also when every server has stopped:
+   PgBouncer keeps connections open for a while after their owner has gone
+   (`server_idle_timeout`, 60 seconds in the cells' configuration). If they don't leave, it refuses. Then look who
+   they are (`SELECT pid, usename, application_name, state FROM pg_stat_activity WHERE datname =
+   current_database()`). End a session of monitoring or of a backup with `pg_terminate_backend(<pid>)`,
+   stop a KyDrive server instead, and run the command again.
+
+   It refuses, before it changes anything (the schema included), when somebody else stays connected to
    the database, when the cells are not
    the ones the database served, when none of the files it looks for is in the configured storage,
    when the database is from a newer release, and when the clock of the database or of the witness is
@@ -215,7 +223,9 @@ and member lists from the time of the backup.
    the log names the group.
 6. Have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under the connected systems
    in KyIdentity's administration. Its lists of organizations and deleted accounts don't say who is
-   disabled.
+   disabled. Until then an account that was disabled after the backup looks active in KyDrive, but nobody
+   gets in with it: step 3 ended its sign-ins, devices, tokens and links, and a new sign-in goes through
+   KyIdentity, which refuses it.
 
 If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
 number above this computer's clock (the clock was ahead before the restore). It has refused one more

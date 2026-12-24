@@ -546,6 +546,9 @@ func TestFenceRefuses(t *testing.T) {
 		if !testdb.Postgres() {
 			t.Skip("PostgreSQL's sessions")
 		}
+		wait, every := aloneWait, aloneEvery
+		defer func() { aloneWait, aloneEvery = wait, every }()
+		aloneWait, aloneEvery = 50*time.Millisecond, 10*time.Millisecond
 		r := newRestored(t)
 		server := testdb.Open(t, r.cfg.Database)
 		if err := server.PingContext(t.Context()); err != nil {
@@ -578,6 +581,60 @@ func TestFenceRefuses(t *testing.T) {
 			t.Fatalf("schema %d under a running server, was %d", n, older)
 		}
 		r.untouched("a server is connected, older schema")
+	})
+	// A pool in front of the database keeps connections after their owner has gone.
+	t.Run("others leave", func(t *testing.T) {
+		if !testdb.Postgres() {
+			t.Skip("PostgreSQL's sessions")
+		}
+		wait, every := aloneWait, aloneEvery
+		defer func() { aloneWait, aloneEvery = wait, every }()
+		aloneWait, aloneEvery = time.Minute, 20*time.Millisecond
+		r := newRestored(t)
+		var stranger *sql.DB
+		joins := func() {
+			stranger = testdb.Open(t, r.cfg.Database)
+			if err := stranger.PingContext(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		joins()
+		tries := 0
+		aloneStep = func() { // after each refusal
+			if tries++; tries == 3 {
+				stranger.Close()
+			}
+		}
+		defer func() { aloneStep = func() {} }()
+		// In the transaction: somebody who came after the schema was opened.
+		t.Setenv("PGAPPNAME", "mine")
+		r.db.Close()
+		stranger.Close()
+		st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Unsetenv("PGAPPNAME")
+		joins()
+		var out strings.Builder
+		done := false
+		err = onceAlone(t.Context(), &out, func() (err error) {
+			done, err = st.FenceRestored(t.Context(), confirmed("late").fence, "", "mine")
+			return err
+		})
+		if err != nil || !done || tries != 3 || strings.Count(out.String(), "Waiting") != 1 {
+			t.Fatalf("in the transaction: %v %v after %d\n%s", done, err, tries, out.String())
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// The whole command.
+		r = newRestored(t)
+		joins()
+		tries = 0
+		if out, err := r.run(confirmed("one")); err != nil || tries != 3 || !strings.Contains(out, "Waiting up to 1m0s: the database has other sessions: postgres (1") {
+			t.Fatalf("%v after %d\n%s", err, tries, out)
+		}
 	})
 }
 

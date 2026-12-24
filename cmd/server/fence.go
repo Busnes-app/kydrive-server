@@ -109,7 +109,11 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		return err
 	}
 	in.fence.At = time.Now().UTC()
-	st, err := store.OpenAlone(ctx, cfg.Database, cfg.Security.EncryptionKey, app) // brings an older schema up to date
+	var st store.Store
+	err = onceAlone(ctx, out, func() (err error) {
+		st, err = store.OpenAlone(ctx, cfg.Database, cfg.Security.EncryptionKey, app) // brings an older schema up to date
+		return err
+	})
 	if errors.Is(err, store.ErrFenceSessions) {
 		return stopServers(err)
 	}
@@ -117,7 +121,12 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		return err
 	}
 	defer st.Close()
-	done, err := st.FenceRestored(ctx, in.fence, fmt.Sprintf("ended=%q witness_ahead=%d witness_conflict=%d witness_unsure=%d folders=%d", strings.Join(r.Ends, ", "), len(groups.Ahead), len(groups.Conflict), len(groups.Unsure), r.Folders), app)
+	report := fmt.Sprintf("ended=%q witness_ahead=%d witness_conflict=%d witness_unsure=%d folders=%d", strings.Join(r.Ends, ", "), len(groups.Ahead), len(groups.Conflict), len(groups.Unsure), r.Folders)
+	done := false
+	err = onceAlone(ctx, out, func() (err error) {
+		done, err = st.FenceRestored(ctx, in.fence, report, app)
+		return err
+	})
 	if errors.Is(err, drive.ErrFenceUsed) {
 		return usedSince(&in.fence, err)
 	}
@@ -135,8 +144,36 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 	return nil
 }
 
+// aloneWait is how long the fence waits for others to leave the database, aloneEvery how often it
+// looks; tests change them. A connection pool (PgBouncer) keeps the connections of stopped servers
+// open for a while, and those that this command itself has closed too, without their name.
+var aloneWait, aloneEvery = 2 * time.Minute, 2 * time.Second
+
+// aloneStep runs after each refusal; tests change it.
+var aloneStep = func() {}
+
+// onceAlone does step again while others are connected to the database, and says so once.
+func onceAlone(ctx context.Context, out io.Writer, step func() error) error {
+	for start := time.Now(); ; {
+		err := step()
+		if !errors.Is(err, store.ErrFenceSessions) || time.Since(start) >= aloneWait {
+			return err
+		}
+		if out != nil {
+			fmt.Fprintf(out, "Waiting up to %s: %v\n", aloneWait, err)
+			out = nil
+		}
+		aloneStep()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(aloneEvery):
+		}
+	}
+}
+
 func stopServers(err error) error {
-	return fmt.Errorf("%w. Stop every KyDrive server and anything else that uses it, then run this again", err)
+	return fmt.Errorf("%w. Stop every KyDrive server and end whatever else is connected to it (docs/RESTORE.md), then run this again", err)
 }
 
 func usedSince(f *drive.RestoredFence, err error) error {
