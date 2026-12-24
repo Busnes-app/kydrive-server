@@ -400,7 +400,9 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, not cleaned up", []step{noCleanUp(15), revoke}, all, unlinked},
 		{"not in use for 15 days, password changed, not cleaned up", []step{noCleanUp(15), newPassword}, signIn, signIn},
 		{"not in use for 15 days, disabled", []step{after(15), disable}, all, all},
+		// A policy locked to no wipe binds both alike.
 		{"no wipes, access revoked", []step{noWipes, revoke}, unlinked, unlinked},
+		{"no wipes, disabled", []step{noWipes, disable}, unlinked, unlinked},
 		{"no wipes, password changed, disabled", []step{noWipes, newPassword, disable}, unlinked, unlinked},
 		{"access revoked, database restored", []step{revoke, restore}, all, [5]string{later, later, wipe, confirm, later}},
 		{"password changed, database restored", []step{newPassword, restore}, [5]string{unknown, later, wipe, confirm, unknown}, [5]string{unknown, later, wipe, confirm, unknown}},
