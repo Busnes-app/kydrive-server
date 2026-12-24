@@ -702,14 +702,14 @@ func (s *Store) PendingWipes(ctx context.Context, user string) ([]Device, error)
 	return out, rows.Err()
 }
 
-// WipeRevokedDevice confirms a queued wipe: the device, revoked in the last 30 days, is told to
-// wipe when its token next answers. ErrDenied when no such wipe is queued.
+// WipeRevokedDevice confirms a queued wipe, once: the device, revoked in the last 30 days, is told
+// to wipe when its token next answers, for 365 days from now. ErrDenied when no such wipe is queued.
 func (s *Store) WipeRevokedDevice(ctx context.Context, user, id string) error {
 	if narrowed(ctx) {
 		return ErrDenied
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=1 WHERE id=? AND user_id=? AND revoked_at>? AND wipe=?`, id, user, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeQueued)
+		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=1,revoked_at=? WHERE id=? AND user_id=? AND revoked_at>? AND wipe=?`, s.nowTime().Unix(), id, user, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeQueued)
 		if err != nil {
 			return err
 		}

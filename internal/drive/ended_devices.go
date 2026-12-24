@@ -93,8 +93,9 @@ func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string) er
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND `+phoneOf("drive_devices")+` AND revoked_at>?`,
-		wipeNow, user, s.nowTime().Add(-deviceRevokedKeep).Unix())
+	// Dated anew, as the year starts here; only once, however often the erasure is read.
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND `+phoneOf("drive_devices")+` AND revoked_at>? AND wipe<>?`,
+		wipeNow, s.nowTime().Unix(), user, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeNow)
 	return err
 }
 
