@@ -87,7 +87,7 @@ AND NOT EXISTS(SELECT 1 FROM drive_vault_uploads u WHERE u.org_id=s.org_id AND u
 			if err != nil {
 				return err
 			}
-			if b, err = purgeVaultFile(ctx, tx, f.Org, f.Vault, f.File); err != nil {
+			if b, err = purgeVaultSubtree(ctx, tx, f.Org, f.Vault, f.File); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_unplaced SET purged=? WHERE org_id=? AND vault_id=? AND file_id=?`, at.Unix(), f.Org, f.Vault, f.File); err != nil {

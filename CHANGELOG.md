@@ -54,13 +54,35 @@ Interface and behaviour changes, newest first.
   copying or moving a readable file. A manager can go on with another or a new one after typing the
   workspace's name, for example when a restore lost the folder; not when the workspace is shown as not
   encrypted.
+- **A two-step reset in KyIdentity, or a changed or reset local KyDrive password, only asks the person to sign in
+  again.** Their guest and public links and
+  the links' contents stay; before, all were revoked. Linked computers and phones get the plain refusal of an
+  expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
+  before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
+  serve nothing until it is active again. Disabling or deleting an account still ends all of them.
+- **`GET /api/drive/files/{id}` also answers `digest` and `modified`,** as the lists do, so an app can check a
+  file that was shared by itself.
+- **On a hosted (multi-tenant) KyDrive, being in a group gives no access.** Such a server doesn't follow
+  KyIdentity's groups, so it no longer counts memberships an older version left. Self-hosted servers don't
+  change.
+- **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
+  the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
+  account or organization leaves. The number of questions to the database no longer grows with the files.
+- **Saving an encrypted file no longer fails for a moment while the organization's storage is being counted.**
+  The server waits for the answer, up to 11 seconds, as it already did for other files.
+- **A deleted account's files are handed on and deleted in steps.** Each shared item goes to its new
+  owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
+  a line for each item and for each 1,000 deleted files. If the new owner shares or moves the folder with
+  the first items meanwhile, the next ones go into a new folder that only they see.
 - **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
   server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
   the same one again. The workspace then stayed closed with "A change this device cancelled was saved
   anyway". The page now encrypts and uploads the file again, once by itself, and never sends a cancelled version.
+  It says that the file may already be saved only while that isn't known, and an upload that was given up takes no
+  storage any more.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
-  database ended; a changed local password ends a link as before. It gets
+  database ended, or a changed or reset local password. It gets
   the same plain refusal as before, is not listed and takes no place. If the account is then signed out
   everywhere, disabled or deleted, the device hears the same as one that was still linked. **Stop every older
   KyDrive server before the first one of this release starts, and don't go back to an older one:** it

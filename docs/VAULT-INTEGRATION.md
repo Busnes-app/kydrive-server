@@ -664,8 +664,8 @@ chunks of up to 64 MiB to `PUT /api/vault-uploads/{sid}` with
 `POST /api/vault-uploads/{sid}/complete` and a fresh `KyDrive-Vault-Checkpoint` for the
 signed head. The server streams the staged bytes and commits only if their SHA-256 and size
 match the signed revision. The caller must still be an editor, and the head must be current
-under a fresh checkpoint. A mismatch or a quota refusal discards the session. Any other
-refusal keeps it for a retry with a fresh checkpoint. `DELETE /api/vault-uploads/{sid}`
+under a fresh checkpoint. A mismatch, a quota refusal or a cancelled write intent discards the
+session. Any other refusal keeps it for a retry with a fresh checkpoint. `DELETE /api/vault-uploads/{sid}`
 cancels. A session answers only the account and linked device that opened it, and it
 expires after 24 hours.
 

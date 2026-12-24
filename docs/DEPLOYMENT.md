@@ -144,6 +144,24 @@ refuses to start below 4 (2 for requests, 2 for the locks); budget the database 
 a deposit already sealing or uploading when its session dies finishes. Multi-mode startup
 and acceptance gates all remain.
 
+### Long transactions
+
+KyDrive's transactions are serializable. While one that writes stays open, PostgreSQL has to remember
+every other transaction that ends. It has room for about 10 times `max_connections` of them; once that is
+full, it refuses other people's writes until the long one ends, and they get an error to try again
+(`503`). With `max_connections` 300 that is about 3,000 transactions, so a transaction of 10 seconds does
+harm from about 300 transactions a second on the whole PostgreSQL server, other databases included.
+
+KyDrive keeps its own short: what deletes files asks the database a fixed number of questions, and a deleted
+account or organization goes in steps of 1,000 files. One case can take longer: **a single shared
+folder with very many files that is handed on because its owner's account was deleted.** It moves in one
+transaction, so that nobody sees half of it, at about a second for each 10,000 files.
+
+Watch for `transaction_retries_exhausted` in KyDrive's log and for transactions open for more than 5
+seconds (`SELECT pid, now()-xact_start, state FROM pg_stat_activity WHERE xact_start < now() - interval '5 s'`).
+A session somebody left open in a console or a backup tool has the same effect. If it happens with work that
+belongs there, raise `max_connections`: the room grows with it, also when the connections stay unused.
+
 
 ## Hosted object storage and cells (end-to-end test and hosted builds only)
 
