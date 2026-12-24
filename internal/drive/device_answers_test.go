@@ -363,7 +363,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 	all := [5]string{wipe, wipe, wipe, wipe, wipe}
 	dropOld := inTx(func(o *orgs, tx *sql.Tx) error { return o.d.DropOldWipes(o.ctx, tx, "a1", drive.ForbiddenWipes) })
 	waits, back := [5]string{later, later, wipe, laterYet, later}, [5]string{keep, keep, wipe, confirm, keep}
-	asked := [5]string{later, later, wipe, confirm, unknown}
+	asked, lapsed := [5]string{later, later, wipe, confirm, later}, [5]string{unknown, unknown, wipe, confirm, unknown}
 	none := [5]string{unknown, unknown, unknown, unknown, unknown}
 	signIn, unlinked := [5]string{unknown, keep, wipe, confirm, unknown}, [5]string{keep, keep, wipe, confirm, keep}
 	gonePart := [5]string{unknown, unknown, wipe, unknown, unknown}
@@ -406,7 +406,9 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"no wipes, disabled", []step{noWipes, disable}, unlinked, unlinked},
 		{"no wipes, password changed, disabled", []step{noWipes, newPassword, disable}, unlinked, unlinked},
 		{"access revoked, database restored", []step{revoke, restore}, all, [5]string{later, later, wipe, confirm, later}},
-		{"password changed, database restored", []step{newPassword, restore}, [5]string{unknown, later, wipe, confirm, unknown}, [5]string{unknown, later, wipe, confirm, unknown}},
+		{"password changed, database restored", []step{newPassword, restore}, asked, asked},
+		{"the same, account sent", []step{newPassword, restore, sent}, signIn, signIn},
+		{"the same, organization stopped", []step{newPassword, restore, sent, stopped}, signIn, signIn},
 		{"password changed, database restored, disabled since", []step{newPassword, restore, disable}, all, all},
 		{"database restored, access revoked", []step{restore, revoke}, all, [5]string{later, later, wipe, confirm, later}},
 		{"the same, account sent", []step{restore, revoke, sent}, all, unlinked},
@@ -453,22 +455,37 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, account sent", []step{restore, sent}, [5]string{unknown, keep, wipe, confirm, unknown}, [5]string{unknown, keep, wipe, confirm, unknown}},
 		{"the same, organization stopped", []step{restore, sent, stopped}, [5]string{later, keep, wipe, confirm, unknown}, [5]string{later, keep, wipe, confirm, unknown}},
 		{"database restored, account never sent", []step{restore, after(31)}, [5]string{unknown, unknown, wipe, unknown, unknown}, [5]string{unknown, unknown, wipe, unknown, unknown}},
+		{"the same, disabled then", []step{restore, after(31), disable}, [5]string{wipe, unknown, wipe, unknown, wipe}, [5]string{wipe, unknown, wipe, unknown, wipe}},
+		{"the same, not cleaned up before", []step{restore, noCleanUp(31), disable}, [5]string{wipe, unknown, wipe, unknown, wipe}, [5]string{wipe, unknown, wipe, unknown, wipe}},
+		{"the same, revoked then", []step{restore, after(31), revoke}, [5]string{wipe, unknown, wipe, unknown, wipe}, [5]string{keep, unknown, wipe, unknown, keep}},
+		{"the same, revoked, not cleaned up before", []step{restore, noCleanUp(31), revoke}, [5]string{wipe, unknown, wipe, unknown, wipe}, [5]string{later, unknown, wipe, unknown, later}},
+		{"the same, deleted by its owner then", []step{restore, after(31), erase}, [5]string{wipe, unknown, wipe, unknown, wipe}, [5]string{keep, unknown, wipe, unknown, keep}},
+		{"database restored, disabled after 366 days", []step{restore, after(366), disable}, none, none},
 		{"database restored, organization stopped", []step{restore, stopped}, asked, asked},
-		{"database restored, organization deleted", []step{restore, gone}, all, [5]string{unknown, keep, wipe, wait + " " + unlogged, keep}},
+		{"database restored, organization deleted", []step{restore, gone}, all, [5]string{keep, keep, wipe, wait + " " + unlogged, keep}},
 		{"database restored, disabled since", []step{restore, disable}, all, all},
 		{"database restored, deleted since", []step{restore, erase, purgeMember}, all, [5]string{keep, keep, wipe, keep, keep}},
 		{"disabled, database restored", []step{disable, restore}, waits, waits},
 		{"the same, still disabled", []step{disable, restore, sent}, all, all},
-		{"the same, never sent", []step{disable, restore, after(31)}, all, all},
+		// Only the backup says that it is disabled, and a wipe can't be undone.
+		{"the same, never sent", []step{disable, restore, after(31)}, lapsed, lapsed},
+		{"the same, not cleaned up", []step{disable, restore, noCleanUp(31)}, waits, waits},
+		{"the same, disabled after 29 days, 2 days", []step{disable, restore, after(29), disable, sent, after(31)}, all, all},
+		{"the same, sent after 29 days, 2 days", []step{disable, restore, after(29), sent, after(31)}, all, all},
+		{"the same, active after 29 days, 2 days", []step{disable, restore, after(29), enable, sent, after(31)}, back, back},
+		{"the same, never sent, disabled after 31 days", []step{disable, restore, after(31), disable}, all, all},
+		{"the same, never sent, disabled when a year is over", []step{disable, restore, after(366), disable}, none, none},
+		{"the same, never sent, revoked after 31 days", []step{disable, restore, after(31), revoke}, [5]string{wipe, wipe, wipe, wipe, wipe}, [5]string{keep, keep, wipe, confirm, keep}},
 		{"the same, sent after 20 days", []step{disable, restore, after(20), sent}, all, all},
 		{"the same, restored twice", []step{disable, restore, restore, sent}, all, all},
 		{"the same, active again", []step{disable, restore, enable, sent}, back, back},
 		{"the same, still disabled, then active", []step{disable, restore, disable, enable}, back, back},
 		{"the same, deleted since", []step{disable, restore, erase, purgeMember}, all, [5]string{keep, keep, wipe, keep, keep}},
+		{"the same, organization deleted, not purged", []step{disable, restore, gone}, all, [5]string{keep, keep, wipe, wait + " " + unlogged, keep}},
 		{"the same, organization deleted", []step{disable, restore, gone, purgeOrg}, all, [5]string{keep, keep, wipe, keep, keep}},
 		{"disabled, back, database restored", []step{disable, enable, restore}, waits, waits},
 		{"the same, still active", []step{disable, enable, restore, sent}, back, back},
-		{"the same, never sent", []step{disable, enable, restore, after(31)}, back, back},
+		{"the same, never sent", []step{disable, enable, restore, after(31)}, lapsed, lapsed},
 		{"the same, disabled since", []step{disable, enable, restore, disable}, all, all},
 		{"the same, disabled since, no wipes", []step{disable, enable, noWipes, restore, dropOld, disable}, back, back},
 		{"the same, organization deleted", []step{disable, enable, restore, gone, purgeOrg}, all, [5]string{keep, keep, wipe, keep, keep}},

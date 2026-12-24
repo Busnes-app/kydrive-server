@@ -11,9 +11,11 @@ Interface and behaviour changes, newest first.
   owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
   a line for each item and for each 1,000 deleted files.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
-  a link that ran out, or one that a password change in KyIdentity ended (`sign_in_again`). It gets the
-  same plain refusal as before, is not listed and takes no place. If the account is then signed out
-  everywhere, disabled or deleted, the device hears the same as one that was still linked.
+  a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore ended. It gets
+  the same plain refusal as before, is not listed and takes no place. If the account is then signed out
+  everywhere, disabled or deleted, the device hears the same as one that was still linked. **On a hosted
+  installation, stop every older KyDrive server before the first one of this release starts;** what going back
+  costs is in `docs/PERMISSIONS.md`.
 - **Phones erase KyDrive's files when somebody revokes the account's access on purpose** and KyIdentity
   says so (`ky_reason: "access_revoked"` on the notice about linked devices). Computers are unlinked and
   keep theirs. A password change erases nothing, nor does a notice without a reason. A policy
@@ -21,8 +23,9 @@ Interface and behaviour changes, newest first.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore
   does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from
-  the start, and storage reports get new numbers. An offline device that was to delete its copies still learns
-  so. Without `-confirm` it only reports
+  the start, and storage reports get new numbers. An offline device that was already due to delete its copies at
+  the time of the backup still learns so, after a disabled account only once KyIdentity says that it is
+  still disabled. A "sign out and delete" that was asked for after the backup is lost. Without `-confirm` it only reports
   (`docs/RESTORE.md`, "Restoring a hosted database in place").
 - **After a restore of a hosted database, KyIdentity has to send every account again** ("Resync directory"). Until an
   account has come, its devices are told to try again. An erasure waits up to a day for the people
