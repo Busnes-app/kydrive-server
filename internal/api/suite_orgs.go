@@ -191,7 +191,7 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	}
 	s.orgsOK = time.Now()
 	if replaying {
-		log.Printf("restore replay: done after %s; customer orgs are served again", time.Since(started).Round(time.Second))
+		log.Printf("restore replay: done after %s; customer orgs are served again once their groups are applied (within a minute or two)", time.Since(started).Round(time.Second))
 	}
 	if staffNotActive {
 		log.Printf("ALERT suite orgs: KyIdentity lists the staff org as not active; KyDrive keeps it active")

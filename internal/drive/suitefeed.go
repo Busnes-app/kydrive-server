@@ -130,7 +130,7 @@ func (s *Store) ReconcileSuiteFeed(ctx context.Context, cursor SuiteFeedCursor) 
 		return ErrDenied
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT f.org_id,f.kyid FROM drive_suite_feed f JOIN drive_orgs o ON o.id=f.org_id
- WHERE `+orgServing("o")+` AND (f.pending OR EXISTS(SELECT 1 FROM drive_suite_subjects p JOIN users u ON `+suiteSubjectAccount+`
+ WHERE `+orgAwaitsGroups("o")+` AND (f.pending OR EXISTS(SELECT 1 FROM drive_suite_subjects p JOIN users u ON `+suiteSubjectAccount+`
  WHERE p.org_id=f.org_id AND p.kyid=f.kyid)) ORDER BY f.org_id,f.kyid`)
 	if err != nil {
 		return err
@@ -165,6 +165,16 @@ func (s *Store) ReconcileSuiteFeed(ctx context.Context, cursor SuiteFeedCursor) 
 			errs = append(errs, fmt.Errorf("suite group %s: %w", kyid, err))
 		}
 	}
+	// After a restore an org is served from here on. One with a group that failed waits for the next pass.
+	errs = append(errs, s.transaction(ctx, func(tx *sql.Tx) error {
+		stored, err := suiteFeedCursor(ctx, tx)
+		if err != nil || stored != cursor {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key IN (SELECT '`+groupsUnreadKey+`'||o.id FROM drive_orgs o
+ WHERE (o.status='deleted' OR `+orgAwaitsGroups("o")+`) AND NOT EXISTS(SELECT 1 FROM drive_suite_feed f WHERE f.org_id=o.id AND f.pending))`)
+		return err
+	}))
 	return errors.Join(errs...)
 }
 
@@ -174,7 +184,7 @@ func (s *Store) reconcileSuiteFeedGroup(ctx context.Context, tx *sql.Tx, org, ky
 	g := suitedir.Group{ID: kyid}
 	var pending bool
 	err := tx.QueryRowContext(ctx, `SELECT f.name,f.slug,f.state,f.pending FROM drive_suite_feed f JOIN drive_orgs o ON o.id=f.org_id
- WHERE f.org_id=? AND f.kyid=? AND `+orgServing("o"), org, kyid).Scan(&g.Name, &g.Slug, &g.State, &pending)
+ WHERE f.org_id=? AND f.kyid=? AND `+orgAwaitsGroups("o"), org, kyid).Scan(&g.Name, &g.Slug, &g.State, &pending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

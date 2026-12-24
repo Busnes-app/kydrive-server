@@ -131,7 +131,7 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		fmt.Fprintln(out, "Already done by another run. Nothing was changed.")
 		return nil
 	}
-	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists from the start. Then have KyIdentity\nsend KyDrive every account again (resync), so that devices of disabled accounts hear it.")
+	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists and groups from the start. Then have\nKyIdentity send KyDrive every account again (resync), so that devices of disabled accounts hear it.")
 	return nil
 }
 

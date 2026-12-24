@@ -302,6 +302,7 @@ var noChange = map[string]string{
 	"ApplyOrgs":                  "the org registry is not items",
 	"ApplyOrgPage":               "the org registry is not items",
 	"RestoreReplay":              "read",
+	"GroupsUnread":               "read",
 	"OrgHolds":                   "read",
 	"OrgsRead":                   "read",
 	"HoldOrg":                    "a hold on the org is not items",

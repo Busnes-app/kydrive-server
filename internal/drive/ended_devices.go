@@ -45,9 +45,10 @@ func accessEnded(user string) string {
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
 // phones wipe when they next ask, unless the access is back by then. Links that ended in the last
 // 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
-// They are dated anew, so that they are told to wipe for all of deviceEndedKeep. A wipe the person had
-// asked for stays asked for, should the access come back.
-func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
+// They are dated anew, so that they are told to wipe for all of deviceEndedKeep. So is a wipe somebody
+// confirmed long before, unless the access had ended already (first is false): KyIdentity repeats
+// itself. A wipe the person had asked for stays asked for, should the access come back.
+func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, first bool) error {
 	if s == nil {
 		return nil
 	}
@@ -58,10 +59,19 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 		return err
 	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
-WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?) AND NOT (`+wipeForbidden+`)`,
-		s.nowTime().Unix(), user, VaultBrowserPlatform, wipeNow, month, year)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=1 THEN 1 WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
+WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe IN (1,5) AND revoked_at>?) AND NOT (`+wipeForbidden+`)`,
+		s.nowTime().Unix(), user, VaultBrowserPlatform, saidBefore(first), month, year)
 	return err
+}
+
+// saidBefore is the wipe state an end of access leaves as it is: a confirmed one if it is not the
+// first, so that its year does not start anew.
+func saidBefore(first bool) int {
+	if first {
+		return -1 // no wipe state
+	}
+	return wipeNow
 }
 
 // FenceDevices ends the links of a restored multi-tenant database and keeps what was said about ended
@@ -124,13 +134,9 @@ func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string, fi
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
-	repeated := -1 // no wipe state
-	if !first {
-		repeated = wipeNow
-	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND `+phoneOf("drive_devices")+` AND wipe<>? AND `+stillTold,
-		wipeNow, s.nowTime().Unix(), user, repeated, month, year)
+		wipeNow, s.nowTime().Unix(), user, saidBefore(first), month, year)
 	return err
 }
 
@@ -140,7 +146,7 @@ func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) err
 	if s == nil {
 		return nil
 	}
-	if err := s.EndUserAccess(ctx, tx, user); err != nil {
+	if err := s.EndUserAccess(ctx, tx, user, true); err != nil {
 		return err
 	}
 	if err := s.recordEndedDevices(ctx, tx, `d.user_id=?`, user); err != nil {

@@ -401,7 +401,7 @@ func TestFenceKeepsWhatDevicesMustHear(t *testing.T) {
 		want("fenced", d, unknown)
 	}
 	// The organizations and the deleted accounts are read again. That says nothing about a disabled one.
-	r.exec(`DELETE FROM server_settings WHERE key=?`, drive.RestoreReplaySetting)
+	r.exec(`DELETE FROM server_settings WHERE key=? OR key LIKE 'groups_unread:%'`, drive.RestoreReplaySetting)
 	r.exec(`INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, drive.OrgsFreshUntil, fmt.Sprint(time.Now().Add(time.Hour).Unix()))
 	disabledBefore("lists read", held, held, held)
 	update := func(user string, rev int64, active, paused bool) {

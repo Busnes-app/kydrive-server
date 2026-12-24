@@ -10,6 +10,11 @@ Interface and behaviour changes, newest first.
   the start, and storage reports get new numbers. An offline device that was to delete its copies still learns
   so. Without `-confirm` it only reports
   (`docs/RESTORE.md`, "Restoring a hosted database in place").
+- **After a restore, a hosted server serves an organization only once KyIdentity's groups are applied.**
+  Until then somebody taken out of a group since the backup could have opened its workspace.
+- **A confirmed "sign out and delete" holds for a year from the day the account is disabled**, if that
+  comes later, as it already does when an account is deleted. A server whose policy keeps files on
+  devices doesn't extend it.
 - **On a hosted server, encrypted folders stay closed after a restore until a manager opens them.**
   The page says so to everybody else, and only managers get the list of files until then. On a self-hosted server restored folders can be read meanwhile,
   as before.

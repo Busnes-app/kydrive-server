@@ -156,9 +156,9 @@ stop every KyDrive server and run `kydrive-server storage-seq -all`: each org's 
 from the current time in milliseconds, which is past any number KyIdentity holds, and orgs that
 were already answered `stale` are reported again. It writes one line to the platform log.
 
-The restore reset clears the bulk suite-group cursor and staged memberships. Before
-exposing the restored cell, let the elected worker scan KyIdentity's group feed from
-`since=0` through its tail and check that the staged changes applied. The scan does not
+The restore reset clears the bulk suite-group cursor and staged memberships. No customer
+organization is served until the elected worker has scanned KyIdentity's group feed from
+`since=0` through its tail and applied that organization's changes. The scan does not
 archive a workspace whose group is absent rather than explicitly archived. Reconcile
 such workspaces and any restored permissions with the current directory before reopening.
 
@@ -207,8 +207,10 @@ and member lists from the time of the backup.
    that this database was restored; add `-without-evidence` if you know that it was. The
    platform log keeps that.
 4. Run `missing-files` to the end (below) and bring back what the database names.
-5. Start KyDrive. It serves customers once it has read both lists to their end (it logs its
-   progress, and alerts after 30 minutes).
+5. Start KyDrive. It serves customers once it has read both lists to their end and has then applied
+   KyIdentity's groups, so that nobody taken out of a group since reaches its workspace again. It logs
+   its progress, and alerts after 30 minutes. If one group can't be applied, its organization waits;
+   the log names the group.
 6. Have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under the connected systems
    in KyIdentity's administration. Its lists of organizations and deleted accounts don't say who is
    disabled.

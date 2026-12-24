@@ -43,6 +43,9 @@ func (s *Server) syncSuiteGroups(ctx context.Context) {
 	if err := s.syncMultiSuiteGroups(ctx, &client); err != nil && ctx.Err() == nil {
 		log.Printf("suite groups: %s", qmark.LogText(err))
 	}
+	if orgs, since, err := s.store.Drive().GroupsUnread(ctx); err == nil && orgs > 0 && time.Since(since) > replayAlertAfter {
+		log.Printf("ALERT restore replay: %d organizations stay unserved, since %s, until their groups are read and applied", orgs, since.UTC().Format(time.RFC3339))
+	}
 }
 
 func (s *Server) syncMultiSuiteGroups(ctx context.Context, client *suitedir.Client) error {

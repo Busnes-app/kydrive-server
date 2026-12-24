@@ -167,6 +167,13 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		{"disabled twice, 40 days between", []step{disable, enable, after(40), disable}, [4]string{wipe, wipe, wipe, wipe}},
 		{"disabled twice, back", []step{disable, enable, after(40), disable, after(80), enable}, [4]string{keep, keep, wipe, confirm}},
 
+		// A wipe confirmed long before starts its year anew with the end of access, once.
+		{"disabled after 300 days, 100 days", []step{after(300), disable, after(400)}, [4]string{unknown, unknown, wipe, unknown}},
+		{"the same, disabled again meanwhile", []step{after(300), disable, after(340), disable, after(680)}, [4]string{unknown, unknown, unknown, unknown}},
+		{"disabled after 300 days, back, disabled after 340", []step{after(300), disable, enable, after(340), disable, after(680)}, [4]string{unknown, unknown, wipe, unknown}},
+		{"disabled after 300 days with no wipes, 100 days", []step{after(300), noWipes, disable, after(400)}, [4]string{unknown, unknown, unknown, unknown}},
+		{"KyIdentity was restored after 300 days, 100 days", []step{after(300), keepFiles, after(400)}, [4]string{unknown, unknown, unknown, unknown}},
+
 		{"policy locked to no wipe", []step{noWipes}, [4]string{works, keep, wipe, confirm}},
 		{"no wipes, disabled", []step{noWipes, disable}, [4]string{keep, keep, wipe, confirm}},
 		{"no wipes, disabled, back after 40 days", []step{noWipes, disable, after(40), enable}, [4]string{unknown, unknown, wipe, confirm}},
@@ -307,6 +314,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"nothing", nil, [4]string{works, keep, wipe, confirm}, [4]string{works, keep, wipe, confirm}},
 		{"organization stopped", []step{stopped}, [4]string{paused, keep, wipe, confirm}, [4]string{paused, keep, wipe, confirm}},
 		{"disabled, organization stopped", []step{disable, stopped}, all, all},
+		{"disabled after 300 days, disabled again after 340, 60 days", []step{after(300), disable, after(340), disable, after(400)}, [4]string{unknown, unknown, wipe, unknown}, [4]string{unknown, unknown, wipe, unknown}},
 
 		{"held", []step{held}, [4]string{later, keep, wipe, confirm}, [4]string{later, keep, wipe, confirm}},
 		{"disabled, held", []step{disable, held}, [4]string{later, later, wipe, later}, [4]string{later, later, wipe, later}},
