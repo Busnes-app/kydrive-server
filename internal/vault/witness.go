@@ -479,7 +479,7 @@ func (w *Witness) putCheckpointLocked(log string, cp Checkpoint) {
 }
 
 func (w *Witness) Current(ctx context.Context, log string) (Checkpoint, error) {
-	if !validDigest(log) {
+	if !ValidDigest(log) {
 		return Checkpoint{}, ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
@@ -562,7 +562,7 @@ WHERE h.log=? AND c.id=1`, log).Scan(&head.Sequence, &head.Hash, &counter, &rest
 // verification runs outside the witness lock and checkpoints are signed before releasing w.mu
 // so no superseded head is ever signed.
 func (w *Witness) Advance(ctx context.Context, log string, receipts []Receipt) (Checkpoint, error) {
-	if !validDigest(log) || len(receipts) == 0 || len(receipts) > MaxReceipts {
+	if !ValidDigest(log) || len(receipts) == 0 || len(receipts) > MaxReceipts {
 		return Checkpoint{}, ErrInvalid
 	}
 	for i, r := range receipts {

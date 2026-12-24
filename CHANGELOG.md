@@ -4,6 +4,41 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
+  point in time.** It runs before any server starts on it, and does in one step what a capsule restore
+  does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from
+  the start, and storage reports get new numbers. An offline device that was already due to delete its copies at
+  the time of the backup still learns so, after a disabled account only if KyIdentity says within 30 days that it is
+  still disabled. A "sign out and delete" that was asked for after the backup is lost. Without `-confirm` it only reports
+  (`docs/RESTORE.md`, "Restoring a hosted database in place").
+- **After a restore of a hosted database, KyIdentity has to send every account again** ("Resync directory"). Until an
+  account has come, its devices are told to try again. An erasure waits up to a day for the people
+  the files were shared with, and for an encrypted folder of theirs that is still closed. The day starts when
+  KyIdentity can send the accounts, not with the restore. The server alerts after six hours (`docs/RESTORE.md`, step 6).
+- **A restore of a hosted database empties its groups.** Who was in them is as old as the backup, and a hosted
+  server doesn't read KyIdentity's groups. The groups and their workspaces stay.
+- **Nothing is removed from the trash of an encrypted folder that a restore closed** until it is open again.
+- **A confirmed "sign out and delete" holds for a year from the day the account is disabled**, if that
+  comes later, as it already does when an account is deleted. A server whose policy keeps files on
+  devices doesn't extend it.
+- **On a hosted server, encrypted folders stay closed after a restore until a manager opens them.**
+  The page says so to everybody else, and only managers get the list of files until then. On a self-hosted server restored folders can be read meanwhile,
+  as before.
+- **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
+  restore**, instead of one command for each. It runs only while nobody else is connected to the database.
+- **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
+  checked, sealed with a key only the account has, and at the next opening reads only what is new.
+  Nothing is shown from it alone: every opening still compares the whole of it with the witness's
+  signed answer of that moment, and a workspace that is refused is read again from the start. On a
+  50 Mbit/s line a workspace of 5,000 files opens again in 2 s and one of 10,000 files in 3 s. The first
+  opening in a browser, the first one after the members change, and the first one after some updates
+  read everything. The histories of all workspaces take 64 MB at most. Signing out in any tab, a wipe
+  and a changed password delete them, and so does a browser that was removed or signed out from
+  elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
+  off is finished when KyDrive is next opened.
+- **KyDrive sets its transaction level itself once it is connected to PostgreSQL,** no longer as a
+  startup parameter, so PgBouncer needs no exception for it. PgBouncer must be in session mode. A
+  direct connection behaves as before.
 - **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their
@@ -73,6 +108,19 @@ Interface and behaviour changes, newest first.
   instead of `500` when an update can't be applied now, and within four seconds, so that KyIdentity
   sends it again by itself. On a multi-tenant server that includes a new account whose organization
   KyDrive doesn't know yet: it reads the organizations at once, and usually needs no second update.
+- **An update that arrives after a newer one creates no account.** When KyIdentity says that
+  somebody's access ended and KyDrive has no account for them, or deletes it, it now remembers that
+  for 90 days: a hash of the ID, the revision and the dates (drive schema 61). An older update, or a
+  sign-in from before, then has no effect. A newer one works as before. The server logs an update that
+  it ignores because its revision is lower (`docs/PERMISSIONS.md`).
+- **A deleted person's username can be used again on a multi-tenant server.** Somebody who is deleted in
+  KyIdentity and invited again comes back with a new ID and usually the same username. KyDrive refused
+  that account while it kept the old one. The old account now gives up the name when it is deleted, and
+  is still shown by it. The new account starts empty. A disabled person keeps the name.
+- **After "Delete everything" on a multi-tenant server, the person's name and address go at once,** not
+  with the rest of their data. Files they shared are handed on in a folder that is now called "Handover
+  from a removed account" and no longer says whose files they were. Any number of people can be removed
+  on one day, and when two of the shared items have the same name, the second one gets a number.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
@@ -90,9 +138,8 @@ Interface and behaviour changes, newest first.
   now asks only for what is new since its last check, starting with the last entry it verified.
   If the answer does not start with that entry, it reads the whole history once more, and only
   that counts. The page shows only what it verified itself; if the server changed something older,
-  the next opening, or another device, notices it. With 2,000 files on a 50 Mbit/s line a refresh
-  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s. Opening a workspace after
-  loading the page still reads all of it.
+  another device, or the next opening that reads everything, notices it. With 2,000 files on a 50 Mbit/s line a refresh
+  takes 0.2 s instead of 5.7 s, and a small upload 1.3 s instead of 18 s.
 - **Saving to an encrypted workspace takes about half as long.** The page asked for the same
   things several times in each check, one after another. It now asks once and asks for things
   that don't depend on each other together. A small file needs 28 rounds of requests instead of

@@ -305,6 +305,20 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 		if err != nil {
 			return err
 		}
+		// The feed names files and versions, and a restored list of members may still name someone
+		// removed since. Only a manager's device can open the vault again, so only it gets the feed.
+		if err := s.vaultReadable(ctx, tx, record.Org, id); errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
+			member, _ := record.State.Member(user)
+			ceiling, cerr := vaultCeiling(ctx, tx, record.Org, id, user)
+			if cerr != nil {
+				return cerr
+			}
+			if min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
 		var fenced, restored int64
 		if err := tx.QueryRowContext(ctx, `SELECT feed_restored,restored FROM drive_vaults WHERE org_id=? AND id=?`, record.Org, id).Scan(&fenced, &restored); err != nil {
 			return err
@@ -348,7 +362,7 @@ func (s *Store) VaultTree(ctx context.Context, user, id, afterID string, limit i
 	}
 	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		items, head, feed, nextID = []vault.TreeItem{}, vault.TreeHead{}, 0, ""
-		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}

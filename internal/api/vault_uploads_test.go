@@ -36,6 +36,7 @@ import (
 // uploadVault is a witnessed vault with a manager (two linked devices) and an editor.
 type uploadVault struct {
 	t                 *testing.T
+	org               string
 	srv               *api.Server
 	st                store.Store
 	cfg               *config.Config
@@ -55,8 +56,26 @@ type uploadVault struct {
 
 func newUploadVault(t *testing.T) *uploadVault {
 	t.Helper()
-	srv, st, cfg := setupTestServer(t)
-	v := &uploadVault{t: t, st: st, cfg: cfg}
+	_, st, cfg := setupTestServer(t)
+	return newUploadVaultOn(t, st, cfg)
+}
+
+// newHostedUploadVault is newUploadVault on a multi-tenant server, in the staff's organization.
+func newHostedUploadVault(t *testing.T) *uploadVault {
+	t.Helper()
+	cfg := newDefaultTestConfig(t, t.TempDir(), multiTestDB(t))
+	cfg.Security.KeyInDataDir = false
+	st, err := store.Open(t.Context(), cfg.Database, cfg.Security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return newUploadVaultOn(t, st, cfg)
+}
+
+func newUploadVaultOn(t *testing.T, st store.Store, cfg *config.Config) *uploadVault {
+	t.Helper()
+	v := &uploadVault{t: t, org: st.Drive().LocalOrg(), st: st, cfg: cfg}
 	var err error
 	publisher, witnessKey := mustHybrid(t), mustHybrid(t)
 	v.publisher, v.witnessKey = publisher, witnessKey
@@ -66,7 +85,7 @@ func newUploadVault(t *testing.T) *uploadVault {
 	t.Cleanup(func() { v.witness.Close() })
 	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
 	v.srv = api.NewServer(cfg, st)
-	srv = v.srv
+	srv := v.srv
 	origin := api.DeviceOriginForTest(srv)
 	mgr := loginAs(t, srv, st, "upmgr", "user")
 	v.mgrA, v.mgrB = linkSigned(t, srv, mgr, origin), linkSigned(t, srv, mgr, origin)
@@ -79,7 +98,7 @@ func newUploadVault(t *testing.T) *uploadVault {
 	v.call(v.mgrA, "PUT", "/api/vault-keys", vaultJSON(mk), 204)
 	v.call(v.ed, "PUT", "/api/vault-keys", vaultJSON(ek), 204)
 	create := vault.Record{
-		Org: drive.DefaultOrg, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_upmgr",
+		Org: v.org, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_upmgr",
 		State: vault.State{Generation: 1, Recipient: v.gen.Recipient().String(), NameIndex: v.wrap(v.gen, "index"),
 			Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, v.gen.String())}}},
 	}
@@ -166,7 +185,7 @@ func (v *uploadVault) remove() {
 // revision signs a manifest for ciphertext of the given digest and size as user.
 func (v *uploadVault) revision(user string, key *hybridsig.PrivateKey, file string, number int64, digest string, size int64) vault.Revision {
 	v.t.Helper()
-	r, err := (vault.Revision{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: file,
+	r, err := (vault.Revision{Document: vault.Document{Org: v.org, Vault: v.head.Vault, File: file,
 		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, Number: number, Digest: digest, Size: size}).Sign(key)
 	if err != nil {
 		v.t.Fatal(err)
@@ -501,7 +520,7 @@ func (v *uploadVault) deletion(user string, key *hybridsig.PrivateKey, file, act
 // stand-in sealed name and tag; the server sees only opaque bytes either way.
 func (v *uploadVault) op(user string, key *hybridsig.PrivateKey, d vault.Deletion, item string) vault.Deletion {
 	v.t.Helper()
-	d.Document = vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: item,
+	d.Document = vault.Document{Org: v.org, Vault: v.head.Vault, File: item,
 		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}
 	d.Nonce, d.Sequence, d.Previous = vault.Digest([]byte(uuid.NewString())), v.tree.Sequence+1, v.tree.Hash
 	if (d.Action == vault.Create || d.Action == vault.Move) && d.Name == nil {
@@ -671,7 +690,7 @@ func TestVaultPurgeRetiresRooms(t *testing.T) {
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("bound")))
 	bind := func(file, room string, want int) {
 		t.Helper()
-		b, err := (vault.Binding{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: file,
+		b, err := (vault.Binding{Document: vault.Document{Org: v.org, Vault: v.head.Vault, File: file,
 			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: "usr_upmgr"}, Source: 1, Rooms: []string{room},
 			Grants: []vault.EditorGrant{{User: "usr_upmgr", Role: vault.Manager, Wrapped: []byte("m")}, {User: "usr_upzed", Role: vault.Editor, Wrapped: []byte("e")}}}).Sign(v.mgrKey)
 		if err != nil {

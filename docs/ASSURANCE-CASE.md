@@ -245,7 +245,11 @@ membership. During restore, a fresh exact terminal record can authorize staging 
 later-joining member. Public recovery proofs verify historical pin changes from the
 previously pinned account key under the recovery era rules. Live access uses the restored
 head until replay validates and installs the witnessed head. Public proofs create no
-account or recovery state.
+account or recovery state. On a multi-tenant server that head opens no content: the vault stays
+closed for reading until its members and files are confirmed, because the restored list may be
+older than a removal (`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A hosted database
+restored in place is reset by `fence-restored-database` before a server runs on it; that order is
+the operator's (`docs/RESTORE.md`).
 
 A publisher can withhold receipts or submit unusable hashes to the witness. This can interrupt
 service. A trusted client must verify the signed log against pinned member keys before it
@@ -259,7 +263,11 @@ accepts KyDrive and the witness rolling back together, and the web vault, whose 
 serves, cannot defend against KyDrive at all. The tree and its file versions are a witnessed feed log too: devices
 pin its head and refuse a feed older than the pin or the witness, and a restore that lost
 feed entries reopens only on a manager's signed restart (`internal/vault/feed.go`,
-`pkg/vaultclient/feed.go`). Native pin adoption, for membership and the feed, is an open
+`pkg/vaultclient/feed.go`). A browser may store the feed it verified, sealed with the account's own
+key: a later check then takes the signatures as verified and everything else as before, and shows
+nothing without the witness's current checkpoint (`pkg/vaultclient/stored.go`). Until that browser
+reads the whole feed again it does not notice that the server changed an entry it already holds;
+what it shows stays what it verified. Native pin adoption, for membership and the feed, is an open
 release gate (`docs/superpowers/specs/2026-12-06-vault-witness-rollback.md`). Signed revision manifests bind the ciphertext digest and file revision
 to the exact vault head. A signed binding reserves fresh rooms and wraps each capability
 to its member and reserves the exact encrypted blob IDs. The staging gateway verifies

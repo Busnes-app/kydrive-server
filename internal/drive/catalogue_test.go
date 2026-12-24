@@ -200,12 +200,15 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 60 so older-schema upgrade tests
+// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 62 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
-	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`, // schema 60
-	`DROP TABLE IF EXISTS drive_ended_devices`,                       // schema 59
-	`DROP TABLE IF EXISTS drive_upload_receipts`,                     // schema 58
+	`DROP TABLE IF EXISTS drive_unread_accounts`,                                                   // schema 62
+	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS restored_at, DROP COLUMN IF EXISTS resync_since`, // schema 62
+	`DROP TABLE IF EXISTS drive_removals`,                                                          // schema 61
+	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`,                               // schema 60
+	`DROP TABLE IF EXISTS drive_ended_devices`,                                                     // schema 59
+	`DROP TABLE IF EXISTS drive_upload_receipts`,                                                   // schema 58
 	`DROP VIEW IF EXISTS drive_org_usage`,
 	`DROP TABLE IF EXISTS drive_org_usage_buckets`,
 	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_head_seq, DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
@@ -276,6 +279,9 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_vault_rates`,
 		`DROP TABLE drive_vault_usage`,
 		`DROP TABLE drive_completions`,
+		`DROP TABLE drive_unread_accounts`,
+		`ALTER TABLE drive_orgs DROP COLUMN restored_at, DROP COLUMN resync_since`,
+		`DROP TABLE drive_removals`,
 		`DROP TABLE drive_ended_devices`,
 		`DROP TABLE drive_upload_receipts`,
 		`DROP TABLE drive_suite_subjects, drive_suite_feed, drive_suite_foreign_orgs`,

@@ -36,6 +36,19 @@ and the WebAssembly adapter.
   versions are contiguous. `CheckSnapshot` trusts a snapshot only against that tree.
   `SignTreeChange` seals names (AES-256-GCM under HKDF of the generation key) and tags them
   with the name-index key bound to the parent.
+- `stored.go`: the verified feed for a device to store across restarts (`SealFeed`, `OpenFeed`).
+  Sealed with a key from the account's own identity, bound to the account, device, vault and
+  `StoredRules`. It holds the members' head, the last entry's position and link, and every entry
+  without its signature but with its `Record`, which covers the signature; restarts keep theirs.
+  Only a tree made `Storable` (`Reference.Store`, before its first entry) keeps what this takes, so
+  clients that store nothing pay nothing. `ErrStoredFeedSize`: over `MaxStoredFeed`, don't try again.
+  `OpenFeed` applies every rule of `VerifyFeed` but the signatures (`addFeed`) and gives an
+  unconfirmed tree: only `ContinueFeed` and `CheckFeed`, with the witness's current checkpoint,
+  make it one to show, so an older stored feed only means more to read (`TestStoredFeedPutBack`).
+  Raise `StoredRules` with every change to those rules or to how a signature is checked, a fixed
+  mistake above all. `TestStoredRulesVersion` fails when their sources change and it does not: those of
+  this package it names, `internal/vault` without the witness's, and what checking a signature and a
+  digest takes from modules and Go, as built for the browser. So it fails after such an update too.
 - `feed.go`: the feed log (rollback spec, "the feed log"). `VerifyFeed` links every entry into
   `vault.FeedLink`'s chain, one witness log per restart epoch, and unconfirms the tree.
   `CheckFeed` confirms it only when the feed holds the caller's `Pin` (or `FirstOpen`) and the
@@ -43,13 +56,13 @@ and the WebAssembly adapter.
   and `Tree.Epochs` list every epoch up to the current) is held or acknowledged lost, the
   current epoch's checkpoint names exactly its head (`ErrFeedBehind` when ahead) and the next
   epoch is `NextUnknown`. Callers show and sign nothing while `Tree.Confirmed` is false.
-  A tree a check verified may be kept in memory and brought up to date (`ContinueFeed`, asked for
+  A tree a check verified may be kept, in memory or sealed (`stored.go`), and brought up to date (`ContinueFeed`, asked for
   after `Tree.Resume`) while the vault's members are exactly the ones it was verified with
   (`Continues`). The answer must start with the last entry the tree holds, else read the whole
   feed into a new tree; `CheckFeed` then judges it like one read whole, but a refusal counts only
   after a read of the whole feed. A continued tree holds only what this device verified: that the
   server changed an entry before the last one held shows at the next whole read, not before. `vaulttest.Reference.Kept`
-  does this over a `FeedContinuer`, and `TestKeptFeedConformance` runs the whole suite with it.
+  does this over a `FeedContinuer`, and `TestKeptFeedConformance` runs the whole suite with it, stored between the steps too.
   A Transport that is also `FeedParts` gives a whole feed in parts, verified one after the other
   into one tree; any part that fails or does not come leaves no tree (`TestFeedInPartsConformance`,
   `TestFeedPartFailureKeepsNothing`). An answer to a continuation that says it is whole is such a

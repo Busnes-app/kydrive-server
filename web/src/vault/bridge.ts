@@ -8,6 +8,9 @@ export type Bridge = {
   // wait runs an action that makes requests through transport (cmd/vault-browser rollback_js.go):
   // each method takes a JSON string and resolves to one.
   wait<T = unknown>(action: string, input: unknown, transport: Transport): Promise<T>;
+  // history seals the feed the last check verified, for this browser to store (empty: it is too large), or with sealed
+  // opens one for the next check to continue (cmd/vault-browser stored_js.go).
+  history(vault: string, device: string, sealed: Uint8Array | null): Uint8Array;
 };
 
 export type Transport = Record<string, (arg: string) => Promise<string>>;
@@ -16,6 +19,7 @@ type Exports = {
   kyDriveVault(action: string, json: string): string;
   kyDriveVaultBytes(action: string, handle: number, data: Uint8Array): unknown;
   kyDriveVaultAsync(action: string, json: string, transport: Transport): Promise<string>;
+  kyDriveVaultFeed(vault: string, device: string, sealed: Uint8Array | null): unknown;
 };
 
 const unwrap = (raw: string): unknown => {
@@ -24,17 +28,20 @@ const unwrap = (raw: string): unknown => {
   return result.value;
 };
 
+// bytesOf is what a call that passes bytes without JSON answers: {bytes} or {error}.
+function bytesOf(answer: unknown): Uint8Array {
+  const out = answer as { bytes?: unknown; error?: string } | null;
+  if (out?.error) throw new Error(out.error);
+  if (!(out?.bytes instanceof Uint8Array)) throw new Error('Invalid vault stream response');
+  return out.bytes;
+}
+
 export function wrap(g: Exports): Bridge {
   return {
     call: <T,>(action: string, input: unknown = null) => unwrap(g.kyDriveVault(action, JSON.stringify(input))) as T,
     wait: async <T,>(action: string, input: unknown, transport: Transport) => unwrap(await g.kyDriveVaultAsync(action, JSON.stringify(input), transport)) as T,
-    // Stream bytes cross without JSON: {bytes} or {error}.
-    bytes(action, handle, data) {
-      const out = g.kyDriveVaultBytes(action, handle, data) as { bytes?: unknown; error?: string } | null;
-      if (out?.error) throw new Error(out.error);
-      if (!(out?.bytes instanceof Uint8Array)) throw new Error('Invalid vault stream response');
-      return out.bytes;
-    },
+    bytes: (action, handle, data) => bytesOf(g.kyDriveVaultBytes(action, handle, data)),
+    history: (vault, device, sealed) => bytesOf(g.kyDriveVaultFeed(vault, device, sealed)),
   };
 }
 

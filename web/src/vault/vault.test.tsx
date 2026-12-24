@@ -1826,6 +1826,26 @@ describe('vault client', () => {
     expect(s.list('')).toEqual([]); // still readable
   });
 
+  it('keeps a restored workspace closed for a non-manager on a hosted server', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const recs = fake.records.get(vault)!, state = recs[recs.length - 1].state, before = state.members;
+    state.members = before.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    fake.hosted = true; fake.restored.add(vault); fake.feedFenced.add(vault);
+    await expect(s.loadTree()).rejects.toThrow('stays closed until a manager of the workspace opens it');
+    expect(() => s.list('')).toThrow(); // nothing is shown
+    expect(fake.replays).toHaveLength(0);
+    state.members = before;
+    await s.open(vault);
+    await s.loadTree(); // the manager's page opens it
+    expect(fake.confirms).toHaveLength(1);
+    state.members = before.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    await s.loadTree();
+    expect(s.list('')).toHaveLength(1);
+  });
+
   it('forwards a long feed to the witness in full on a first open', async () => {
     const { vault } = await readyVault();
     // A vault older than the feed log: thousands of entries, none of them witnessed yet.
@@ -1997,13 +2017,16 @@ describe('vault client', () => {
 
   it('wraps the WebAssembly exports and their errors', async () => {
     const b = wrap({ kyDriveVault: (a, j) => a === 'bad' ? '{"error":"nope"}' : JSON.stringify({ value: JSON.parse(j) }), kyDriveVaultBytes: (_a, h) => h === 1 ? { bytes: Uint8Array.of(7) } : { error: 'closed' },
-      kyDriveVaultAsync: async (a, j, t) => a === 'bad' ? '{"error":"refused"}' : JSON.stringify({ value: await t.echo(j) }) });
+      kyDriveVaultAsync: async (a, j, t) => a === 'bad' ? '{"error":"refused"}' : JSON.stringify({ value: await t.echo(j) }),
+      kyDriveVaultFeed: (v, _d, sealed) => v === 'bad' ? { error: 'unusable' } : { bytes: sealed ?? Uint8Array.of(9) } });
     expect(b.call('echo', { x: 1 })).toEqual({ x: 1 });
     expect(() => b.call('bad')).toThrow('nope');
     expect(b.bytes('sealWrite', 1, new Uint8Array())).toEqual(Uint8Array.of(7));
     expect(() => b.bytes('sealWrite', 2, new Uint8Array())).toThrow('closed');
     await expect(b.wait('open', { x: 2 }, { echo: async j => j })).resolves.toBe('{"x":2}');
     await expect(b.wait('bad', null, {})).rejects.toThrow('refused');
+    expect(b.history('v', 'd', null)).toEqual(Uint8Array.of(9));
+    expect(() => b.history('bad', 'd', null)).toThrow('unusable');
   });
 });
 

@@ -79,6 +79,8 @@ export class FakeVault {
   given = new Map<string, number[]>();
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
   feedFenced = new Set<string>();
+  // hosted: a restored vault is closed for reading too; only a manager gets its feed.
+  hosted = false;
   confirms: unknown[] = [];
   refuseReplay = false;
   // replayStaged answers a replay as staged (restored: true), as for records the server still lacks.
@@ -113,6 +115,20 @@ export class FakeVault {
         return xor(all.slice(0, Math.max(0, all.length - 1)));
       }
       return xor(data);
+    },
+    // As the adapter: it seals the feed its last check left, and opens one of this vault, browser
+    // and member list.
+    history: (vault, device, sealed) => {
+      if (sealed === null) {
+        this.sealing++;
+        if (!this.kept || this.locked || this.busy || !this.kept.confirmed || this.kept.vault !== vault) throw new Error('The stored vault history cannot be used');
+        return this.tooLarge ? new Uint8Array() : xor(new TextEncoder().encode(JSON.stringify({ device, ...this.kept })));
+      }
+      let kept: { device?: string; vault?: string; sequence?: number; entries: FeedEntry[] };
+      try { kept = JSON.parse(new TextDecoder().decode(xor(sealed))) as typeof kept; } catch { kept = { entries: [] }; }
+      if (kept.device !== device || kept.vault !== vault || kept.sequence !== this.active?.sequence) throw new Error('The stored vault history cannot be used');
+      this.kept = { vault, sequence: kept.sequence, entries: kept.entries };
+      return new Uint8Array();
     },
   };
 
@@ -161,11 +177,21 @@ export class FakeVault {
   // swapRestart is the restart the server keeps for one posted (a dishonest server's swap).
   swapRestart = <T,>(r: T): T => r;
 
+  // busy: a device run is going on; tooLarge: the adapter finds every history too large to store,
+  // and sealing counts how often it was asked to seal one.
+  private busy = false;
+  tooLarge = false;
+  sealing = 0;
+
   // device stands in for cmd/vault-browser's rollbackOpen and rollbackRestore (the real one,
   // vaulttest.Reference, runs the conformance suite): it reads through the page's transport,
   // reconciles this browser's stored intents with the feed and the cancel route, keeps the feed
   // floor and asks before opening past a restart.
   private async device(action: string, input: Record<string, unknown>, t: Transport): Promise<unknown> {
+    this.busy = true;
+    try { return await this.deviceRun(action, input, t); } finally { this.busy = false; }
+  }
+  private async deviceRun(action: string, input: Record<string, unknown>, t: Transport): Promise<unknown> {
     this.runs.push({ action, input });
     const v = (input.Config as { invite: { vault: string } }).invite.vault;
     // As the adapter's rollbackUsage (vaulttest.Reference.Usage, which TestUsageBeforeCreatingAVault
@@ -198,11 +224,12 @@ export class FakeVault {
       part = (JSON.parse(await t.moreFeed('null')) as Answer).entries;
     }
     const entries = answer.entries, r = await this.compare(action, input, t, v, seenLog, entries);
-    if (action === 'rollbackOpen' && (r.shown || r.code === 'behind')) this.kept = { vault: v, sequence: this.active?.sequence, entries };
+    if (action === 'rollbackOpen' && (r.shown || r.code === 'behind')) this.kept = { vault: v, sequence: this.active?.sequence, entries, confirmed: !!r.shown };
     return r;
   }
 
-  private kept: { vault: string; sequence?: number; entries: FeedEntry[] } | null = null;
+  // confirmed: the feed's check passed. As in the adapter it stays with the feed, whatever happens to the tree.
+  private kept: { vault: string; sequence?: number; entries: FeedEntry[]; confirmed?: boolean } | null = null;
   private keptOf = (v?: string) => this.kept && this.kept.vault === v && this.kept.sequence === this.active?.sequence ? this.kept.entries : [];
   private from(entries: FeedEntry[]) {
     const lengths = [1];
@@ -315,7 +342,7 @@ export class FakeVault {
         if (input.Action === 'role') members = [...members, { ...last.state.members.find(m => m.user === target)!, role: String(input.Role) }];
         return { vault: last.vault, sequence: last.sequence + 1, signer: this.user, change: input.Action, state: { members } };
       }
-      case 'treeReset': this.tree.clear(); this.said.clear(); this.cursor = 0; this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
+      case 'treeReset': if (input.Whole === true) this.kept = null; this.tree.clear(); this.said.clear(); this.cursor = 0; this.confirmed = false; this.epoch = 0; this.epochStart = 0; this.epochs = [0]; return null;
       // As the adapter: an intent only on a confirmed tree, and none while one is stored.
       case 'intentCreate': {
         if (!this.confirmed) throw new Error('unconfirmed tree');
@@ -515,6 +542,8 @@ export class FakeVault {
         this.feedFenced.delete(vault);
         return json(null, 204);
       }
+      if (rest === 'feed' && this.hosted && (this.feedFenced.has(vault) || this.restored.has(vault)) && recs[recs.length - 1].state.members.find(x => x.user === this.user)?.role !== 'manager')
+        return json({ error: 'Vault files restored from a backup; open the workspace to check them' }, 409);
       if (rest === 'feed') { const entries = (this.feed.get(vault) ?? []).filter(e => e.seq > after); return json({ entries, tree: {}, next: entries.at(-1)?.seq ?? after, more: false, restored: this.feedFenced.has(vault), membership_restored: this.restored.has(vault) }); }
       if ((/^items\//.test(rest) || /^files\/[^/]+\/uploads$/.test(rest)) && this.conflicts > 0) { this.conflicts--; return json({ error: 'Vault state changed' }, 409); }
       if ((m = rest.match(/^items\/(.+)$/))) { this.commit(vault, { op: text().op, intent: header('KyDrive-Vault-Intent').id }); return json(null, 204); }

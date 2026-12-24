@@ -222,19 +222,8 @@ func open(ctx context.Context, db *sql.DB, key []byte, version int, t Tenancy) (
 		return nil, err
 	}
 	if t.Mode == TenancyMulti {
-		// A database a bulk restore superseded is never served again (restorefence.go). A fence
-		// that cannot be read or parsed may be one that says so, so it refuses too.
-		f, err := ReadRestoreFence(ctx, db)
-		if errors.Is(err, ErrMalformedRestoreFence) {
-			return nil, fmt.Errorf("drive: the restore fence (server_settings key %q) is malformed. "+
-				"If a bulk restore of this cell was imported, this database is superseded: serve the restored one. "+
-				"If none was imported and none is running, delete that server_settings row and start again", RestoreFenceSetting)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("drive: cannot read the restore fence (server_settings key %q): %w; try again, and check the database", RestoreFenceSetting, err)
-		}
-		if f.Imported {
-			return nil, errors.New("drive: a bulk restore superseded this database; serve the restored one")
+		if err := refuseSuperseded(ctx, db); err != nil {
+			return nil, err
 		}
 	}
 	return s, nil
@@ -349,6 +338,16 @@ func event(ctx context.Context, tx *sql.Tx, user, action, resource string) error
 // serialization failure or deadlock, which f must allow: it only reads and writes the database.
 func (s *Store) transaction(ctx context.Context, f func(*sql.Tx) error) error {
 	return qmark.Retry(ctx, func() error { return s.transactionOnce(ctx, f) })
+}
+
+// patience is how long one pass of background work keeps trying what PostgreSQL refuses.
+const patience = time.Minute
+
+// patientTransaction is transaction for background work, which can wait out a long transaction
+// of somebody else (qmark.RetryUntil). One until serves a whole pass, so many refused steps
+// hold up the next pass no longer than one.
+func (s *Store) patientTransaction(ctx context.Context, until time.Time, f func(*sql.Tx) error) error {
+	return qmark.RetryUntil(ctx, until, func() error { return s.transactionOnce(ctx, f) })
 }
 
 // attempt runs f, a step tx goes on from if it fails (to try another name). PostgreSQL ends a
