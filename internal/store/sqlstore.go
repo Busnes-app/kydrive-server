@@ -519,7 +519,9 @@ WHERE id = ? AND ` + caseVariantFree)
 var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
+	var committing bool
 	err = qmark.Retry(ctx, func() error {
+		committing = false
 		var e error
 		applied, e = func() (*User, error) {
 			// Disabling an existing account changes only its status, so it works whatever its username;
@@ -627,6 +629,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					return nil, err
 				}
 			}
+			committing = true
 			if err := tx.Commit(); err != nil {
 				return nil, err
 			}
@@ -634,6 +637,10 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 		}()
 		return e
 	})
+	if err != nil && committing && d.ID == "" {
+		// No revision orders a lost create that lands after the account's removal.
+		err = drive.CommitOutcome(u.store.driver == "postgres", err)
+	}
 	if err != nil {
 		return nil, err
 	}
