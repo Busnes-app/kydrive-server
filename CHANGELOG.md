@@ -15,8 +15,9 @@ Interface and behaviour changes, newest first.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore
   does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from
-  the start, and storage reports get new numbers. An offline device that was to delete its copies still learns
-  so. Without `-confirm` it only reports
+  the start, and storage reports get new numbers. An offline device that was already due to delete its copies at
+  the time of the backup still learns so, after a disabled account only if KyIdentity says within 30 days that it is
+  still disabled. A "sign out and delete" that was asked for after the backup is lost. Without `-confirm` it only reports
   (`docs/RESTORE.md`, "Restoring a hosted database in place").
 - **After a restore of a hosted database, KyIdentity has to send every account again** ("Resync directory"). Until an
   account has come, its devices are told to try again. An erasure waits up to a day for the people

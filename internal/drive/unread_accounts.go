@@ -20,8 +20,8 @@ import (
 // that nothing that counts from it can wait longer, however often it starts again.
 //
 // What depends on such an account waits, never for ever: a device that would wipe only if the access
-// has ended is told to try again (DeviceAuth) until PruneDevices drops the row after unreadKept, when
-// what the backup says counts; an erasure waits for a possible successor (waitsForHeir) and for the
+// has ended is told to try again (DeviceAuth) until PruneDevices drops the row after unreadKept, and
+// then keeps its files (forgetUnread); an erasure waits for a possible successor (waitsForHeir) and for the
 // members of a closed encrypted folder (waitsForFolder) for heirWait from resync_since. Then it passes
 // the first over (handOn), and the folder goes if the account was its last.
 //
@@ -127,7 +127,8 @@ func (s *Store) Unread(ctx context.Context, tx *sql.Tx, user string) (is bool, e
 }
 
 // UnreadAccounts counts the accounts KyIdentity should have sent since the restore, and says since when
-// the first waits. Those it has turned the app off for are not among them: it sends them when the app is on again.
+// the first waits. Those it has turned the app off for are not among them, as it sends them when the app is on
+// again, but one is whom the backup has as disabled: the pause says nothing about that.
 func (s *Store) UnreadAccounts(ctx context.Context) (n int, since time.Time, err error) {
 	var unix int64
 	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(a.since),0) FROM drive_unread_accounts a JOIN users u ON u.id=a.user_id JOIN drive_orgs o ON o.id=u.org_id
@@ -135,11 +136,26 @@ WHERE u.status<>'`+UserPaused+`' AND o.status='active' AND o.enabled=1`).Scan(&n
 	return n, time.Unix(unix, 0), err
 }
 
+// keepEndedFiles unlinks a device that would wipe only if its person's access has ended, with its files; a
+// wipe the person had asked for can still be confirmed.
+const keepEndedFiles = `UPDATE drive_devices SET wipe=CASE WHEN wipe=3 THEN 0 ELSE 5 END WHERE wipe IN (3,4)`
+
+// forgetUnread ends the wait for the accounts unread since before then. That the backup has one as disabled
+// is nobody's word that it is now, and a wipe can't be undone, so its devices keep their files.
+func forgetUnread(ctx context.Context, tx *sql.Tx, then time.Time) error {
+	_, err := tx.ExecContext(ctx, keepEndedFiles+` AND user_id IN (SELECT user_id FROM drive_unread_accounts WHERE since<?)`, then.Unix())
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM drive_unread_accounts WHERE since<?`, then.Unix())
+	return err
+}
+
 // settleGoneOrgs is for the unread accounts of the orgs matching where (over drive_orgs), which are
 // gone for good: nobody will be told what became of them. A computer that would wipe if its person's
 // access had ended keeps its files; phones wipe anyway (endGoneOrg).
 func settleGoneOrgs(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=3 THEN 0 ELSE 5 END WHERE wipe IN (3,4) AND NOT `+phoneOf("drive_devices")+` AND `+unread("drive_devices.user_id")+`
+	_, err := tx.ExecContext(ctx, keepEndedFiles+` AND NOT `+phoneOf("drive_devices")+` AND `+unread("drive_devices.user_id")+`
 AND org_id IN (SELECT id FROM drive_orgs WHERE `+where+`)`, args...)
 	if err != nil {
 		return err
