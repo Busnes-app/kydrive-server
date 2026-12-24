@@ -310,8 +310,10 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   const sent = new Promise(r => { sending = r; });
   let drop;
   const dropped = new Promise(r => { drop = r; });
-  // Never sent: aborted once tab1 is frozen (a request left pending is sent when the page closes).
-  await tab1.route(ITEM, async route => { sending(); await dropped; await route.abort(); });
+  let gone;
+  const aborted = new Promise(r => { gone = r; });
+  // Never sent: aborted once tab1 is frozen, and before it closes (a request left pending is sent then).
+  await tab1.route(ITEM, async route => { sending(); await dropped; await route.abort(); gone(); });
   const cancels = [], items = [];
   for (const [name, tab] of [['tab1', tab1], ['tab2', tab2]]) tab.on('request', r => {
     const path = new URL(r.url()).pathname;
@@ -331,6 +333,7 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   const cdp = await context.newCDPSession(tab1);
   await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
   drop();
+  await aborted;
   await tab1.close();
   await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 20000 });
   expect(cancels).toEqual([`tab2 ${new URL(`http://x/api/vaults/${intent.vault}/intents/${intent.intent_id}/cancel`).pathname}`]);
