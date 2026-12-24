@@ -333,6 +333,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, after 40 days", []step{disable, restore, after(40), sent}, all, all},
 		{"the same, restored twice", []step{disable, restore, restore, sent}, all, all},
 		{"the same, active again", []step{disable, restore, enable, sent}, back, back},
+		{"the same, still disabled, then active", []step{disable, restore, disable, enable}, back, back},
 		{"the same, deleted since", []step{disable, restore, erase, purgeMember}, all, all},
 		{"disabled, back, database restored", []step{disable, enable, restore}, waits, waits},
 		{"the same, still active", []step{disable, enable, restore, sent}, back, back},
