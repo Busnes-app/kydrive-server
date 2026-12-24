@@ -120,6 +120,15 @@ func (s *Server) deleteVaultFile(w http.ResponseWriter, r *http.Request, user st
 	s.applyVaultOp(w, r, user, r.PathValue("file"), in.Deletion, in.Checkpoint)
 }
 
+func (s *Server) vaultPurged(w http.ResponseWriter, r *http.Request, user string) {
+	items, err := s.store.Drive().VaultPurged(r.Context(), user, r.PathValue("id"))
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
 func (s *Server) vaultDeletions(w http.ResponseWriter, r *http.Request, user string) {
 	out, err := s.store.Drive().VaultDeletions(r.Context(), user, r.PathValue("id"))
 	if err != nil {

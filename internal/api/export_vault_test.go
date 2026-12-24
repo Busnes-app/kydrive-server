@@ -257,7 +257,7 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 	}
 	refused := []string{
 		"GET /api/vault/account", "PUT /api/vault-keys", "POST /api/vaults/" + id + "/records", "POST /api/vaults/" + id + "/replay", "POST /api/vaults/" + id + "/check",
-		"PUT " + item + "/versions/2", "POST " + item + "/uploads", "POST " + item + "/deletions", "GET /api/vaults/" + id + "/deletions",
+		"PUT " + item + "/versions/2", "POST " + item + "/uploads", "POST " + item + "/deletions", "GET /api/vaults/" + id + "/deletions", "GET /api/vaults/" + id + "/purged",
 		"GET /api/vault-uploads/x", "PUT /api/vault-uploads/x", "POST /api/vault-uploads/x/complete", "DELETE /api/vault-uploads/x",
 		"POST /api/vaults/" + id + "/items/" + v.file, "POST /api/vaults/" + id + "/feed/restart", "POST /api/vaults/" + id + "/feed/confirm",
 		"POST /api/vaults/" + id + "/intents/x/cancel", "GET /api/vaults/" + id + "/tree",

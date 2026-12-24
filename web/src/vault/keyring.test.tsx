@@ -632,7 +632,7 @@ describe('hosted EncryptedDrive', () => {
 
   // openDrive opens a hosted vault workspace whose feed holds ops; answer(url, method) may replace
   // the server's answer for any vault request (null passes it through).
-  async function openDrive(ops: { file: string; kind: string; parent: string; name: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
+  async function openDrive(ops: { file: string; kind: string; parent: string; name: string; action?: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
     const bound = vi.fn(), w = fresh();
@@ -795,6 +795,16 @@ describe('hosted EncryptedDrive', () => {
     expect(page().hasAttribute('data-folder')).toBe(false);
     expect(page().hasAttribute('data-uploads')).toBe(false);
     expectWiped();
+  });
+
+  // Without an answer the trash lists too much, never too little.
+  it.each([['leaves out', 200, ['new.txt']], ['still lists, without an answer,', 503, ['old.txt', 'new.txt']]] as const)('%s what the server deleted at the trash age', async (_what, status, left) => {
+    const file = (file: string, name: string) => ['create', 'trash'].map(action => ({ file, kind: 'file', parent: '', name, action }));
+    let asked = 0;
+    await openDrive([...file('f1', 'old.txt'), ...file('f2', 'new.txt')], url => url.endsWith('/purged') ? (asked++, Response.json({ items: ['f1'] }, { status })) : null);
+    fireEvent.click(await screen.findByRole('button', { name: 'Trash' }));
+    await waitFor(() => expect([asked, ['old.txt', 'new.txt'].filter(name => screen.queryByText(name))]).toEqual([1, left]));
+    expect(title()).toBe('Trash');
   });
 
   it('returns from workspace settings to the files view on a wipe during an upload', async () => {

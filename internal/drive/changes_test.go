@@ -427,6 +427,7 @@ var noChange = map[string]string{
 	"ApplyVaultRetention":        "separate vault catalogue",
 	"PurgeUnplaced":              "separate vault catalogue",
 	"VaultWitnessLog":            "read",
+	"VaultPurged":                "read",
 	"VaultNotices":               "read",
 	"FencedVaultFeeds":           "read",
 	"PendingVaultRestartReports": "report outbox only",

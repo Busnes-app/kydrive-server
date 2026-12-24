@@ -160,6 +160,11 @@ func TestVaultTreeRules(t *testing.T) {
 	if err != nil || len(purged) != 1 || v.count(`SELECT COUNT(*) FROM drive_vault_file_states WHERE file_id=? AND state='purged'`, h) != 1 {
 		t.Fatalf("retention purged %v, %v", purged, err)
 	}
+	var gone struct{ Items []string }
+	w := v.call(v.ed, "GET", "/api/vaults/"+v.head.Vault+"/purged", nil, 200)
+	if err := json.Unmarshal(w.Body.Bytes(), &gone); err != nil || len(gone.Items) != 5 || !slices.Contains(gone.Items, c) || !slices.Contains(gone.Items, h) || slices.Contains(gone.Items, g) {
+		t.Fatalf("purged items %v, %v", gone.Items, err)
+	}
 
 	// The feed holds every accepted statement and version, in commit order.
 	page := v.feed(v.ed)

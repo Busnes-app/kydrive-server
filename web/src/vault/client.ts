@@ -1704,6 +1704,13 @@ export class VaultSession {
     return items;
   }
 
+  // purged names what the server's trash age deleted: the signed history still has it in the trash.
+  // It only shortens the trash's list, so a wrong answer hides nothing that a refusal could not.
+  async purged(vault: string): Promise<Set<string>> {
+    const v = await this.api('GET', `/api/vaults/${vault}/purged`);
+    return new Set(record(v) && Array.isArray(v.items) ? v.items as string[] : []);
+  }
+
   // all lists every item that is not purged, folders before what they hold.
   all(): Item[] {
     const out: Item[] = [], queue = [''], seen = new Set<string>();

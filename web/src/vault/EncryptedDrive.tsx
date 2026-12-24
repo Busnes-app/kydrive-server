@@ -208,10 +208,11 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
   }, []);
 
+  const purged = useRef(new Set<string>());
   const show = useCallback((s: VaultSession, place = parent, inTrash = trash) => {
     const all = s.all();
     setFolders(all.filter(i => i.kind === 'folder' && i.state === 'live'));
-    setItems(inTrash ? all.filter(i => i.state === 'trashed') : s.list(place).filter(i => i.state === 'live'));
+    setItems(inTrash ? all.filter(i => i.state === 'trashed' && !purged.current.has(i.id)) : s.list(place).filter(i => i.state === 'live'));
     setPeople(s.members());
     const a = s.assurance();
     setAssurance(a);
@@ -403,7 +404,12 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setParent(id); setTrash(inTrash);
     return true;
   };
-  const enterTrash = () => { look(parent, true); };
+  const enterTrash = () => {
+    const s = session, { vault } = shown.current;
+    if (!look(parent, true) || !s || !vault) return;
+    // Without an answer the list is only longer than it should be.
+    void s.purged(vault).then(ids => { if (shown.current.vault === vault) { purged.current = ids; showNow.current(s); } }).catch(() => {});
+  };
   const leaveTrash = () => { look(parent, false); };
 
   const saveFile = (item: Item) => {

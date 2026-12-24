@@ -259,7 +259,7 @@ func (w *s3Draft) end() error {
 
 func (w *s3Draft) rel() string { return strings.TrimPrefix(w.key, w.st.b.app) }
 
-// sendPart uploads the spooled bytes as the next part and empties the spool file.
+// sendPart uploads the spooled bytes as the next part; the one after it overwrites them.
 func (w *s3Draft) sendPart() error {
 	b := w.st.b
 	if w.upload == nil {
@@ -288,9 +288,6 @@ func (w *s3Draft) sendPart() error {
 		return err
 	}
 	w.parts = append(w.parts, types.CompletedPart{ETag: p.ETag, PartNumber: aws.Int32(n)})
-	if err := w.f.Truncate(0); err != nil {
-		return err
-	}
 	if _, err := w.f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
