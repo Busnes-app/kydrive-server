@@ -9,8 +9,8 @@ import (
 
 // endedDevicesSchema is drive schema 59: what a device of a deleted account or organization is
 // told when it asks. Its own row names a person and goes with them; this one holds the hash of
-// its token, when its link ended (Unix seconds; for a phone of a deleted organization, when its
-// purge began) and whether it wipes, and leaves after deviceEndedKeep.
+// its token, whether it wipes, and a date (Unix seconds): when this was recorded if it wipes, so
+// that it is told for all of deviceEndedKeep from then, else when its link ended.
 const endedDevicesSchema = `
 CREATE TABLE drive_ended_devices(hash TEXT PRIMARY KEY,ended BIGINT NOT NULL,wipe BIGINT NOT NULL);
 CREATE INDEX drive_ended_devices_ended ON drive_ended_devices(ended);
@@ -45,6 +45,7 @@ func accessEnded(user string) string {
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
 // phones wipe when they next ask, unless the access is back by then. Links that ended in the last
 // 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
+// They are dated anew, so that they are told to wipe for all of deviceEndedKeep.
 func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil
@@ -52,8 +53,8 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string) erro
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=? WHERE user_id=? AND platform<>? AND revoked_at>? AND wipe<>? AND NOT (`+wipeForbidden+`)`,
-		wipeEnded, user, VaultBrowserPlatform, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeNow)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE user_id=? AND platform<>? AND revoked_at>? AND wipe<>? AND NOT (`+wipeForbidden+`)`,
+		wipeEnded, s.nowTime().Unix(), user, VaultBrowserPlatform, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeNow)
 	return err
 }
 
@@ -108,13 +109,11 @@ func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) err
 // told from now on. A browser follows its own sign-in and is told nothing. A device already
 // recorded keeps its record.
 func (s *Store) recordEndedDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
-	now := s.nowTime().Unix()
-	gone := `(` + phoneOf("d") + ` AND ` + orgGone("d") + `)`
+	wipes := `((` + phoneOf("d") + ` AND ` + orgGone("d") + `) OR d.wipe=? OR (d.wipe=? AND ` + accessEnded("d.user_id") + `))`
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
-SELECT d.hash,CASE WHEN d.revoked_at>0 AND NOT `+gone+` THEN d.revoked_at ELSE CAST(? AS BIGINT) END,
-CASE WHEN `+gone+` OR d.wipe=? OR (d.wipe=? AND `+accessEnded("d.user_id")+`) THEN 1 ELSE 0 END
+SELECT d.hash,CASE WHEN d.revoked_at>0 AND NOT `+wipes+` THEN d.revoked_at ELSE CAST(? AS BIGINT) END,CASE WHEN `+wipes+` THEN 1 ELSE 0 END
 FROM drive_devices d WHERE d.platform<>? AND `+where+` ON CONFLICT(hash) DO NOTHING`,
-		append([]any{now, wipeNow, wipeEnded, VaultBrowserPlatform}, args...)...)
+		append([]any{wipeNow, wipeEnded, s.nowTime().Unix(), wipeNow, wipeEnded, VaultBrowserPlatform}, args...)...)
 	return err
 }
 

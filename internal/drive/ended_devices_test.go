@@ -509,3 +509,55 @@ func TestNoPhoneIsLinkedToADeletedOrg(t *testing.T) {
 		t.Fatalf("%d devices", n)
 	}
 }
+
+// Whoever is told to wipe is told for a year from the end of the access that says so, not from an
+// earlier end of the link. A record without a wipe keeps the date of the link's end.
+func TestWipesLastAYearFromTheEndOfAccess(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	ago := func(days int) int64 { return start.AddDate(0, 0, -days).Unix() }
+	after := func(e *ended, days int) {
+		e.t.Helper()
+		at := start.AddDate(0, 0, days)
+		e.prune(at)
+		e.d.SetClock(func() time.Time { return at })
+	}
+	t.Run("a member's own deletion", func(t *testing.T) {
+		o, _, _, _, _ := eraseFixture(t)
+		phone, computer := o.device(t, "a1", "phone", "ios", ago(29), 0), o.device(t, "a1", "computer", "linux", ago(29), 0)
+		if err := drive.EraseAccess(o.ctx, o.d, "a1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.d.EraseMembers(o.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := o.count(t, `SELECT ended FROM drive_ended_devices WHERE hash=?`, drive.TokenHash(computer)); int64(n) != ago(29) {
+			t.Errorf("the computer's record is dated %d, want %d", n, ago(29))
+		}
+		e := &ended{t: t, d: o.d}
+		after(e, 340)
+		e.told("340 days later", phone, true)
+		e.unknown("340 days later, a computer", computer)
+		after(e, 366)
+		e.unknown("a year later", phone)
+	})
+	for name, deleted := range map[string]bool{"disabled": false, "disabled, then deleted": true} {
+		t.Run(name, func(t *testing.T) {
+			e, ctx := endedAccount(t), context.Background()
+			laptop := e.link("desktop")
+			if err := drive.ExecSQL(ctx, e.d, `UPDATE drive_devices SET revoked_at=? WHERE hash=?`, ago(29), drive.TokenHash(laptop)); err != nil {
+				t.Fatal(err)
+			}
+			e.directory(false)
+			if deleted {
+				if err := e.st.Users().DeleteDirectoryUser(ctx, "ann", 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after(e, 340)
+			e.told("340 days later", laptop, true)
+			after(e, 366)
+			e.unknown("a year later", laptop)
+		})
+	}
+}
