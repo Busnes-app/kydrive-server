@@ -1107,7 +1107,7 @@ func TestVaultUploadGoesOnAfterAPause(t *testing.T) {
 	}
 	stage := pausingStage{objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging")), func() { status(drive.UserPaused) }}
 	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
-	if err := v.st.Drive().CompleteVaultUpload(t.Context(), stage, blobs, "usr_upmgr", device, u.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); !errors.Is(err, drive.ErrOrgNotActive) {
+	if err := v.st.Drive().CompleteVaultUpload(t.Context(), stage, blobs, "usr_upmgr", device, u.ID, v.signed(u.ID), drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); !errors.Is(err, drive.ErrOrgNotActive) {
 		t.Fatalf("stopped during the completion: %v", err)
 	}
 	status("active")

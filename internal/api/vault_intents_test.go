@@ -162,17 +162,11 @@ func TestVaultWriteIntentDelayedCommit(t *testing.T) {
 		u := v.open(v.mgrA, r, 201)
 		v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
 		v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 409,
-			"KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(intent))
-		// Its session went with it, before its room is needed again.
-		if n := v.count(`SELECT COUNT(*) FROM drive_vault_uploads`); n != 0 {
-			t.Fatalf("%d upload sessions left", n)
-		}
-		u = v.open(v.mgrA, r, 201)
-		v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
-		// The same write under a new intent on B commits.
+			"KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(intent))
+		// Its session stays: the same encrypted file under a new intent on B commits.
 		fresh := newIntent(t, base)
 		v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 204,
-			"KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(fresh))
+			"KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(fresh))
 		head, _ := v.feedHead(v.ed)
 		if out := v.cancelIntent(v.mgrA, fresh.ID, 200); out.State != drive.IntentCommitted || out.Head == nil || *out.Head != head {
 			t.Fatalf("cancel after commit: %+v, feed head %+v", out, head)
@@ -215,14 +209,14 @@ func TestVaultWriteIntentRules(t *testing.T) {
 	file := uuid.NewString()
 	v.place(file)
 	base, _ := v.feedHead(v.ed)
-	bodies := map[int64][]byte{}
+	bodies, signed := map[int64][]byte{}, map[int64]vault.Revision{} // a retry sends the very same version
 	put := func(number int64, intentHeader string, want int) {
 		t.Helper()
 		if bodies[number] == nil {
 			bodies[number] = v.seal([]byte("v" + itoa(number)))
+			signed[number] = v.revision("usr_upmgr", v.mgrKey, file, number, vault.Digest(bodies[number]), int64(len(bodies[number])))
 		}
-		body := bodies[number]
-		r := v.revision("usr_upmgr", v.mgrKey, file, number, vault.Digest(body), int64(len(body)))
+		body, r := bodies[number], signed[number]
 		v.call(v.mgrA, "PUT", "/api/vaults/"+r.Vault+"/files/"+file+"/versions/"+itoa(number), body, want,
 			"KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", intentHeader)
 	}
@@ -303,9 +297,9 @@ func TestVaultWriteIntentSurvivesPrune(t *testing.T) {
 	v.place(file)
 	base, _ := v.feedHead(v.ed)
 	body := v.seal([]byte("late"))
+	r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body)))
 	put := func(in drive.VaultIntent, want int) {
 		t.Helper()
-		r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body)))
 		v.call(v.mgrA, "PUT", "/api/vaults/"+r.Vault+"/files/"+file+"/versions/1", body, want,
 			"KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(in))
 	}
@@ -339,12 +333,11 @@ func TestVaultWriteIntentSurvivesPrune(t *testing.T) {
 			v.call(v.mgrA, "POST", "/api/vaults/"+op.Vault+"/items/"+op.File, vaultJSON(map[string]any{"op": op, "checkpoint": v.cp}), 409,
 				"KyDrive-Vault-Intent", header(late))
 		case "upload":
-			r := v.revision("usr_upmgr", v.mgrKey, file, 1, vault.Digest(body), int64(len(body)))
 			u := v.open(v.mgrA, r, 201)
 			v.chunk(v.mgrA, u.ID, 0, body, u.Size, 204)
 			v.call(v.mgrA, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 409,
-				"KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(late))
-			v.call(v.mgrA, "DELETE", "/api/vault-uploads/"+u.ID, nil, 404) // the refusal ended it
+				"KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(late))
+			v.call(v.mgrA, "DELETE", "/api/vault-uploads/"+u.ID, nil, 204) // the refusal left it for another try
 		}
 	}
 	// Its cancel is still answered truthfully: younger than the retention, it never committed.

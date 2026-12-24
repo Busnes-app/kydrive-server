@@ -201,6 +201,25 @@ func vaultFeedOpen(ctx context.Context, q queryer, org, id string) error {
 	return nil
 }
 
+// vaultPlaceOpen refuses a change that appendVaultFeed would refuse for its place, before any work.
+func vaultPlaceOpen(ctx context.Context, q queryer, org, id string, e vault.FeedEntry) error {
+	head, _, _, err := vaultFeedHead(ctx, q, org, id)
+	if err != nil {
+		return err
+	}
+	return atPlace(e, head)
+}
+
+func atPlace(e vault.FeedEntry, head vault.Head) error {
+	switch e.After() {
+	case "":
+		return vault.ErrInvalid
+	case head.Hash:
+		return nil
+	}
+	return vault.ErrConflict
+}
+
 // appendVaultFeed adds one tree statement ("op"), version manifest ("version") or restart
 // ("restart") to the feed, linked after the vault's cached feed head. Locking and updating
 // drive_vaults orders concurrent appends to one vault and any write-intent cancellation with
@@ -208,7 +227,8 @@ func vaultFeedOpen(ctx context.Context, q queryer, org, id string) error {
 // produced (vault_intents.go). If feed_head_seq trails feed_sequence (older replica wrote
 // during rolling update or rollback/roll-forward), the true tail is read from drive_vault_feed
 // under the same FOR UPDATE lock and the cached columns are repaired atomically with the append.
-// Passing entry avoids re-unmarshaling body on the hot path.
+// Passing entry avoids re-unmarshaling body on the hot path. A statement or version is added only
+// after the head it names (vault.FeedEntry.After); one that names none is no longer accepted.
 func (s *Store) appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, user, kind, body string, entry *vault.FeedEntry, in VaultIntent, now time.Time) error {
 	forUpdate := ""
 	if s.pg {
@@ -257,6 +277,11 @@ func (s *Store) appendVaultFeed(ctx context.Context, tx *sql.Tx, org, id, user, 
 	}
 	if err := checkVaultIntent(ctx, tx, org, id, in, head, now); err != nil {
 		return err
+	}
+	if kind != "restart" {
+		if err := atPlace(e, head); err != nil {
+			return err
+		}
 	}
 	link, nextEpoch := vault.FeedLink(log, epoch, head, e)
 	nextHash := link.Hash()

@@ -821,6 +821,9 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 		switch outcome {
 		case vaultclient.IntentPublish:
 			publish = append(publish, intent)
+			if intent.Item == res.Late {
+				res.Late = "" // this device's own repeat of it: it is told that this one is saved
+			}
 			res.Intents[intent.ID] = IntentKeep // until the record holds it
 		case vaultclient.IntentDead:
 			// Nothing to record: no feed can hold it any more. Only while the head is still its base

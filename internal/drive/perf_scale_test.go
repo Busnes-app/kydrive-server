@@ -483,6 +483,7 @@ type testVaultHandle struct {
 	cp       vault.Checkpoint
 	sess     *vaultclient.Session
 	identity *vaultclient.Identity
+	store    *drive.Store
 }
 
 // setupTestVaults creates count vaults in org owned by user with a shared witness and returns
@@ -541,7 +542,7 @@ func setupTestVaults(t testing.TB, ctx context.Context, d *drive.Store, org, use
 		if err != nil {
 			t.Fatal(err)
 		}
-		out[i] = testVaultHandle{id: rec.Vault, head: head, cp: cp, sess: sess, identity: identity}
+		out[i] = testVaultHandle{id: rec.Vault, head: head, cp: cp, sess: sess, identity: identity, store: d}
 	}
 	return out, witnessKey.Public()
 }
@@ -555,6 +556,10 @@ func signTestVaultRevision(t testing.TB, h testVaultHandle, org, user, fileID st
 	}
 	body := append([]byte("age-encryption.org/v1\n"), payload...)
 	sum := sha256.Sum256(body)
+	after, err := h.store.FeedAfter(t.Context(), org, h.id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rev := vault.Revision{
 		Document: vault.Document{
 			Org:        org,
@@ -568,6 +573,7 @@ func signTestVaultRevision(t testing.TB, h testVaultHandle, org, user, fileID st
 		Digest: hex.EncodeToString(sum[:]),
 		Size:   int64(len(body)),
 		TimeMS: time.Now().UnixMilli(),
+		After:  after,
 	}
 	signed, err := rev.Sign(signingKey)
 	if err != nil {
@@ -870,30 +876,33 @@ func TestVaultFeedStaleCacheRollingAndRollback(t *testing.T) {
 		}
 		oldReplicaAppendFeed(t, ctx, o.db, orgID, vh.id, vh.head.Log, "old-before-race-2")
 
-		// Two new writers race concurrently on the same vault while its cached head is stale.
+		// Two new writers race concurrently for the same place while the vault's cached head is stale:
+		// one of them gets it, and the other signs its version again for the next.
 		fileA, fileB := uuid.NewString(), uuid.NewString()
-		revA, bodyA := signTestVaultRevision(t, vh, orgID, userID, fileA, 1, []byte("race-a"))
-		revB, bodyB := signTestVaultRevision(t, vh, orgID, userID, fileB, 1, []byte("race-b"))
+		write := func(file string) error {
+			rev, body := signTestVaultRevision(t, vh, orgID, userID, file, 1, []byte("race-"+file))
+			return o.d.WriteVaultVersion(ctx, blobs, userID, rev, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(body), time.Now)
+		}
+		revs, bodies, errs := [2]vault.Revision{}, [2][]byte{}, [2]error{}
+		for i, file := range []string{fileA, fileB} {
+			revs[i], bodies[i] = signTestVaultRevision(t, vh, orgID, userID, file, 1, []byte("race-"+file))
+		}
 		start := make(chan struct{})
-		errs := make(chan error, 2)
 		var wg sync.WaitGroup
-		for _, w := range []struct {
-			rev  vault.Revision
-			body []byte
-		}{{revA, bodyA}, {revB, bodyB}} {
-			wg.Add(1)
-			go func(r vault.Revision, b []byte) {
-				defer wg.Done()
+		for i := range errs {
+			wg.Go(func() {
 				<-start
-				errs <- o.d.WriteVaultVersion(ctx, blobs, userID, r, drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(b), time.Now)
-			}(w.rev, w.body)
+				errs[i] = o.d.WriteVaultVersion(ctx, blobs, userID, revs[i], drive.VaultIntent{}, vh.cp, witnessPub, bytes.NewReader(bodies[i]), time.Now)
+			})
 		}
 		close(start)
 		wg.Wait()
-		close(errs)
-		for err := range errs {
-			if err != nil {
-				t.Fatalf("concurrent write on stale cache failed: %v", err)
+		if (errs[0] == nil) == (errs[1] == nil) || !errors.Is(errors.Join(errs[:]...), vault.ErrConflict) {
+			t.Fatalf("concurrent writes on stale cache: %v", errs)
+		}
+		for i, file := range []string{fileA, fileB} {
+			if errs[i] != nil && write(file) != nil {
+				t.Fatal("the version signed again was refused")
 			}
 		}
 		verifyFeedChain(t, ctx, o.db, orgID, vh.id, vh.head.Log, 4)

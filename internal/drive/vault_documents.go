@@ -152,7 +152,25 @@ func vaultLatest(ctx context.Context, q queryer, org, id, file string) (int64, e
 	return revision, err
 }
 
+// vaultRevisionReady: r is its file's next version and names the open editor's rooms, if any.
 func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error {
+	if err := vaultNumberReady(ctx, q, r); err != nil {
+		return err
+	}
+	var active string
+	err := q.QueryRowContext(ctx, `SELECT binding_id FROM drive_vault_bindings WHERE org_id=? AND vault_id=? AND file_id=? AND head_hash=?`,
+		r.Org, r.Vault, r.File, r.Head.Hash).Scan(&active)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if active != r.Binding {
+		return vault.ErrConflict
+	}
+	return nil
+}
+
+// vaultNumberReady: the file takes a version with this number now.
+func vaultNumberReady(ctx context.Context, q queryer, r vault.Revision) error {
 	current, err := vaultLatest(ctx, q, r.Org, r.Vault, r.File)
 	if err != nil {
 		return err
@@ -173,15 +191,6 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 	}
 	if live, _, err := vaultPath(ctx, q, r.Org, r.Vault, item.parent, r.File); err != nil || !live {
 		return cmp.Or(err, vault.ErrConflict)
-	}
-	var active string
-	err = q.QueryRowContext(ctx, `SELECT binding_id FROM drive_vault_bindings WHERE org_id=? AND vault_id=? AND file_id=? AND head_hash=?`,
-		r.Org, r.Vault, r.File, r.Head.Hash).Scan(&active)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if active != r.Binding {
-		return vault.ErrConflict
 	}
 	return nil
 }
@@ -224,20 +233,18 @@ func vaultCommitted(ctx context.Context, q queryer, r vault.Revision) (bool, err
 	return true, nil
 }
 
-// preflightVaultRevision checks a signed revision before any byte is stored: rights, freshness,
-// order, max (the file size limit) and quota. then, when set, runs in the same transaction.
-// When addsBytes is true (StartVaultUpload reserving bytes), vaultFits acquires the quota
-// serialization lock for exact admission; when false (single-request preflight), it checks
-// quota without locking. stored reports a retry of the committed revision.
-func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64, addsBytes bool, then func(*sql.Tx) error) (stored bool, verified verifiedVaultRevision, err error) {
-	if r.Size > max {
-		return false, verifiedVaultRevision{}, ErrQuota
-	}
+// preflightVaultRevision checks a signed revision and its write intent before its file is stored:
+// rights, freshness, its place and its number. then runs in the same transaction, unless stored
+// reports a retry of the committed revision.
+func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, then func(*sql.Tx) error) (stored bool, verified verifiedVaultRevision, err error) {
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		stored = false
 		verified = verifiedVaultRevision{}
 		var err error
 		if verified, err = verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, nil); err != nil {
+			return err
+		}
+		if err := vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock()); err != nil {
 			return err
 		}
 		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
@@ -251,16 +258,14 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 		if d := time.UnixMilli(r.TimeMS).Sub(clock()); r.TimeMS != 0 && (d > vault.MaxCheckpointAge || d < -vault.MaxCheckpointAge) {
 			return vault.ErrInvalid
 		}
+		if err := vaultPlaceOpen(ctx, tx, r.Org, r.Vault, vault.FeedEntry{Revision: &r}); err != nil {
+			return err
+		}
+		// A file trashed since its upload started would refuse the commit after a full blob write.
 		if err := vaultRevisionReady(ctx, tx, r); err != nil {
 			return err
 		}
-		if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, addsBytes); err != nil {
-			return err
-		}
-		if then != nil {
-			return then(tx)
-		}
-		return nil
+		return then(tx)
 	})
 	return stored, verified, err
 }
@@ -269,20 +274,20 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 // vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go). With a write
 // intent it commits only on the intent's base feed head (vault_intents.go).
 func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
+	if r.Size > vault.MaxDocumentBytes {
+		return ErrQuota
+	}
 	var stored bool
 	var verified verifiedVaultRevision
 	asked := time.Now()
 	err := RetryPool(ctx, func() (err error) {
-		stored, verified, err = s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx) error {
-			return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
+		stored, verified, err = s.preflightVaultRevision(ctx, user, r, in, cp, witness, clock, func(tx *sql.Tx) error {
+			return s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, false)
 		})
 		return err
 	})
-	if err != nil {
+	if err != nil || stored {
 		return err
-	}
-	if stored {
-		return vaultIntentOpen(ctx, s.db, r.Org, r.Vault, in, clock())
 	}
 	wait := poolRetryCap - time.Since(asked) // for a storage report, before the body and after it together
 	blob, st, err := s.sealVaultVersion(ctx, st, user, r, body)

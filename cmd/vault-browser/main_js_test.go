@@ -195,7 +195,23 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "sealEnd", map[string]int{"Handle": handle}, nil); e == "" {
 		t.Fatal("ended a freed handle")
 	}
+	if e := call(t, "signRevision", sealed.Manifest, nil); e == "" {
+		t.Fatal("signed a version on an unconfirmed tree")
+	}
+	confirm()
+	draft, signed := sealed.Manifest, struct{ Manifest vault.Revision }{}
+	must(t, "signRevision", draft, &signed)
+	rekeyed := struct{ Rekeyed bool }{}
+	otherKey := draft
+	otherKey.Generation++
+	if must(t, "signRevision", otherKey, &rekeyed); !rekeyed.Rekeyed || draft.Signature != nil || signed.Manifest.After != feedPin.Hash {
+		t.Fatalf("signed %+v for the head %+v; another key: %v", signed.Manifest, feedPin, rekeyed)
+	}
+	sealed.Manifest = signed.Manifest
 	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 2, Revision: &sealed.Manifest}}}, &verified)
+	if e := call(t, "signRevision", draft, nil); e == "" {
+		t.Fatal("signed a number that is taken")
+	}
 
 	var items []treeEntry
 	if e := call(t, "treeList", map[string]string{"Parent": ""}, &items); e == "" {
@@ -211,11 +227,11 @@ func TestBrowserVaultActions(t *testing.T) {
 		t.Fatal("told a statement of an unconfirmed tree")
 	}
 	confirm()
-	// The version itself, not another one with its number.
+	// The version itself, however often it was signed, not another one with its number.
 	var held, other1, next bool
 	changed, later := sealed.Manifest, sealed.Manifest
 	changed.Digest, later.Number = vault.Digest([]byte("other")), 2
-	must(t, "treeHolds", sealed.Manifest, &held)
+	must(t, "treeHolds", draft, &held)
 	must(t, "treeHolds", changed, &other1)
 	must(t, "treeHolds", later, &next)
 	if !held || other1 || next {
@@ -240,28 +256,18 @@ func TestBrowserVaultActions(t *testing.T) {
 	if len(items) != 1 || items[0].Size == nil || *items[0].Size != int64(len(body)) {
 		t.Fatalf("treeList sized a file of %d bytes as %+v", len(body), items)
 	}
-	// An entry whose write was cancelled gets no other intent, a new one of the same change does, and
-	// nothing gets one while the cancelled list is damaged.
+	// An intent is made for the head the change was signed for, and names what it changes.
 	ls, _ := fakeStorage("")
 	page := js.Global().Get("localStorage")
 	js.Global().Set("localStorage", ls)
 	defer js.Global().Set("localStorage", page)
-	user := b.account.User
-	keep := func(count string, writes ...vaultclient.CancelledWrite) {
-		ls.Call("setItem", "kydrive-vault-cancelled:"+user+":"+create.Vault, string(vaultclient.Cancelled{Vault: create.Vault, Writes: writes}.Encode()))
-		ls.Call("setItem", "kydrive-vault-cancelled-recorded:"+user+":"+create.Vault, count)
+	var made struct{ ID, Intent string }
+	must(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": twin}, &made)
+	if intent, err := vaultclient.DecodeIntent(create.Vault, made.ID, []byte(made.Intent)); err != nil || intent.Item != file || intent.Base != *feedPin {
+		t.Fatalf("intent %+v, %v", intent, err)
 	}
-	must(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": twin}, nil)
-	keep("1", vaultclient.CancelledWrite{Head: *feedPin, Records: []string{vault.FeedEntry{Op: &twin}.Record()}})
-	if e := call(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": twin}, nil); e != errResent.Error() {
-		t.Fatalf("a cancelled change may be sent again: %q", e)
-	}
-	var fresh vault.Deletion
-	must(t, "treeChange", vaultclient.TreeChange{Action: vault.Move, Kind: vault.FileItem, Item: file, Name: "notes.txt"}, &fresh)
-	must(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": fresh}, nil)
-	keep("2", vaultclient.CancelledWrite{Head: *feedPin, Records: []string{vault.FeedEntry{Op: &twin}.Record()}})
-	if e := call(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": fresh}, nil); e != vaultclient.ErrCancelledDamaged.Error() {
-		t.Fatalf("a change was made with a damaged cancelled list: %q", e)
+	if e := call(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": op}, nil); e == "" {
+		t.Fatal("made an intent for a change signed for another head")
 	}
 
 	items[0].Size = nil

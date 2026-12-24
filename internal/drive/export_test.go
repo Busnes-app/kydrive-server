@@ -593,3 +593,9 @@ const (
 	CheckpointPoolWait = checkpointPoolWait
 	HistoryPoolWait    = historyPoolWait
 )
+
+// FeedAfter is the hash of a vault's feed head: the place its next change is signed for.
+func (s *Store) FeedAfter(ctx context.Context, org, id string) (string, error) {
+	head, _, _, err := vaultFeedHead(ctx, s.db, org, id)
+	return head.Hash, err
+}
