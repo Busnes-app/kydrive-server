@@ -60,7 +60,7 @@ func accessEnded(user string) string {
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
 // phones wipe when they next ask, unless the access is back by then. Links that ended in the last
 // 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
-// They are dated anew, so that they are told to wipe for all of deviceEndedKeep, but not if this end
+// So do those that an earlier end of access told to wipe, for as long as they are told. All are dated anew, so that they are told to wipe for all of deviceEndedKeep, but not if this end
 // of access told them so already (first is false): KyIdentity repeats itself. A wipe the person had
 // asked for stays asked for, should the access come back.
 func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, first bool) error {
@@ -76,7 +76,7 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, firs
 	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
-WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe=5 AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
+WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe IN (3,4,5) AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
 		s.nowTime().Unix(), user, VaultBrowserPlatform, wipeNow, month, year)
 	return err
 }
