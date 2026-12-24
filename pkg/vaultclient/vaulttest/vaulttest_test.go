@@ -53,6 +53,29 @@ type keeper struct {
 	continued *int
 	// read is how much of the next feed it has read before, of n entries, when it kept none.
 	read func(n int) int
+	// stored: every open is a new start of the app, which has only the sealed feed it stored.
+	stored *[]byte
+}
+
+// start opens the stored feed, as the web app does after a reload, once the vault is open.
+func (k keeper) start(st Served) *vaultclient.Tree {
+	id, err := k.cfg.Identity.Identity()
+	if err != nil || *k.stored == nil {
+		return nil
+	}
+	s, err := vaultclient.NewSession(k.cfg.User, k.cfg.Org, id)
+	if err != nil {
+		return nil
+	}
+	if _, err := s.OpenHistory(vaultclient.HistoryInput{Invite: k.cfg.Invite, Records: st.Membership, Keys: k.cfg.Keys, Recovery: k.cfg.Recovery, Checkpoint: st.MembershipCheckpoint,
+		WitnessKey: k.cfg.WitnessKey, FirstOpen: true}); err != nil {
+		return nil
+	}
+	tree, err := s.OpenFeed(k.cfg.Invite.Vault, k.cfg.Device, *k.stored)
+	if err != nil {
+		return nil
+	}
+	return tree
 }
 
 func (k keeper) Open(t Transport, ack bool) (Result, error) {
@@ -70,7 +93,15 @@ func (k keeper) Open(t Transport, ack bool) (Result, error) {
 			k.Kept = r.Kept
 		}
 	}
+	if k.stored != nil {
+		k.Kept = k.start(st.Served)
+	}
 	r, err := k.Reference.Open(t, ack)
+	if k.stored != nil && r.Shown != nil {
+		if *k.stored, err = r.Session.SealFeed(k.cfg.Invite.Vault, k.cfg.Device, k.Kept); err != nil {
+			return r, err
+		}
+	}
 	if st.FeedsAfter > 0 {
 		*k.continued++
 	}
@@ -87,11 +118,17 @@ func TestKeptFeedConformance(t *testing.T) {
 		name string
 		read func(n int) int
 		want int
-	}{{"the step before", nil, 30}, {"all of it", func(n int) int { return n }, 200}, {"all but the last", func(n int) int { return n - 1 }, 100}, {"the first entry", func(int) int { return 1 }, 100}} {
+	}{{"the step before", nil, 30}, {"stored", nil, 30}, {"all of it", func(n int) int { return n }, 200}, {"all but the last", func(n int) int { return n - 1 }, 100}, {"the first entry", func(int) int { return 1 }, 100}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			continued := 0
-			for _, name := range freshFailures(t, func(cfg Config) Device { return keeper{NewReference(cfg, NewMemoryStorage()), &continued, c.read} }) {
+			for _, name := range freshFailures(t, func(cfg Config) Device {
+				k := keeper{Reference: NewReference(cfg, NewMemoryStorage()), continued: &continued, read: c.read}
+				if c.name == "stored" {
+					k.stored, k.Store = new([]byte), true
+				}
+				return k
+			}) {
 				t.Error(name)
 			}
 			if continued < c.want {

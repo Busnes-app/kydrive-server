@@ -109,7 +109,7 @@ func (v *treeVault) version(file string, number int64) vault.Revision {
 
 // verify replays entries on a fresh tree as the editor.
 func (v *treeVault) verify(entries []vault.FeedEntry) (*Tree, error) {
-	tree := NewTree(v.records[0].Vault)
+	tree := NewTree(v.records[0].Vault).Storable()
 	return tree, v.ed.VerifyFeed(tree, entries)
 }
 

@@ -96,12 +96,12 @@ func (r FeedRestart) Sign(key *hybridsig.PrivateKey) (FeedRestart, error) {
 // and the epoch is a later one. Whether something was lost depends on From's epoch (Restarts).
 func (r FeedRestart) Valid() bool {
 	return r.Document.valid() && r.File == r.Vault && validLoss(r.From, r.Lost, r.Epoch) &&
-		(r.Notice == "" || validDigest(r.Notice))
+		(r.Notice == "" || ValidDigest(r.Notice))
 }
 
 // validLoss: Lost is From or past it in one log, and the epoch is a later one than epoch 0.
 func validLoss(from, lost Head, epoch int64) bool {
-	return validDigest(from.Log) && from.Log == lost.Log && validDigest(from.Hash) && validDigest(lost.Hash) &&
+	return ValidDigest(from.Log) && from.Log == lost.Log && ValidDigest(from.Hash) && ValidDigest(lost.Hash) &&
 		from.Sequence >= 1 && lost.Sequence >= from.Sequence && (lost.Sequence > from.Sequence || lost.Hash == from.Hash) && epoch >= 1
 }
 
@@ -144,9 +144,14 @@ func (e FeedEntry) Valid() bool {
 // FeedLink is the link e adds to a feed whose head is head in epoch epoch, with the epoch it
 // lands in: a restart is link 2 of its epoch's log, anything else extends head.
 func FeedLink(membership string, epoch int64, head Head, e FeedEntry) (Link, int64) {
+	return FeedLinkOf(membership, epoch, head, e, e.Record())
+}
+
+// FeedLinkOf is FeedLink for an entry whose Record the caller has.
+func FeedLinkOf(membership string, epoch int64, head Head, e FeedEntry, record string) (Link, int64) {
 	if e.Restart != nil {
 		epoch = e.Restart.Epoch
 		head = FeedGenesis(membership, epoch)
 	}
-	return Link{Sequence: head.Sequence + 1, Previous: head.Hash, Record: e.Record()}, epoch
+	return Link{Sequence: head.Sequence + 1, Previous: head.Hash, Record: record}, epoch
 }

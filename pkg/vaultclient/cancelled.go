@@ -85,13 +85,8 @@ type Cancelled struct {
 	Writes []CancelledWrite `json:"writes"`
 }
 
-func validDigest(s string) bool {
-	raw, err := hex.DecodeString(s)
-	return err == nil && len(raw) == 32 && hex.EncodeToString(raw) == s
-}
-
 func validHead(h vault.Head) bool {
-	return validDigest(h.Log) && validDigest(h.Hash) && h.Sequence >= 1
+	return vault.ValidDigest(h.Log) && vault.ValidDigest(h.Hash) && h.Sequence >= 1
 }
 
 func (c Cancelled) check(vaultID string) error {
@@ -103,7 +98,7 @@ func (c Cancelled) check(vaultID string) error {
 			return ErrCancelledDamaged
 		}
 		for _, r := range w.Records {
-			if !validDigest(r) {
+			if !vault.ValidDigest(r) {
 				return ErrCancelledDamaged
 			}
 		}
@@ -183,7 +178,7 @@ func (in WriteIntent) valid() bool {
 		return false
 	}
 	for _, r := range in.Records {
-		if !validDigest(r) {
+		if !vault.ValidDigest(r) {
 			return false
 		}
 	}

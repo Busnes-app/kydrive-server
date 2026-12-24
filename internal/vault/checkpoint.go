@@ -59,7 +59,8 @@ func Digest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func validDigest(s string) bool {
+// ValidDigest reports whether s is written as Digest writes one.
+func ValidDigest(s string) bool {
 	if len(s) != sha256.Size*2 || strings.ToLower(s) != s {
 		return false
 	}
@@ -68,8 +69,8 @@ func validDigest(s string) bool {
 }
 
 func (l Link) valid() bool {
-	return validDigest(l.Record) && (l.Sequence == 1 && l.Previous == "" ||
-		l.Sequence > 1 && validDigest(l.Previous))
+	return ValidDigest(l.Record) && (l.Sequence == 1 && l.Previous == "" ||
+		l.Sequence > 1 && ValidDigest(l.Previous))
 }
 
 func (l Link) Hash() string {
@@ -97,7 +98,7 @@ func SignReceipt(key *hybridsig.PrivateKey, log string, link Link) (Receipt, err
 }
 
 func (r Receipt) valid() bool {
-	return validDigest(r.Log) && r.Link.valid() && (r.Link.Sequence != 1 || r.Link.Hash() == r.Log)
+	return ValidDigest(r.Log) && r.Link.valid() && (r.Link.Sequence != 1 || r.Link.Hash() == r.Log)
 }
 
 func (r Receipt) verify(key *hybridsig.PublicKey) error {
@@ -139,7 +140,7 @@ func VerifyCheckpoint(key *hybridsig.PublicKey, c Checkpoint, want Head, now tim
 // it proves only that the witness once named want, for a record of the past such as a restore
 // notice. Anything that decides what is current uses VerifyCheckpoint.
 func VerifyHistoricalCheckpoint(key *hybridsig.PublicKey, c Checkpoint, want Head) error {
-	if key == nil || c.Head != want || !validDigest(want.Log) || !validDigest(want.Hash) ||
+	if key == nil || c.Head != want || !ValidDigest(want.Log) || !ValidDigest(want.Hash) ||
 		want.Sequence < 1 || c.IssuedMS <= 0 || c.RestoredMS < 0 ||
 		key.Verify(checkpointDomain, c.message(), c.Signature) != nil {
 		return ErrInvalid
