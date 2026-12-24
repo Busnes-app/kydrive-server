@@ -379,7 +379,7 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 			send("user.updated", sub, true, 6)
 			is(sub, "active")
 		}
-		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE until<>0`); n != 0 {
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals`); n != 0 {
 			t.Fatalf("%d removals are kept beside an account", n)
 		}
 		// Back again, and in through a sign-in that comes before the update that says so.
@@ -393,6 +393,12 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 		// has no effect, but a sign-in makes the account, and from then on it follows the lower ones.
 		send("user.updated", "fay", false, 3)
 		is("fay", "inactive")
+		// A sign-in that KyIdentity signed before the removal.
+		send("user.updated", "ivy", false, 5)
+		if w := ssoLoginAt(t, m.srv, f, "ivy", "sid-2", time.Now().Add(-time.Minute)); w.Code != http.StatusForbidden || sessionCookie(w) != nil {
+			t.Fatalf("a sign-in from before the removal: %d", w.Code)
+		}
+		is("ivy", "none")
 		// Deleted with an account. Only a multi-tenant server keeps its row.
 		send("user.created", "gina", true, 1)
 		send("user.deleted", "gina", false, 2)
@@ -407,15 +413,20 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 		for i, want := range []string{"none", "active"} {
 			at := soon.Add(time.Duration(i) * 48 * time.Hour)
 			m.st.Drive().SetClock(func() time.Time { return at })
-			if err := m.st.Drive().PruneDevices(t.Context(), at); err != nil {
-				t.Fatal(err)
+			if i == 0 {
+				if err := m.st.Drive().PruneDevices(t.Context(), at); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if !multi { // a multi-tenant server refuses everybody without KyIdentity for so long
 				send("user.created", "hans", true, 1)
 				is("hans", want)
 			}
 		}
-		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE until<>0`); n != 0 {
+		if err := m.st.Drive().PruneDevices(t.Context(), soon.Add(48*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals`); n != 0 {
 			t.Fatalf("%d removals are kept for good", n)
 		}
 	}

@@ -623,9 +623,6 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			defer tx.Rollback()
 			if d.ID == "" && d.Provider == "kysignon" {
-				if err := u.store.drive.LockSubject(ctx, tx, d.Subject); err != nil {
-					return nil, err
-				}
 				if removed, err := u.store.drive.Removed(ctx, tx, d.Subject, d.Revision, d.SignedIn); err != nil {
 					return nil, err
 				} else if removed {
@@ -830,11 +827,6 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT COALESCE(sso_subject, '') FROM users WHERE id = ?`), id).Scan(&subject); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if subject != "" && revision != 0 {
-			if err := u.store.drive.LockSubject(ctx, tx, subject); err != nil {
-				return err
-			}
-		}
 		if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ForbiddenWipes); err != nil {
 			return err
 		}
@@ -868,9 +860,6 @@ func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revi
 			return err
 		}
 		defer tx.Rollback()
-		if err := u.store.drive.LockSubject(ctx, tx, subject); err != nil {
-			return err
-		}
 		var exists bool
 		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE sso_subject = ? AND sso_provider IN ('scim', 'kysignon'))`), subject).Scan(&exists); err != nil {
 			return err
@@ -907,9 +896,6 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 		// with KyIdentity, for the restored cell to apply (drive/restorefence.go).
 		fenced, err := drive.RecordErasureFenced(ctx, tx, u.store.driver == "postgres", time.Now())
 		if err != nil {
-			return err
-		}
-		if err := u.store.drive.LockSubject(ctx, tx, subject); err != nil {
 			return err
 		}
 		var id, have string
