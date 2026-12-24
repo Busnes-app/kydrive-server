@@ -593,8 +593,15 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		if other > 0 {
 			log.Printf("ALERT sso: back-channel logout in org %s also named %d linked device(s) or service token(s) elsewhere; left them", claims.OrgID, other)
 		}
-		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil && other == 0 {
-			rec.UserID = user.ID
+		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil {
+			// The record goes to the account's own org, which this token may not be about.
+			if ok, orgErr := s.inOrg(r, user, claims.OrgID, "logout"); orgErr != nil {
+				log.Printf("sso: back-channel logout for the devices of %s: org not checked: %s", user.ID, qmark.LogText(orgErr))
+			} else if ok {
+				rec.UserID = user.ID
+			} else {
+				log.Printf("ALERT sso: back-channel logout for the devices of %s names another org", user.ID)
+			}
 		}
 	} else if err = s.endSignIn(r.Context(), claims, served, token); claims.SessionID == "" {
 		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil {

@@ -97,11 +97,12 @@ WHERE user_id=? AND platform<>? AND (revoked_at>? OR wipe IN (1,3,4,5) AND revok
 	return err
 }
 
-// revokeExpired makes the expired links matching where, which are still kept, revoked ones from now on.
+// revokeExpired makes the links matching where that expired or that a restore ended, as long as they are
+// kept, revoked ones from now on.
 func (s *Store) revokeExpired(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
 	now := s.nowTime()
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE wipe=? AND revoked_at>? AND `+where,
-		append([]any{now.Unix(), wipeNone, linkExpired, now.Add(-deviceEndedKeep).Unix()}, args...)...)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE wipe IN (?,?) AND revoked_at>? AND (`+where+`)`,
+		append([]any{now.Unix(), wipeNone, linkRestored, linkExpired, now.Add(-deviceEndedKeep).Unix()}, args...)...)
 	return err
 }
 

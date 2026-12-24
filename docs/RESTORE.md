@@ -12,7 +12,7 @@ A complete restore requires a sealed KyDrive `.kycap`, its independent Restic re
 
    Restore automatically invalidates every restored browser session and MFA challenge, DAV and AI-agent password, desktop device/link code, service credential, organisation/guest link and leftover editor row, and discards unfinished uploads. User accounts, file ownership, group membership, direct shares and file versions remain. Users sign in and recreate the access credentials and links they need. Scheduled KyRecovery deposits are turned off, so a copy started to check a backup never deposits over the history of the server still in service; once this server is the one in service, turn them back on in Backup & recovery.
 
-   Every link is gone. A device that asks gets the ordinary "sign in again" and keeps its files, with one exception: what was final when the backup was made is still told, so a device still erases its files if its removal with erasing was confirmed before the backup, or if its account or organization was deleted for good before it. Devices removed since the backup, and those of accounts that were only disabled, have to be linked and removed again.
+   Every link is gone. A device that asks gets the ordinary "sign in again" and keeps its files, with one exception: what was final when the backup was made is still told, so a device still erases its files if its removal with erasing was confirmed before the backup, or if its account or organization was deleted for good before it. Devices removed since the backup, and those of accounts that were only disabled, have to be linked and removed again. That is not possible for a lost or stolen one: an erasure that was confirmed after the backup is lost, so whoever removed such a device since then must treat its copies as still being there.
 
    If extraction succeeds but the access reset fails, the command exits with an error: keep the server stopped and repair the reported cause, then run `kydrive-server restore-reset -to /private/opened`. This command can be repeated and never generates a replacement deployment key or a missing database. Restore targets containing `?` or `#` are refused because SQLite interprets them as URI delimiters.
 
@@ -184,7 +184,8 @@ and member lists from the time of the backup.
    ```
 
    Run it with the server's own settings, `KY_CELLS` included. It prints the cells, the schema, the
-   newest activity (is that the time you restored to?), what it would end, and what the
+   newest activity (is that the time you restored to?), what it would end, and, if the witness is
+   configured and the database has this release's schema, what the
    witness says about each encrypted folder: `ahead` lists the folders that changed after the
    backup, `conflict` those of which the witness has another history, `no answer` those it could not
    check. Folders appear only as IDs. Only `ahead` shows that the database was restored. A `conflict`
@@ -250,9 +251,13 @@ and member lists from the time of the backup.
    Six hours after step 3 the server logs `ALERT restore: KyIdentity has not sent … accounts`, with their
    number and the time of the restore, once an hour until none is left. If accounts are left although the resync ran to
    its end, KyIdentity doesn't know them at this connection, or couldn't deliver them. Look there for
-   failed deliveries and run it again. You need not do anything about the rest: 30 days after the
-   restore they count as what the backup says, which signs their devices out, and the alert ends.
-   Accounts of people for whom KyDrive is turned off are not in the number.
+   failed deliveries and run it again. The rest ends by itself 30 days after the restore: nothing waits
+   for those accounts any more, their devices are signed out and keep their files, and the alert ends.
+   That holds also for an account that the backup has as disabled, because only the backup says so. If
+   KyIdentity sends it as disabled later, its devices still delete their copies, if less than a year has passed
+   since their link ended.
+   Accounts of people for whom KyDrive is turned off are not in the number, except those that the backup
+   has as disabled: that KyDrive is off doesn't say whether they still are.
 
 If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
 number above this computer's clock (the clock was ahead before the restore). It has refused one more
@@ -260,20 +265,36 @@ report, and the number it holds is now recorded. Stop every KyDrive server, run
 `kydrive-server storage-seq -all`, which starts from that number, and start them. It is safe to
 repeat.
 
-**What offline devices are told.** A device that was linked at the time of the backup
-gets "try again" and keeps its files until step 6 has shown what its account is now, and is then only
-signed out if the account is active; while KyDrive is turned off for the person or the organization is stopped, it goes on getting "try again". One that was to delete its copies at that time still does so:
+**What offline devices are told.** A device that was linked at the time of the backup gets "try again"
+and keeps its files until step 6 has shown what its account is now, and is then only signed out if the
+account is active. While KyDrive is turned off for the person or the organization is stopped, it goes on
+getting "try again". 30 days after the restore it is signed out in any case. One that was linked after
+the backup is not known any more: it is signed out and keeps its files.
 
-- if somebody confirmed "sign out and delete" for it, or its account or organization was
-  deleted for good: at its next contact;
-- if its account was disabled, then or earlier: once step 6 has shown that it is disabled now. Until
-  then the device gets "try again" and keeps its files. If the account is active, the device is only
-  signed out. A removal the person had asked for but not confirmed can be confirmed all along;
-- if it was signed out without that in the last 30 days: only if the account turns out to be disabled now, as without a
-  restore. Until step 6 has shown that, it gets "try again" too.
+What else a device is told depends on what it was at the time of the backup:
 
-An account that was disabled or deleted after the backup is treated the same way once KyIdentity has
-sent it.
+- **"Sign out and delete" (revoking a device and having its files removed) was confirmed for it, or its
+  account or organization was deleted for good.** It still deletes its copies, at its next contact. A
+  computer keeps them in the second case, unless its account was already disabled when that happened.
+- **Its account was disabled, then or earlier.** It deletes its copies once step 6 has shown that the
+  account is disabled now. Until then it gets "try again" and keeps its files. If the account is active,
+  or if KyIdentity hasn't sent it 30 days after the restore, the device is only signed out and keeps
+  them, unless KyIdentity still sends it as disabled within the year.
+- **"Sign out and delete" was asked for, but not confirmed.** It can still be confirmed, for as long as
+  without a restore. Whoever did so after the backup has to confirm it again.
+- **It had been signed out without that.** It deletes its copies only if the account turns out to be
+  disabled now, and not more than 30 days after it was signed out, as without a restore. Until step 6 has
+  shown that, it gets "try again" too.
+
+An account that was disabled or deleted after the backup is treated the same way once KyIdentity has sent
+it.
+
+**A "sign out and delete" that was asked for after the backup is lost.** The backup has that device as
+linked, or not at all, so it is only signed out and keeps its files, and nobody can ask for it again, as
+it is not linked any more. Whoever removed a lost or stolen device since that time must treat its copies
+as still being there. There is one way left for a phone that was linked at the time of the backup: revoking the
+person's access in KyIdentity, if its release sends that reason (`access_revoked`), still erases it, for a
+year after the restore, together with all their other phones.
 
 **Access that is as old as the backup.** KyIdentity doesn't hold what is decided in KyDrive itself, so
 step 6 corrects none of this, and from step 5 on it applies:
@@ -296,7 +317,11 @@ Access through a group is not among them on a hosted server: step 3 empties the 
 **What to tell the people**, before step 5:
 
 - KyDrive went back to <time>. Everyone signs in again and links their computers and phones again, and
-  sharing links have to be made again. Files uploaded after that time are gone from the lists.
+  sharing links have to be made again. Files uploaded after that time are gone from the lists, and
+  changes made after it are missing.
+- **Whoever revoked a lost or stolen device since that time and had its files removed**: open Devices in your
+  settings. If it is listed under "Revoked, files not removed yet", choose **Remove files** again. If not,
+  KyDrive can't have its files removed any more: treat the copies on it as still being there.
 - **Whoever shared files or folders checks first, right after signing in, with whom they are shared**, and
   takes back again what they had withdrawn or lowered since that time. Until then those people
   have the access they had then.
