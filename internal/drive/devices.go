@@ -561,11 +561,12 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: true}
 	}
 	if revokedAt != 0 {
-		if wipe == wipeEnded && bar == HeldByCell {
+		atEnd := wipe == wipeEnded || wipe == wipeQueuedEnded
+		if atEnd && bar == HeldByCell {
 			return DevicePrincipal{}, ErrHeld // whether the access is back cannot be told now
 		}
 		if t.Sub(time.Unix(revokedAt, 0)) < revokedKeep(wipe) {
-			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || wipe == wipeEnded && ended, WipePending: wipe == wipeQueued}
+			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
 		}
 		return DevicePrincipal{}, ErrDenied
 	}
@@ -633,27 +634,50 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 	return out, rows.Err()
 }
 
-// The drive_devices.wipe states: a revoked device is told to wipe only in wipeNow. wipeQueued is
-// a wipe the user asked for and has not yet confirmed with a step-up. wipeEnded is a wipe while
-// the owner's own access is ended (EndUserAccess), decided each time the device asks.
-// Whatever the state, a phone wipes once its org is gone (orgGone).
+// The drive_devices.wipe states, and what a revoked device is told when it asks. "ended" is an
+// account that is inactive or gone (accessEnded); "wait" is WipePending, which the user can still
+// confirm (PendingWipes) while their account is active.
+//
+//	state                                                account active  ended      told for
+//	wipeNone         unlinked                            keep files      keep       30 days
+//	wipeNow          unlinked with a wipe                wipe            wipe       365 days
+//	wipeQueued       a wipe asked for, not confirmed     wait            wait       30 days
+//	wipeEnded        unlinked, then access ended         keep files      wipe       365 days
+//	wipeQueuedEnded  asked for, then access ended        wait            wipe       365 days
+//	wipeQueuedKept   the same, but that end wipes nothing  wait          wait       365 days
+//
+// An end of access that wipes (EndUserAccess) turns the first and fourth into wipeEnded and those
+// asked for into wipeQueuedEnded. One that wipes nothing (a policy locked to that, KeepFiles, a
+// strike) takes such a mark back (DropOldWipes): what the end of access says is fixed then, not when
+// the device asks. What the person asked for is never lost on the way, however often access ends and
+// comes back. While the cell holds the account, the two that depend on it answer "try again".
+//
+// A deleted account's rows are recorded as "ended" says (recordEndedDevices), with "wait" as "keep",
+// as nobody is left to confirm. If the member deleted it, their phones become wipeNow. Every phone
+// wipes, whatever its state, once its org is gone (orgGone). TestWhatARevokedDeviceIsTold has it all.
 const (
-	wipeNone   = 0
-	wipeNow    = 1
-	wipeQueued = 2
-	wipeEnded  = 3
+	wipeNone        = 0
+	wipeNow         = 1
+	wipeQueued      = 2
+	wipeEnded       = 3
+	wipeQueuedEnded = 4
+	wipeQueuedKept  = 5
 )
+
+// confirmable matches the rows whose wipe the user can still confirm; its arguments are the starts of
+// revokedKeep for wipeQueued and for the other two.
+const confirmable = `(wipe=2 AND revoked_at>? OR wipe IN (4,5) AND revoked_at>?)`
 
 // revokedKeep is how long a revoked device is told so.
 func revokedKeep(wipe int64) time.Duration {
-	if wipe == wipeNow || wipe == wipeEnded {
-		return deviceEndedKeep
+	if wipe == wipeNone || wipe == wipeQueued {
+		return deviceRevokedKeep
 	}
-	return deviceRevokedKeep
+	return deviceEndedKeep
 }
 
 // revokedOut matches the rows past revokedKeep; its arguments are the two starts of it.
-const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (1,3) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
 // for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.
@@ -681,12 +705,12 @@ func (s *Store) RevokeDevice(ctx context.Context, user, id string, wipe, queued 
 	})
 }
 
-// PendingWipes lists the user's devices revoked in the last 30 days whose wipe is queued.
+// PendingWipes lists the user's revoked devices whose wipe is queued and can still be confirmed.
 func (s *Store) PendingWipes(ctx context.Context, user string) ([]Device, error) {
 	if isPeer(ctx) {
 		return nil, ErrDenied
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,platform,created,last_used FROM drive_devices WHERE user_id=? AND wipe=? AND revoked_at>? ORDER BY created`, user, wipeQueued, s.nowTime().Add(-deviceRevokedKeep).Unix())
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,platform,created,last_used FROM drive_devices WHERE user_id=? AND `+confirmable+` ORDER BY created`, user, s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -702,14 +726,14 @@ func (s *Store) PendingWipes(ctx context.Context, user string) ([]Device, error)
 	return out, rows.Err()
 }
 
-// WipeRevokedDevice confirms a queued wipe, once: the device, revoked in the last 30 days, is told
+// WipeRevokedDevice confirms a queued wipe (PendingWipes), once: the device is told
 // to wipe when its token next answers, for 365 days from now. ErrDenied when no such wipe is queued.
 func (s *Store) WipeRevokedDevice(ctx context.Context, user, id string) error {
 	if narrowed(ctx) {
 		return ErrDenied
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=1,revoked_at=? WHERE id=? AND user_id=? AND revoked_at>? AND wipe=?`, s.nowTime().Unix(), id, user, s.nowTime().Add(-deviceRevokedKeep).Unix(), wipeQueued)
+		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=1,revoked_at=? WHERE id=? AND user_id=? AND `+confirmable, s.nowTime().Unix(), id, user, s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix())
 		if err != nil {
 			return err
 		}
@@ -757,7 +781,7 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		}
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		out, args := revokedOut+` OR (revoked_at=0 AND last_used<?)`, []any{at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceIdle).Unix()}
+		out, args := revokedOut+` OR (revoked_at=0 AND last_used<?)`, []any{at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceEndedKeep).Unix(), at.Add(-deviceIdle).Unix()}
 		if s.Multi() {
 			nowUnix := at.Unix()
 			vbIdle := at.Add(-HostedVaultBrowserIdle).Unix()

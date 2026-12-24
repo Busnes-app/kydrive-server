@@ -1,0 +1,313 @@
+package drive_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
+)
+
+// answers are what a device can hear, by the word the tables below use. "wait!" is "wait" while the
+// wipe can still be confirmed. That needs a signed-in user, so with an ended account it says only that
+// the request is not lost.
+const (
+	works    = "works"   // it is linked
+	paused   = "paused"  // it is linked, and its organization is stopped or the app is off
+	keep     = "keep"    // it is unlinked; its files stay
+	wipe     = "wipe"    // it is unlinked and erases its files
+	wait     = "wait"    // it is unlinked, and a wipe waits for its user
+	confirm  = "wait!"   // and the user can confirm it
+	later    = "later"   // the server can't tell now
+	unlogged = "refused" // after another word: its wipe is listed, but a deleted organization logs nothing any more
+	unknown  = "unknown" // nothing is known of it any more: like "keep", without the reason
+)
+
+// hears is one device's answer. A wipe that can be confirmed is confirmed, and must then be told.
+func (e *ended) hears(token, id string) string {
+	e.t.Helper()
+	ask := func() string {
+		var r drive.ErrDeviceRevoked
+		_, err := e.d.DeviceUser(context.Background(), token, anyKey)
+		switch {
+		case err == nil:
+			return works
+		case errors.As(err, &r) && r.Wipe && r.WipePending:
+			return "wipe and wait"
+		case errors.As(err, &r) && r.Wipe:
+			return wipe
+		case errors.As(err, &r) && r.WipePending:
+			return wait
+		case errors.As(err, &r):
+			return keep
+		case errors.Is(err, drive.ErrHeld):
+			return later
+		case errors.Is(err, drive.ErrOrgNotActive):
+			return paused
+		case errors.Is(err, drive.ErrDenied):
+			return unknown
+		}
+		return err.Error()
+	}
+	got := ask()
+	listed := false
+	pending, err := e.d.PendingWipes(context.Background(), e.user)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, d := range pending {
+		listed = listed || d.ID == id
+	}
+	err = e.d.WipeRevokedDevice(context.Background(), e.user, id)
+	if listed && err != nil && strings.Contains(err.Error(), "no such org") {
+		return got + " " + unlogged
+	}
+	if (err == nil) != listed {
+		return fmt.Sprintf("%s, listed %v but confirmed with %v", got, listed, err)
+	}
+	if err == nil {
+		if after := ask(); after != wipe {
+			return got + ", confirmed, then " + after
+		}
+		if got == wait {
+			return confirm
+		}
+	}
+	return got
+}
+
+// starts are the states a device is in before anything happens to its account.
+var starts = []string{"linked", "unlinked", "unlinked with a wipe", "wipe asked for"}
+
+func (e *ended) start(what, id string) {
+	e.t.Helper()
+	if what == "linked" {
+		return
+	}
+	if err := e.d.RevokeDevice(context.Background(), e.user, id, what == "unlinked with a wipe", what == "wipe asked for"); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// TestWhatARevokedDeviceIsTold is the table of drive_devices.wipe (devices.go): every state against
+// everything that can happen to the account, the policy, the row and the database. A new state is a
+// new row, a new way out a new column, and none may lose a wipe or invent one.
+func TestWhatARevokedDeviceIsTold(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	type step func(*ended)
+	noCleanUp := func(days int) step {
+		return func(e *ended) { e.d.SetClock(func() time.Time { return start.AddDate(0, 0, days) }) }
+	}
+	after := func(days int) step { // and the hourly clean-up has run
+		return func(e *ended) {
+			noCleanUp(days)(e)
+			e.prune(start.AddDate(0, 0, days))
+		}
+	}
+	directory := func(d store.DirectoryUser) step {
+		return func(e *ended) {
+			e.t.Helper()
+			e.rev++
+			d.ID, d.Provider, d.Subject, d.Username, d.Email, d.Revision = e.user, "kysignon", "sub-ann", "ann", "ann@local.test", e.rev
+			if _, err := e.st.Users().ApplyDirectoryUser(context.Background(), &d); err != nil {
+				e.t.Fatal(err)
+			}
+		}
+	}
+	disable, enable := directory(store.DirectoryUser{}), directory(store.DirectoryUser{Active: true})
+	keepFiles, pause := directory(store.DirectoryUser{KeepFiles: true}), directory(store.DirectoryUser{Paused: true})
+	noWipes, wipes := func(e *ended) { e.setWipePolicy(false, true) }, func(e *ended) { e.setWipePolicy(true, false) }
+	remove := func(e *ended) {
+		if err := e.st.Users().DeleteDirectoryUser(context.Background(), e.user, 0); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	strikes := func(e *ended) {
+		for range 3 {
+			if _, err := e.d.RecordStrike(context.Background(), "admin", e.user, "", "N1"); err != nil {
+				e.t.Fatal(err)
+			}
+		}
+	}
+	restore := func(e *ended) {
+		if err := e.st.ResetAfterRestore(context.Background()); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		when  string
+		steps []step
+		//    linked, unlinked, with a wipe, wipe asked for
+		want [4]string
+	}{
+		{"nothing", nil, [4]string{works, keep, wipe, confirm}},
+		{"29 days", []step{after(29)}, [4]string{works, keep, wipe, confirm}},
+		{"40 days", []step{after(40)}, [4]string{works, unknown, wipe, unknown}},
+		{"40 days, not cleaned up", []step{noCleanUp(40)}, [4]string{works, unknown, wipe, unknown}},
+		{"366 days", []step{after(366)}, [4]string{unknown, unknown, unknown, unknown}},
+
+		{"paused", []step{pause}, [4]string{paused, keep, wipe, confirm}},
+		{"disabled", []step{disable}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled for 40 days", []step{disable, after(40)}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled for 366 days", []step{disable, after(366)}, [4]string{unknown, unknown, unknown, unknown}},
+		{"disabled after 40 days", []step{after(40), disable}, [4]string{wipe, unknown, wipe, unknown}},
+		{"disabled, back", []step{disable, enable}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled, back after 40 days", []step{disable, after(40), enable}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled, back for 40 days", []step{disable, enable, after(40)}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled, back, 366 days", []step{disable, enable, after(366)}, [4]string{unknown, unknown, unknown, unknown}},
+		{"disabled twice", []step{disable, enable, disable}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled twice at once, back", []step{disable, disable, enable}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled, back, disabled, back", []step{disable, enable, disable, enable}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled twice, 40 days between", []step{disable, enable, after(40), disable}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled twice, back", []step{disable, enable, after(40), disable, after(80), enable}, [4]string{keep, keep, wipe, confirm}},
+
+		{"policy locked to no wipe", []step{noWipes}, [4]string{works, keep, wipe, confirm}},
+		{"no wipes, disabled", []step{noWipes, disable}, [4]string{keep, keep, wipe, confirm}},
+		{"no wipes, disabled, back after 40 days", []step{noWipes, disable, after(40), enable}, [4]string{unknown, unknown, wipe, confirm}},
+		{"disabled, then no wipes", []step{disable, noWipes}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled, then no wipes, disabled again", []step{disable, noWipes, disable}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled, back, no wipes, disabled", []step{disable, enable, noWipes, disable}, [4]string{keep, keep, wipe, confirm}},
+		{"the same, back after 40 days", []step{disable, enable, noWipes, disable, after(40), enable}, [4]string{unknown, unknown, wipe, confirm}},
+		{"no wipes, disabled, back, wipes, disabled", []step{noWipes, disable, enable, wipes, disable}, [4]string{wipe, wipe, wipe, wipe}},
+		{"the same, back", []step{noWipes, disable, enable, wipes, disable, enable}, [4]string{keep, keep, wipe, confirm}},
+		{"the same, 40 days between", []step{noWipes, disable, enable, after(40), wipes, disable}, [4]string{unknown, unknown, wipe, wipe}},
+
+		{"KyIdentity was restored", []step{keepFiles}, [4]string{keep, keep, wipe, confirm}},
+		{"KyIdentity was restored, back after 40 days", []step{keepFiles, after(40), enable}, [4]string{unknown, unknown, wipe, confirm}},
+		{"disabled, back, KyIdentity was restored", []step{disable, enable, keepFiles}, [4]string{keep, keep, wipe, confirm}},
+		{"closed by strikes", []step{strikes}, [4]string{keep, keep, wipe, confirm}},
+		{"disabled, back, closed by strikes", []step{disable, enable, strikes}, [4]string{keep, keep, wipe, confirm}},
+
+		{"deleted", []step{remove}, [4]string{wipe, wipe, wipe, wipe}},
+		{"deleted 40 days ago", []step{remove, after(40)}, [4]string{wipe, wipe, wipe, wipe}},
+		{"deleted 366 days ago", []step{remove, after(366)}, [4]string{unknown, unknown, unknown, unknown}},
+		{"disabled, deleted", []step{disable, after(40), remove}, [4]string{wipe, wipe, wipe, wipe}},
+		{"disabled, back, deleted", []step{disable, enable, after(40), remove}, [4]string{wipe, wipe, wipe, wipe}},
+		{"no wipes, deleted", []step{noWipes, remove}, [4]string{keep, keep, wipe, keep}},
+		{"disabled, back, no wipes, deleted", []step{disable, enable, noWipes, remove}, [4]string{keep, keep, wipe, keep}},
+
+		{"restored from a capsule", []step{restore}, [4]string{unknown, unknown, wipe, unknown}},
+		{"disabled, restored from a capsule", []step{disable, restore}, [4]string{unknown, unknown, wipe, unknown}},
+		{"disabled, back, restored from a capsule", []step{disable, enable, restore}, [4]string{unknown, unknown, wipe, unknown}},
+		{"deleted, restored from a capsule", []step{remove, restore}, [4]string{wipe, wipe, wipe, wipe}},
+	} {
+		t.Run(c.when, func(t *testing.T) {
+			e := endedAccount(t)
+			token, id := [4]string{}, [4]string{}
+			seen := map[string]bool{}
+			for i, what := range starts {
+				token[i] = e.link("desktop")
+				for _, d := range mustDevices(t, e.d, "ann") {
+					if !seen[d.ID] {
+						seen[d.ID], id[i] = true, d.ID
+					}
+				}
+				e.start(what, id[i])
+			}
+			for _, s := range c.steps {
+				s(e)
+			}
+			for i, what := range starts {
+				if got := e.hears(token[i], id[i]); got != c.want[i] {
+					t.Errorf("%s: %s, want %s", what, got, c.want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestWhatARevokedDeviceIsToldByOrg goes on for a multi-tenant server: the organization is stopped or
+// deleted, a member deletes their account, or the cell holds everyone. Phones and computers differ.
+func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	type step func(*orgs, *ended)
+	exec := func(q string) step { return func(o *orgs, _ *ended) { o.exec(o.t, q) } }
+	do := func(f func(*orgs) error) step {
+		return func(o *orgs, _ *ended) {
+			if err := f(o); err != nil {
+				o.t.Fatal(err)
+			}
+		}
+	}
+	after := func(days int) step {
+		return func(o *orgs, e *ended) {
+			at := start.AddDate(0, 0, days)
+			o.d.SetClock(func() time.Time { return at })
+			o.exec(o.t, `UPDATE server_settings SET value='99999999999' WHERE key=?`, drive.OrgsFreshUntil)
+			e.prune(at)
+		}
+	}
+	inactive := exec(`UPDATE users SET status='inactive' WHERE id='a1'`)
+	disable := func(o *orgs, e *ended) {
+		do(func(o *orgs) error { return drive.EndAccess(o.ctx, o.d, "a1") })(o, e)
+		inactive(o, e)
+	}
+	enable := exec(`UPDATE users SET status='active' WHERE id='a1'`)
+	erase := func(o *orgs, e *ended) { // KyIdentity's notice that the member deleted their account
+		do(func(o *orgs) error { return drive.EraseAccess(o.ctx, o.d, "a1") })(o, e)
+		inactive(o, e)
+	}
+	purgeMember := do(func(o *orgs) error { _, err := o.d.EraseMembers(o.ctx); return err })
+	noWipes := exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('` + drive.DeviceWipeDefaultSetting + `','false',CURRENT_TIMESTAMP),('` + drive.DeviceWipeLockedSetting + `','true',CURRENT_TIMESTAMP)`)
+	stopped := exec(`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
+	gone := exec(`UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
+	purgeOrg := do(func(o *orgs) error { _, err := o.d.PurgeOrgs(o.ctx); return err })
+	held := exec(`UPDATE server_settings SET value='0' WHERE key='` + drive.OrgsFreshUntil + `'`)
+	all := [4]string{wipe, wipe, wipe, wipe}
+	for _, c := range []struct {
+		when             string
+		steps            []step
+		phone, computers [4]string // linked, unlinked, with a wipe, wipe asked for
+	}{
+		{"nothing", nil, [4]string{works, keep, wipe, confirm}, [4]string{works, keep, wipe, confirm}},
+		{"organization stopped", []step{stopped}, [4]string{paused, keep, wipe, confirm}, [4]string{paused, keep, wipe, confirm}},
+		{"disabled, organization stopped", []step{disable, stopped}, all, all},
+
+		{"held", []step{held}, [4]string{later, keep, wipe, confirm}, [4]string{later, keep, wipe, confirm}},
+		{"disabled, held", []step{disable, held}, [4]string{later, later, wipe, later}, [4]string{later, later, wipe, later}},
+		{"disabled, back, held", []step{disable, enable, held}, [4]string{later, later, wipe, later}, [4]string{later, later, wipe, later}},
+
+		{"account deleted by its owner", []step{erase}, all, [4]string{keep, keep, wipe, confirm}},
+		{"the same, purged", []step{erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
+		{"the same, 40 days later", []step{erase, purgeMember, after(40)}, all, [4]string{keep, keep, wipe, keep}},
+		{"no wipes, deleted by its owner", []step{noWipes, erase, purgeMember}, all, [4]string{keep, keep, wipe, keep}},
+		{"disabled, then deleted", []step{disable, erase, purgeMember}, all, all},
+
+		{"organization deleted", []step{gone}, [4]string{wipe, wipe, wipe, wipe + " " + unlogged}, [4]string{unknown, keep, wipe, wait + " " + unlogged}},
+		{"the same, 40 days later, not purged", []step{gone, after(40)}, all, [4]string{keep, keep, wipe, keep}},
+		{"the same, purged", []step{gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
+		{"no wipes, organization deleted", []step{noWipes, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
+		{"disabled, organization deleted", []step{disable, gone, purgeOrg}, all, all},
+		{"disabled, back, organization deleted", []step{disable, enable, gone, purgeOrg}, all, [4]string{keep, keep, wipe, keep}},
+	} {
+		t.Run(c.when, func(t *testing.T) {
+			o, _, _, _, _ := eraseFixture(t)
+			e := &ended{t: t, d: o.d, user: "a1"}
+			names := map[string][4]string{"android": c.phone, "windows": c.computers}
+			for platform := range names {
+				for _, what := range starts {
+					name := platform + strings.ReplaceAll(what, " ", "-")
+					o.device(t, "a1", name, platform, 0, 0)
+					e.start(what, "dev-a1"+name)
+				}
+			}
+			for _, s := range c.steps {
+				s(o, e)
+			}
+			for platform, want := range names {
+				for i, what := range starts {
+					name := platform + strings.ReplaceAll(what, " ", "-")
+					if got := e.hears("kyd_a1"+name, "dev-a1"+name); got != want[i] {
+						t.Errorf("%s, %s: %s, want %s", platform, what, got, want[i])
+					}
+				}
+			}
+		})
+	}
+}
