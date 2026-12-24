@@ -30,6 +30,52 @@ func readGroupCall(t *testing.T, calls <-chan groupCall) groupCall {
 	}
 }
 
+// A hosted drive makes no folders for KyIdentity's groups and doesn't ask for them; a self-hosted
+// one does.
+func TestOnlySelfHostedFollowsGroups(t *testing.T) {
+	for _, tenancy := range []string{"single", "multi"} {
+		t.Run(tenancy, func(t *testing.T) {
+			calls := make(chan string, 10)
+			idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls <- r.URL.Path
+				_, _ = w.Write([]byte(`{"groups":[],"restore_generation":"epoch"}`))
+			}))
+			t.Cleanup(idp.Close)
+			t.Setenv("KY_DATA_DIR", t.TempDir())
+			cfg, err := config.LoadFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Database = testdb.Config(t)
+			if cfg.Database.Tenancy = tenancy; tenancy == "multi" {
+				cfg.Database.StaffOrg = "00000000-0000-0000-0000-000000000099"
+			}
+			cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer = true, idp.URL
+			cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = "drive", "secret"
+			st, err := store.Open(t.Context(), cfg.Database, testdb.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() { suiteGroupsJob(st, api.NewServer(cfg, st))(ctx); close(done) }()
+			if tenancy == "single" {
+				if got := <-calls; got != "/api/suite/groups" {
+					t.Error("unexpected request", got)
+				}
+			} else {
+				<-done // at once: nothing to wait for
+			}
+			cancel()
+			<-done
+			if tenancy == "multi" && len(calls) != 0 {
+				t.Error("a hosted drive asked for", <-calls)
+			}
+		})
+	}
+}
+
 // The elected poller makes one request per page. Killing its PostgreSQL lock session
 // hands the next poller the stored position and restore generation, not a new scan.
 func TestSuiteGroupPollingScalesWithNeitherReplicasNorOrgs(t *testing.T) {

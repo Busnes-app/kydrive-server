@@ -253,7 +253,7 @@ func runServer() {
 		log.Fatal("KyDrive requires SQLite")
 	}
 	srv.StartKyPost(ctx)
-	jobsDone := startJobs(ctx, st, srv.RunRetention, srv.RunSuiteGroups,
+	jobsDone := startJobs(ctx, st, srv.RunRetention, suiteGroupsJob(st, srv),
 		srv.RunSuiteOrgs, srv.RunBlobSealing, func(ctx context.Context) { cleanExpiredLoop(ctx, st) },
 		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool, srv.RunVaultRestartReports, srv.RunVaultSelfCheck)
 	retentionDone, suiteGroupsDone, suiteOrgsDone, sealingDone := jobsDone[0], jobsDone[1], jobsDone[2], jobsDone[3]

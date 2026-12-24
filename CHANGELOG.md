@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **Hosted servers have no folders for KyIdentity groups.** A group's folder has only editors, and
+  only a manager can encrypt a folder, so on a hosted server, which stores only encrypted files, it
+  never opened. The server no longer makes such folders and leaves out of the list those that
+  exist. Nothing is deleted. Self-hosted servers go on as before.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
