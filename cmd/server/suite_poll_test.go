@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +36,20 @@ func readGroupCall(t *testing.T, calls <-chan groupCall) groupCall {
 	}
 }
 
+// groupsConfig is a server's config with KyIdentity at issuer. It does not come from the
+// environment: the hosted build loads only multi, with its own issuers.
+func groupsConfig(t *testing.T, tenancy, issuer string) *config.Config {
+	t.Helper()
+	cfg := &config.Config{Database: testdb.Config(t)}
+	if cfg.Database.Tenancy = tenancy; tenancy == "multi" {
+		cfg.Database.StaffOrg = "00000000-0000-0000-0000-000000000099"
+	}
+	cfg.Database.DataDir, cfg.Security.SessionSecret = t.TempDir(), strings.Repeat("s", 32)
+	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer = true, issuer
+	cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = "drive", "secret"
+	return cfg
+}
+
 // A hosted drive makes no folders for KyIdentity's groups and doesn't ask for them; a self-hosted
 // one does.
 func TestOnlySelfHostedFollowsGroups(t *testing.T) {
@@ -46,17 +61,7 @@ func TestOnlySelfHostedFollowsGroups(t *testing.T) {
 				_, _ = w.Write([]byte(`{"groups":[],"restore_generation":"epoch"}`))
 			}))
 			t.Cleanup(idp.Close)
-			t.Setenv("KY_DATA_DIR", t.TempDir())
-			cfg, err := config.LoadFromEnv()
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.Database = testdb.Config(t)
-			if cfg.Database.Tenancy = tenancy; tenancy == "multi" {
-				cfg.Database.StaffOrg = "00000000-0000-0000-0000-000000000099"
-			}
-			cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer = true, idp.URL
-			cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = "drive", "secret"
+			cfg := groupsConfig(t, tenancy, idp.URL)
 			st, err := store.Open(t.Context(), cfg.Database, testdb.Key)
 			if err != nil {
 				t.Fatal(err)
@@ -85,7 +90,7 @@ func TestOnlySelfHostedFollowsGroups(t *testing.T) {
 // it is, down to the last row, and is the same folder with the same people once groups are
 // followed again, whether or not the archiving was read then.
 func TestHostedKeepsAnArchivedGroupsFolder(t *testing.T) {
-	const org, staff = "10000000-0000-4000-8000-000000000001", "00000000-0000-0000-0000-000000000099"
+	const org = "10000000-0000-4000-8000-000000000001"
 	var entry atomic.Pointer[suitedir.GroupChange]
 	report := func(revision int64, state string) {
 		members := []string{"sub-ann"}
@@ -98,15 +103,7 @@ func TestHostedKeepsAnArchivedGroupsFolder(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"groups": []suitedir.GroupChange{*entry.Load()}, "restore_generation": "epoch"})
 	}))
 	t.Cleanup(idp.Close)
-	t.Setenv("KY_DATA_DIR", t.TempDir())
-	cfg, err := config.LoadFromEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Database = testdb.Config(t)
-	cfg.Database.Tenancy, cfg.Database.StaffOrg = "multi", staff
-	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer = true, idp.URL
-	cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = "drive", "secret"
+	cfg := groupsConfig(t, "multi", idp.URL)
 	st, err := store.Open(t.Context(), cfg.Database, testdb.Key)
 	if err != nil {
 		t.Fatal(err)
