@@ -526,8 +526,9 @@ func TestPhonesOfAnOrgAnOlderReleaseReadAsDeleted(t *testing.T) {
 }
 
 // While the purge of a deleted org waits, its phones' rows stay, as they are to be told for a year, and
-// its computers' rows can go in other ways, with a record. A link that was over before the deletion
-// tells no phone to erase its files, however late the clean-up, nor does one in an org that goes on.
+// its computers' rows can go in other ways, with a record. A link that had only run out counts like any
+// other. One that was unlinked before, and is past what it was told, tells no phone to erase its files,
+// however late the clean-up, nor does one in an org that goes on.
 func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 	t.Parallel()
 	start := time.Now()
@@ -548,16 +549,16 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 		set  string
 		arg  any
 		goes func(*orgs) error
-		over bool // before the org is deleted
+		over bool // unlinked, and told so for long enough, before the org is deleted
 		stay bool // in a deleted org the whole step is refused, as it can't log it, and the rows stay
 	}{
-		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, true, false},
-		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, true, false},
-		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, true, false},
+		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, false, false},
+		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, false, false},
+		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, false, false},
 		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, true, false},
 		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, true, false},
 		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, false, true},
-		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, true, true},
+		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, false, true},
 	} {
 		for _, gone := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, org gone %v", name, gone), func(t *testing.T) {
@@ -585,8 +586,14 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 				if err := c.goes(o); (err != nil) != stays {
 					t.Fatal(err)
 				}
-				if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); (n != 0) != stays {
-					t.Fatalf("%d devices left", n)
+				want := 0
+				if stays {
+					want = 2
+				} else if gone && !c.over {
+					want = 1 // the phone
+				}
+				if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); n != want {
+					t.Fatalf("%d devices left, want %d", n, want)
 				}
 				if !gone {
 					e.unknown("the org goes on", phone)
@@ -612,6 +619,25 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 			})
 		}
 	}
+	// The older release told them nothing, and the clean-up comes before the purge can.
+	t.Run("an older release read the deletion", func(t *testing.T) {
+		o := poolOrgs(t)
+		phone, computer := o.device(t, "b1", "phone", "android", 0, 0), o.device(t, "b1", "computer", "linux", 0, 0)
+		o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+		o.exec(t, `UPDATE drive_devices SET last_used=?`, ago(15).Unix())
+		o.polled(t, 2*time.Hour)
+		if err := prune(o); err != nil {
+			t.Fatal(err)
+		}
+		e := &ended{t: t, d: o.d}
+		e.told("cleaned up", phone, true)
+		o.polled(t, 0)
+		if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+			t.Fatal(err)
+		}
+		e.told("purged", phone, true)
+		e.told("purged, a computer", computer, false)
+	})
 	t.Run("nothing goes without the record", func(t *testing.T) {
 		o := poolOrgs(t)
 		o.device(t, "b1", "computer", "linux", 0, 0)
@@ -654,6 +680,38 @@ func TestNoPurgeWithoutTheDeviceRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	(&ended{t: t, d: o.d}).told("purged", phone, true)
+}
+
+// What a computer is told is what holds when its row goes, not when the purge began: its account can be
+// disabled, or active again, while the purge is under way.
+func TestAccountChangesDuringThePurge(t *testing.T) {
+	t.Parallel()
+	for _, disabled := range []bool{true, false} {
+		o := poolOrgs(t)
+		computer := o.device(t, "b1", "computer", "linux", 0, 0)
+		if !disabled {
+			o.exec(t, `UPDATE users SET status='inactive' WHERE id='b1'`)
+			o.exec(t, `UPDATE drive_devices SET wipe=3,revoked_at=?`, time.Now().Unix())
+		}
+		o.deleted(t, "org-b")
+		o.exec(t, `ALTER TABLE drive_org_keys RENAME TO unwritable`)
+		if _, err := o.d.PurgeOrgs(o.ctx); err == nil {
+			t.Fatal("purged without its key")
+		}
+		o.exec(t, `ALTER TABLE unwritable RENAME TO drive_org_keys`)
+		if disabled {
+			if err := drive.EndAccess(o.ctx, o.d, "b1"); err != nil {
+				t.Fatal(err)
+			}
+			o.exec(t, `UPDATE users SET status='inactive' WHERE id='b1'`)
+		} else {
+			o.exec(t, `UPDATE users SET status='active' WHERE id='b1'`)
+		}
+		if _, err := o.d.PurgeOrgs(o.ctx); err != nil {
+			t.Fatal(err)
+		}
+		(&ended{t: t, d: o.d}).told("purged", computer, disabled)
+	}
 }
 
 // A phone being linked while its org is deleted gets no link, so it holds nothing.
