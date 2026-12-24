@@ -551,6 +551,12 @@ func TestPurgesReadOneWorkspace(t *testing.T) {
 		t.Skip("PostgreSQL only")
 	}
 	o, shared, _, _, _ := eraseFixture(t)
+	// What anybody read stays on record while this transaction, which began before, goes on.
+	tx, err := o.db.BeginTx(o.ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	noErr(t, "begin", err)
+	defer tx.Rollback()
+	var n int
+	noErr(t, "snapshot", tx.QueryRow(`SELECT COUNT(*) FROM drive_blob_retire`).Scan(&n))
 	o.fill(t, o.teamB.ID, "", "other-", 3000, false)
 	o.fill(t, o.teamB.ID, "", "gone-", 3000, true)
 	o.exec(t, `INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created)
@@ -575,16 +581,12 @@ SELECT 'other-share-'||i,?,'folder','other-folder-'||i,'user','b2','reader','b1'
 			_, err := o.d.AddFolder(o.ctx, "a1", shared.Workspace, "", "Elsewhere")
 			noErr(t, "folder", err)
 		}
-		// What it read stays on record while this transaction, which began before it, goes on.
-		tx, err := o.db.BeginTx(o.ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
-		noErr(t, "begin", err)
-		var n int
-		noErr(t, "snapshot", tx.QueryRow(`SELECT COUNT(*) FROM drive_blob_retire`).Scan(&n))
+		before := strings.Join(strs(t, o.db, `SELECT DISTINCT virtualtransaction FROM pg_locks WHERE mode='SIReadLock'`), ",")
 		noErr(t, c.name, c.run())
 		much := strs(t, o.db, `SELECT c.relname||' '||l.locktype||' '||COUNT(DISTINCT (l.page,l.tuple)) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace
 LEFT JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_class o ON o.oid=COALESCE(i.indrelid,c.oid)
-WHERE l.mode='SIReadLock' AND n.nspname=current_schema() AND o.relname IN ('drive_folders','drive_files','drive_shares') GROUP BY c.relname,l.locktype HAVING l.locktype='relation' OR COUNT(DISTINCT (l.page,l.tuple))>12 ORDER BY 1`)
-		tx.Rollback()
+WHERE l.mode='SIReadLock' AND n.nspname=current_schema() AND o.relname IN ('drive_folders','drive_files','drive_shares')
+AND l.virtualtransaction<>ALL(string_to_array('`+before+`',',')) GROUP BY c.relname,l.locktype HAVING l.locktype='relation' OR COUNT(DISTINCT (l.page,l.tuple))>12 ORDER BY 1`)
 		if len(much) > 0 {
 			t.Errorf("%s reads others' too: %v", c.name, much)
 		}
