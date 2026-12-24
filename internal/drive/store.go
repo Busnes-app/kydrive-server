@@ -326,10 +326,11 @@ func (s *Store) confirmed(ctx context.Context) error {
 	return nil
 }
 
-// event records an action in the actor's org, or in the org staff act in (WithOrg).
-// eventValues is one row of drive_events: ID, user, action, resource, time, and the org or, if ”, the user's.
+// eventValues is a row of drive_events: ID, user, action, resource, time, and the org (blank for the
+// user's own) with the user again.
 var eventValues = `(?,?,?,?,?,COALESCE(NULLIF(?,''),` + userOrg("?") + `))`
 
+// event records an action in the actor's org, or in the org staff act in (WithOrg).
 func event(ctx context.Context, tx *sql.Tx, user, action, resource string) error {
 	org, _ := ctx.Value(orgKey{}).(string)
 	_, err := tx.ExecContext(ctx, `INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES `+eventValues, uuid.NewString(), user, action, resource, time.Now().UTC().Format(time.RFC3339Nano), org, user)

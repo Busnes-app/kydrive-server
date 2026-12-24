@@ -136,10 +136,11 @@ const (
 	otherOrgDevicesSQL = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
 
-// endLinkedDevicesSQL ends the linked devices of a subject in one statement, however many there are. It goes by login_at, KyIdentity's time of the proof behind the approval,
-// never by created, this server's. A link from before login_at was kept for these has 0 and counts
-// as older than any. Of the two arguments after the platform, the first adds the links that expired or
-// that a restore ended, the second all that are not yet told to wipe.
+// endLinkedDevicesSQL ends the linked devices of a subject, however many, in one statement. It goes by
+// login_at, KyIdentity's time of the proof behind the approval, never by created, this server's. A link
+// from before login_at was kept for these has 0 and counts as older than any. Of the two arguments after
+// the platform, the first adds the links that expired or that a restore ended, the second all that are
+// not yet told to wipe.
 const endLinkedDevicesSQL = `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE platform<>? AND (revoked_at=0 OR (? AND wipe IN (6,7) OR ? AND wipe<>1) AND ` + stillTold + `) AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<? RETURNING id,user_id`
 
 // linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved through a
