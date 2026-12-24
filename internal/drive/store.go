@@ -340,6 +340,16 @@ func (s *Store) transaction(ctx context.Context, f func(*sql.Tx) error) error {
 	return qmark.Retry(ctx, func() error { return s.transactionOnce(ctx, f) })
 }
 
+// patience is how long one pass of background work keeps trying what PostgreSQL refuses.
+const patience = time.Minute
+
+// patientTransaction is transaction for background work, which can wait out a long transaction
+// of somebody else (qmark.RetryUntil). One until serves a whole pass, so many refused steps
+// hold up the next pass no longer than one.
+func (s *Store) patientTransaction(ctx context.Context, until time.Time, f func(*sql.Tx) error) error {
+	return qmark.RetryUntil(ctx, until, func() error { return s.transactionOnce(ctx, f) })
+}
+
 // attempt runs f, a step tx goes on from if it fails (to try another name). PostgreSQL ends a
 // transaction at its first error, so there f runs inside a savepoint; SQLite undoes just the
 // failed statement.

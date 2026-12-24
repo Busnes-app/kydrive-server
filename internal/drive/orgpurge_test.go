@@ -493,6 +493,48 @@ INSERT INTO drive_files(id,workspace,parent,name,revision,name_hmac) SELECT 'bul
 	}
 }
 
+// While PostgreSQL refuses a step, as it can until a long transaction elsewhere ends, erasures and
+// purges try it ever more rarely, so they are not through their runs before it ends.
+func TestErasuresAndPurgesWaitOutARefusal(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("SQLite has one writer")
+	}
+	o, _, _, _, _ := eraseFixture(t)
+	for _, c := range []struct{ step, on string }{
+		{"erase", "DELETE ON users"}, {"workspace", "DELETE ON drive_workspaces"}, {"org", "UPDATE OF purged ON drive_orgs"},
+	} {
+		o.exec(t, `CREATE SEQUENCE runs_`+c.step)
+		o.exec(t, `CREATE TABLE ends_`+c.step+`(at TIMESTAMPTZ)`)
+		o.exec(t, `CREATE FUNCTION refuse_`+c.step+`() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN PERFORM nextval('runs_`+c.step+`');
+IF clock_timestamp()<(SELECT at FROM ends_`+c.step+`) THEN RAISE EXCEPTION 'x' USING ERRCODE='40001'; END IF; RETURN COALESCE(NEW,OLD); END$t$`)
+		o.exec(t, `CREATE TRIGGER refuse_`+c.step+` BEFORE `+c.on+` FOR EACH ROW EXECUTE FUNCTION refuse_`+c.step+`()`)
+	}
+	refused := func(step string, work func() error) {
+		o.exec(t, `ALTER SEQUENCE runs_`+step+` RESTART`)
+		o.exec(t, `INSERT INTO ends_`+step+` VALUES(clock_timestamp()+interval '2 s')`)
+		noErr(t, step, work())
+		// About 20; at the pace of a request it would be 100 and more.
+		if n := o.count(t, `SELECT last_value FROM runs_`+step); n < 5 || n > 45 {
+			t.Errorf("%s: tried %d times in two seconds", step, n)
+		}
+		o.exec(t, `DELETE FROM ends_`+step)
+	}
+	erase := func() error { _, err := o.d.EraseMembers(o.ctx); return err }
+	purge := func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }
+	refused("erase", erase)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+		t.Fatal("a1 is still here")
+	}
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
+	refused("workspace", purge)
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	refused("org", purge)
+	if o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id IN ('org-a','org-b') AND purged=1`) != 2 {
+		t.Fatal("not purged")
+	}
+}
+
 // One member whose erasure fails does not hold up the next: the error is returned, the next
 // erasure is done, and a later pass finishes the first.
 func TestFailingErasureDoesNotBlockTheNext(t *testing.T) {
