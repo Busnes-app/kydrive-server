@@ -24,7 +24,7 @@ Own drive schema and domain operations over the application's database and blob 
 - Client mtime (`drive_versions.mtime`, `Version.Mtime`) is optional metadata and never changes content. `Mtime` validates it (RFC 3339, from 1970 to one day ahead, else `ErrInvalid`) and normalizes to UTC; `Publish` and `StartUpload` call it, and an upload session stores it until `CompleteUpload` publishes. Reads go through `versionMtime`: `File.Mtime` (json `mtime`) falls back to the version's `created`. Only `Publish` callers set one; copies, restores, editor saves and guest uploads get their creation time. `mtime_test.go`.
 - Publish immutable, generated blob IDs before transactionally committing version metadata. Check expected revisions and quotas under the transaction. Do not derive disk paths from user filenames.
 - Every blob function takes an `objects.Store`: `WriteBlob`, `OpenBlob`, `RemoveBlobs`, `SweepOrphans`, `WriteThumb`/`ReadThumb`/`OpenThumb`, and the blob side of `CompleteUpload` and `TicketUpload`. Resumable-upload staging is an `objects.Tree`, one Sub per session (`AppendUpload`, `CompleteUpload`, `CancelUpload`, `ExpireUploads`, `TicketUpload`); its segments are objects named by their `drive_upload_segments.path`. Removal stays in the owning org (F12): workers spanning orgs return `[]OrgBlob` for `RemoveOrgBlobs`, upload drop and expiry remove staging through `objects.ScopeTree` with the session's org, and `SweepOrphans` and the staging residue sweep visit one namespace at a time (`objects.Each`/`EachTree`; `TestRemovalsStayInTheirOrg`). `UpgradeBlobs` and `SealLegacyBlobs` rewrite files in place, so they take the directory of an `objects.Local`.
-- `SweepOrphans` lists the store and removes `.upload-*` drafts (from a `Local` store only, since another backend keeps none) and canonical-UUID blobs that no `drive_versions` row names, only when older than its grace (the API passes 1h), so an upload between rename and commit is never touched; other names are left alone. `drive_versions.blob` is the only blob reference (`drive_blob_retire` lists unreferenced IDs awaiting removal).
+- `SweepOrphans` lists the store and removes `.upload-*` drafts (from a `Local` store only; `objects.Bucket.SweepSpool` does a bucket's) and canonical-UUID blobs that no `drive_versions` row names, only when older than its grace (the API passes 1h), so an upload between rename and commit is never touched; other names are left alone. `drive_versions.blob` is the only blob reference (`drive_blob_retire` lists unreferenced IDs awaiting removal).
 - Quota usage (`usedBytes`, and the org's `orgBytes` in multi mode) sums plaintext `drive_versions.size` per row, the same rows purge and retention delete; copies count per row though they share a blob, and sealing overhead is not counted. `drive_files_workspace` indexes it (`credentials_test.go` checks the plan).
 - SQLite is the initial supported drive database. Keep domain inputs independent of HTTP.
 - Whatever checks the administrator role (`admin`, `adminIn`, `staffTarget`) and then changes something calls `confirmed` after it, or `singleTenant` before: on a multi-tenant drive the stored role is only as fresh as the last sign-in or confirmation. `Grant` asks for a manager's own right first. `TestAdministratorChangesAskForConfirmation` finds a new one that does neither; one that only reads is listed there.
@@ -133,7 +133,7 @@ Own drive schema and domain operations over the application's database and blob 
     owners of the person's shared files (`waitsForHeir`), who are then passed over, and for a closed encrypted folder that names the
     person (`waitsForFolder`), which `leaveVaults` would delete. That day counts from `drive_orgs.resync_since`, since when KyIdentity can
     send the org's people: the restore, and anew at the first poll for over `OrgsPurgeAge` (`startResync`) or the org is served again
-    (`applyOrgs`). `PruneDevices` sets it to 0 for good 30 days after `restored_at`, so no wait goes on for ever. `UnreadAccounts` feeds the
+    (`applyOrgs`); it has not begun while the org is stopped after a restore (`resyncing`). `PruneDevices` sets it to 0 for good 30 days after `restored_at`, so no wait goes on for ever. `UnreadAccounts` feeds the
     alert after six hours. The table is empty, and both columns 0, on a database that was never restored
     (`TestDevicesWaitForTheAccountAfterARestore`, `TestErasureWaitsForAnUnreadHeir`,
     `TestTheDayForAnHeirStartsWhenTheyCanBeSent`, `TestErasureWaitsForAClosedFolder`).
@@ -294,6 +294,16 @@ Own drive schema and domain operations over the application's database and blob 
   statement or child. Purge and retention purge the subtree. `drive_vault_feed` keeps every
   statement and version manifest in commit order (`VaultFeed`) and is never pruned;
   `VaultTree` pages the snapshot.
+- Schema 64 (`vault_unplaced.go`): `drive_vault_unplaced` marks a file whose first version was
+  stored before its place in the tree, in that version's transaction; `create` removes the mark.
+  `PurgeUnplaced` (hourly) deletes such a file 30 days later. The days restart while the org is
+  stopped, its workspace is deleted or a restore is being checked, and an open upload keeps the
+  file. The mark stays as `purged`, and the ID then takes neither a place nor a version. A file
+  from before schema 64 has no mark and is never deleted (`TestUnplacedFilesAreCleanedUp`).
+- `VaultPurged` names the purged items. The trash age leaves no feed entry, so the page's trash,
+  read from the feed, asks for them.
+- `VaultWitnessLog` tells which witness logs a member may ask for: the vault's membership log, and
+  its feed logs (epochs 0 to `MaxFeedEpochs`) for a reader.
 - Schema 52 (`vault_feed.go`, rollback spec "the feed log"): each feed row keeps its epoch and
   link (`epoch`, `link_sequence`, `link_previous`), computed by `appendVaultFeed` with
   `vault.FeedLink` after the head of the last row (`vaultFeedHead`; epoch 0's anchor when

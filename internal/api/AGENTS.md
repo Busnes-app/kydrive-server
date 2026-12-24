@@ -108,7 +108,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   `GroupChanges` feed on the elected replica in multi mode. Read `docs/SUITE.md` before changing
   pagination, restore generation or staged membership. `suite_feed_test.go` and
   `cmd/server/suite_poll_test.go` cover the accepted HTTP contract and replica takeover.
-- `RunRetention` is a background loop (at start, then hourly): it applies retention with the drive-wide trash age (an unreadable setting turns the trash purge off for that pass and logs) and then `SweepOrphans` with a 1h grace on the blob root, `ExpireUploads` and `PruneChanges`; `RunBlobSealing` runs `drive.SealLegacyBlobs` and then `drive.UpgradeBlobs` (KYB1 to KYB2, `blobUpgradeRate`) the same way. `cmd/server` waits for all three before closing the store.
+- `RunRetention` is a background loop (at start, then hourly): it applies retention with the drive-wide trash age (an unreadable setting turns the trash purge off for that pass and logs) and then `SweepOrphans` with `drive.OrphanGrace` on the blob root, `SweepSpool` on a bucket's spool, `ExpireUploads` and `PruneChanges`; `RunBlobSealing` runs `drive.SealLegacyBlobs` and then `drive.UpgradeBlobs` (KYB1 to KYB2, `blobUpgradeRate`) the same way. `cmd/server` waits for all three before closing the store.
 - Uploads and templates go through `drive.WriteBlob` with the deployment key; downloads go through `drive.OpenBlob` and `http.ServeContent`, so Range requests decrypt only the chunks they touch. A blob that fails authentication is 503, never served. `GET /api/backup/status` carries `key_in_data_dir`.
 
 - `objects.go` selects S3 stores and staging trees by the org's immutable home; only `blobs/` selects the store that can hedge single PUTs. `TestHostedUploadSaveIsolation` holds both PUTs to check no metadata or usage changes until S3 succeeds, then checks one publish and a verified download. Configuration errors are fatal before the listener starts; legacy sealing/format upgrades run only on local single-tenant files. `orgStorage` is `drive.ObjectStorage` over the bucket: it hides with plain deletes (`Bucket.HidePrefix`, `HideKey`), never deleting a version (the hosted key may not), and lists with `Bucket.PrefixEmpty`. `openObjects` also sets `Bucket.SetJournal(writeJournal)`, which records each S3 publish with `drive.RecordPendingWrite` before it is sent and clears it with `ClearPendingWrite` once confirmed; a database error refuses or fails the publish. `drive.PurgeOrgs` hides again on every pass for purged orgs not yet dated, and dates one only after its write fence (`TestHostedOrgPurgeUnderHostedBucketPolicy`, SQLite and PostgreSQL, behind `s3test.HostedPolicy`). `purgeLifecycle` removes member-erasure blobs and staging only through `drive.HideErasureBlobs(blobRoot, stagingRoot)`, then runs `drive.ReconcileWrites`, on every pass. `RunRetention` calls `drive.RecordOrphanSweep` after each successful blob orphan sweep; an erasure is dated once both cover its write fence. `ServeHTTP` stamps each request's start for the multi-tenant write fence (`drive.Store.FenceWrites`, a no-op on single-tenant); `drive.ErrWriteTooLate` answers 408.
@@ -137,7 +137,9 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   the app origin as vault origin), `witness_key`, `origin`, `steward: false`.
   `GET`/`POST /api/vault-witness/{log}` (signed device, only with `KYDRIVE_VAULT_WITNESS_URL`)
   relays to `<witness>/v1/logs/{log}`: 64 lowercase hex, 1 MiB each way, 10 s, no redirects,
-  only Content-Type crosses (`TestVaultWitnessRelay`). With `KYDRIVE_VAULT_SEEN_WITNESS_URL`,
+  only Content-Type crosses (`TestVaultWitnessRelay`). The caller names the vault in `KyDrive-Vault`,
+  and only that vault's logs are passed on (`drive.VaultWitnessLog`), 404 for any other; the seen
+  route takes only logs of the caller's own key (`TestWitnessRelaysServeOnlyTheCallersLogs`). With `KYDRIVE_VAULT_SEEN_WITNESS_URL`,
   `GET`/`POST /api/vault-seen-witness/{log}` relays the same way to the seen-heads witness
   (`TestVaultSeenWitnessRelay`), and the config adds `seen_witness_key`; it always adds
   `deployment` and `notice_keys`, and `identity_origin` (the KyIdentity issuer's origin) whenever
@@ -217,7 +219,7 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   24 hours after its start.
   The single-request `PUT .../versions/{revision}` stays at 32 MiB for the staging browser.
   The same file serves member-signed deletions and their listing. `RunRetention` also runs
-  `ApplyVaultRetention`.
+  `ApplyVaultRetention` and `PurgeUnplaced`. `GET .../purged` names the purged items.
 - `vault_tree.go`: `POST /api/vaults/{id}/items/{item}` applies one signed tree statement,
   `GET .../feed` pages the change feed and `GET .../tree` the snapshot. The path's vault and
   item must match the statement's. A feed page is written an entry at a time, never held a second

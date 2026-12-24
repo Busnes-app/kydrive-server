@@ -192,6 +192,10 @@ cell at a validated restart immediately blocks its existing principals and expor
 peer resolves only through that org's `home_region`. Configure a bucket lifecycle rule to
 abort incomplete multipart uploads left by a killed process.
 
+A file larger than 64 MiB goes to the bucket in parts while it arrives, so an upload takes at most
+64 MiB in `<KY_DATA_DIR>/object-spool`. Drafts a killed process left there are removed hourly, once
+they are over two and a half hours old.
+
 Only a sealed blob of at most 64 MiB gets a hedged PUT. A primary still pending at the
 configured delay can start one second PUT, with the same key and sealed bytes. The first
 successful S3 response wins; the server cancels the other request before returning to
