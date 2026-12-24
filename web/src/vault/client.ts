@@ -154,7 +154,7 @@ export const FILE_CHANGED = 'The file on this computer was changed, moved or del
 export const CHECKING = 'This file may already be saved. Checking again…';
 export const MAYBE_SAVED = 'This file may already be saved, but the connection was lost before that could be checked. Retry checks first and never saves it twice.';
 // NOT_THERE: the answer said saved, and the checked history does not have it, as when a proxy answers by itself.
-const NOT_THERE = 'The server said this was saved, but it is not in the workspace. Try again.';
+const NOT_THERE = 'The server said this was saved, but the workspace does not have it. Try again.';
 const CHECK_AGAIN = [2_000, 5_000, 15_000];
 // unanswered tells a request or check that got no answer from one that was refused.
 const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRecorded || e instanceof Held || e instanceof HttpError && e.status >= 500;
@@ -1403,23 +1403,23 @@ export class VaultSession {
   }
 
   // change signs a tree statement on the verified head and posts it as a write with its intent
-  // (write); a stale head is re-read.
+  // (write); a stale head is re-read. No answer decides that it is saved, and a lost one not that it
+  // isn't: the check that ends the write does, by the very statement that was signed.
   async change(input: TreeChange, expect?: string): Promise<void> {
     const { vault } = this.need(expect);
     for (let attempt = 0; ; attempt++) {
-      let checkpoint: Checkpoint | undefined, op: unknown;
+      let checkpoint: Checkpoint | undefined, op: unknown, lost: unknown;
       // In one hold of the lock: another check must not run before this one's tree is asked.
       const r = await this.locked(vault, async () => {
-        const r = await this.write(vault, async members => {
+        const r = await this.write<Response | null>(vault, async members => {
           // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
           checkpoint = await members();
           op = this.b.call('treeChange', input);
           return { Op: op };
-        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }));
-        if (input.Action !== 'create') return r;
-        // The check that ends the write has passed: only what it found makes the answer a success or a refusal (landed).
-        if (this.all().some(i => i.id === input.Item)) return null;
+        }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; }));
+        if (this.b.call<boolean>('treeHoldsOp', op)) return null;
         this.settled();
+        if (!r) throw lost;
         if (r.ok) throw new TypeError(NOT_THERE);
         return r;
       });
