@@ -54,6 +54,7 @@ type Tree struct {
 	confirmed   bool                       // CheckFeed accepted the feed as it stands
 	last        string                     // the record digest of the entry at cursor
 	members     vault.Head                 // the membership head the first entry was verified at
+	log         []storedEntry              // every verified entry, for SealFeed
 }
 
 type feedPos struct {
@@ -250,9 +251,10 @@ func (t *Tree) purgeSubtree(id string) {
 	it.State = "purged"
 }
 
-// signer checks a document's scope and returns the signing key of a member who could edit at
-// the membership head it cites. Heads never go back along the feed.
-func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybridsig.PublicKey, string, error) {
+// treeSigner checks a document's scope and returns the signing key of a member who could edit at
+// the membership head it cites. Heads never go back along the feed. A stored document's signature
+// was verified before it was sealed (OpenFeed), so it gets no key.
+func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered, stored bool) (key *hybridsig.PublicKey, role string, err error) {
 	refused := errors.New("The vault feed entry's signer or head did not verify")
 	if b.active == nil {
 		return nil, "", errors.New("Open a verified vault first")
@@ -271,7 +273,9 @@ func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybrid
 	}
 	record := records[doc.Head.Sequence-1]
 	member, found := record.State.Member(doc.Signer)
-	key, err := hybridsig.ParsePublicKey(b.active.keys[member.Fingerprint].Signing)
+	if !stored {
+		key, err = hybridsig.ParsePublicKey(b.active.keys[member.Fingerprint].Signing)
+	}
 	if !found || member.Role == vault.Reader || record.Link().Hash() != doc.Head.Hash || record.State.Generation != doc.Generation || err != nil {
 		return nil, "", refused
 	}
@@ -284,6 +288,16 @@ func (b *Session) treeSigner(t *Tree, doc vault.Document, ordered bool) (*hybrid
 // stay applied. Each entry also extends the feed log (vault.FeedEntry.Next), which CheckFeed
 // compares with the device's pin and the witness.
 func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
+	read := make([]storedEntry, len(entries))
+	for i, e := range entries {
+		read[i].FeedEntry = e
+	}
+	return b.addFeed(t, read, false)
+}
+
+// addFeed is VerifyFeed. With stored the entries are ones this device verified and sealed
+// (OpenFeed): without signatures, each with its Record. Every other rule applies to them too.
+func (b *Session) addFeed(t *Tree, entries []storedEntry, stored bool) error {
 	if err := b.initFeed(t); err != nil {
 		return err
 	}
@@ -295,10 +309,14 @@ func (b *Session) VerifyFeed(t *Tree, entries []vault.FeedEntry) error {
 		if e.Seq <= t.cursor || !e.Valid() {
 			return errors.New("The vault feed is out of order")
 		}
-		if err := b.verifyEntry(t, e); err != nil {
+		if err := b.verifyEntry(t, e.FeedEntry, stored); err != nil {
 			return err
 		}
-		link, epoch := vault.FeedLink(membership, t.epoch, t.feed, e)
+		if !stored {
+			e.Record = e.FeedEntry.Record()
+		}
+		t.log = append(t.log, e.unsigned())
+		link, epoch := vault.FeedLinkOf(membership, t.epoch, t.feed, e.FeedEntry, e.Record)
 		if epoch != t.epoch {
 			t.closed[t.feed.Log] = [2]vault.Head{e.Restart.From, e.Restart.Lost}
 			for skip := t.epoch + 1; skip < epoch; skip++ {
@@ -374,11 +392,11 @@ func (b *Session) initFeed(t *Tree) error {
 	return nil
 }
 
-func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
+func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry, stored bool) error {
 	switch {
 	case e.Restart != nil:
 		r := *e.Restart
-		key, role, err := b.treeSigner(t, r.Document, true)
+		key, role, err := b.treeSigner(t, r.Document, true, false)
 		if err != nil {
 			return err
 		}
@@ -389,7 +407,7 @@ func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
 		t.membership = r.Head.Sequence
 	case e.Op != nil:
 		op := *e.Op
-		key, role, err := b.treeSigner(t, op.Document, op.Kind != "")
+		key, role, err := b.treeSigner(t, op.Document, op.Kind != "", stored)
 		if err != nil {
 			return err
 		}
@@ -400,7 +418,7 @@ func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
 		if op.Kind == "" {
 			// A version purged under S1, backfilled in its revision's place (schema 38). It
 			// stands for exactly the next revision and touches neither chain nor heads.
-			if op.Action != vault.Purge || op.Revision != t.latest[op.File]+1 || op.Verify(key) != nil {
+			if op.Action != vault.Purge || op.Revision != t.latest[op.File]+1 || !stored && op.Verify(key) != nil {
 				return errors.New("The vault feed holds an S1 statement out of place")
 			}
 			t.latest[op.File] = op.Revision
@@ -410,16 +428,20 @@ func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
 			t.purged[op.File][op.Revision] = true
 			return nil
 		}
-		if op.Verify(key) != nil || op.Sequence != t.head.Sequence+1 || op.Previous != t.head.Hash {
+		// A stored statement's own hash is not known, only what the next one says of it (OpenFeed).
+		if op.Sequence != t.head.Sequence+1 || !stored && (op.Verify(key) != nil || op.Previous != t.head.Hash) {
 			return errors.New("The vault tree statement did not verify or does not follow the tree head")
 		}
 		if err := t.apply(op, true); err != nil {
 			return err
 		}
-		t.head, t.membership = vault.TreeHead{Sequence: op.Sequence, Hash: op.Hash()}, op.Head.Sequence
+		t.head, t.membership = vault.TreeHead{Sequence: op.Sequence}, op.Head.Sequence
+		if !stored {
+			t.head.Hash = op.Hash()
+		}
 	default:
 		r := *e.Revision
-		key, _, err := b.treeSigner(t, r.Document, true)
+		key, _, err := b.treeSigner(t, r.Document, true, stored)
 		if err != nil {
 			return err
 		}
@@ -429,7 +451,7 @@ func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
 			live, _, ok := t.pathLive(it.Parent, r.File)
 			bad = !ok || !live || it.Kind != vault.FileItem || it.State != "live"
 		}
-		if bad || r.Verify(key) != nil || r.Number != t.latest[r.File]+1 {
+		if bad || !stored && r.Verify(key) != nil || r.Number != t.latest[r.File]+1 {
 			return errors.New("The vault version did not verify or is out of sequence")
 		}
 		t.latest[r.File] = r.Number
@@ -446,6 +468,7 @@ func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry) error {
 // CheckSnapshot compares a whole snapshot (every page, at one tree head) with the verified
 // tree. A snapshot may lack a trashed item and anything under a trashed folder, which the
 // server's trash age may have purged; it may lack nothing else, and may differ in nothing.
+// A tree from OpenFeed holds no signatures, so it matches no snapshot: read the feed for one.
 func (t *Tree) CheckSnapshot(items []vault.TreeItem, head vault.TreeHead) error {
 	refused := errors.New("The vault snapshot differs from the verified tree")
 	if head != t.head {

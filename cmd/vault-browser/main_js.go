@@ -735,12 +735,13 @@ func main() {
 	select {}
 }
 
-// register installs the two JavaScript entry points.
+// register installs the JavaScript entry points.
 func register(b *browser) {
 	js.Global().Set("kyDriveVault", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return envelope(b.invoke(args[0].String(), json.RawMessage(args[1].String())))
 	}))
 	registerAsync(b)
+	registerStored(b)
 	// kyDriveVaultBytes(action, handle, Uint8Array) carries stream bytes without JSON:
 	// sealWrite and linkSealWrite return ciphertext, openWrite and linkOpenWrite plaintext,
 	// as {bytes} or {error}.

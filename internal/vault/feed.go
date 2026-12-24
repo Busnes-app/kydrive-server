@@ -144,9 +144,14 @@ func (e FeedEntry) Valid() bool {
 // FeedLink is the link e adds to a feed whose head is head in epoch epoch, with the epoch it
 // lands in: a restart is link 2 of its epoch's log, anything else extends head.
 func FeedLink(membership string, epoch int64, head Head, e FeedEntry) (Link, int64) {
+	return FeedLinkOf(membership, epoch, head, e, e.Record())
+}
+
+// FeedLinkOf is FeedLink for an entry whose Record the caller has.
+func FeedLinkOf(membership string, epoch int64, head Head, e FeedEntry, record string) (Link, int64) {
 	if e.Restart != nil {
 		epoch = e.Restart.Epoch
 		head = FeedGenesis(membership, epoch)
 	}
-	return Link{Sequence: head.Sequence + 1, Previous: head.Hash, Record: e.Record()}, epoch
+	return Link{Sequence: head.Sequence + 1, Previous: head.Hash, Record: record}, epoch
 }

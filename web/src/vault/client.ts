@@ -3,6 +3,7 @@ import { fromBase64, jsonHeader, loadBridge, toBase64 } from './bridge';
 import type { Bridge, Transport } from './bridge';
 import type { Wrap } from './keyring';
 import { SeenRecord } from './seen';
+import { forget, forgetAll, store, stored } from './stored';
 import type { SeenPin, SeenToken } from './seen';
 
 // The browser's vault client: every vault request is signed by the browser's linked device key
@@ -104,6 +105,7 @@ export const archiveName = (user: string, at: number) => `kydrive-vault-archive:
 // Run is one run of the device: asked collects the requests that may be going when it answers, so
 // check can stop them (stop) and wait for them. early asks for several things before it does.
 type Run = { asked: Promise<unknown>[]; stop: AbortSignal; early: boolean };
+const REMEMBER_MS = 500; // after a check passed: the files are on the screen by then
 const FEED_PART = 64; // entries the device verifies before the page takes a turn, some 30 ms
 // turn lets the page receive data and answer the user between two parts.
 const turn = () => new Promise<void>(done => { const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); done(); }; port2.postMessage(0); });
@@ -295,6 +297,12 @@ export class VaultSession {
   // membersAt is when the last check asked the witness for the members' checkpoint.
   private membersAt = 0;
   private failure: unknown = null;
+  // remembered is how far the history this browser stored of one vault goes, readWhole that the
+  // feed was read from its start since; locks counts the times the session was locked.
+  private remembered: { vault: string; after: number } | null = null;
+  private readWhole = false;
+  private remembering = false;
+  private locks = 0;
   private offered: Notice | null = null;
   // acked: the covering restarts (hashes) the user chose to open in a row of prompts, for one
   // vault; posted: the restart this manager just posted, which opens without asking only if the
@@ -375,6 +383,7 @@ export class VaultSession {
   private wipeLocal() {
     wipedAccounts.add(this.user);
     this.lock();
+    void forgetAll();
     const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName, generationName].map(name => name(this.user));
     const prefixes = [headName(this.user, ''), feedName(this.user, ''), reducedName(this.user, ''), archiveName(this.user, 0).replace(/0$/, ''), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
     for (let i = localStorage.length - 1; i >= 0; i--) {
@@ -784,7 +793,41 @@ export class VaultSession {
   }
 
   // lock forgets the account, its keys and the open vault on this page (sign-out).
-  lock() { this.b.call('lock'); this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; }
+  lock() { this.locks++; this.b.call('lock'); this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; }
+
+  // recall gives the WebAssembly the history this browser stored of the open vault, for the next
+  // check to continue. One it can't use is dropped, and that check reads all of the feed.
+  private async recall(vault: string) {
+    const bytes = await stored(this.user, vault);
+    this.remembered = null;
+    if (!bytes || this.active?.vault !== vault) return;
+    try {
+      this.b.history(vault, this.deviceId(), bytes);
+      this.remembered = { vault, after: this.b.call<FeedFrom>('treeKept').after };
+    } catch { await forget(this.user, vault); }
+  }
+
+  // remember stores the history a passed check verified, once the page has shown its files, unless
+  // the one stored lacks little of it: what it lacks is read and verified at the next opening.
+  private remember(vault: string) {
+    const lacking = () => {
+      const kept = this.active?.vault === vault ? this.b.call<FeedFrom | null>('treeKept') : null;
+      const had = this.remembered?.vault === vault && !this.readWhole ? this.remembered.after : -Infinity;
+      return kept && kept.after - had >= Math.max(64, kept.after / 16) ? kept.after : null;
+    };
+    if (this.remembering || lacking() === null) return;
+    this.remembering = true;
+    setTimeout(() => {
+      this.remembering = false;
+      const after = lacking(), locks = this.locks;
+      if (after === null) return;
+      let bytes: Uint8Array;
+      try { bytes = this.b.history(vault, this.deviceId(), null); } catch { return; } // a check is running: the next one stores it
+      this.remembered = { vault, after };
+      this.readWhole = false;
+      void store(this.user, vault, bytes, () => this.locks === locks);
+    }, REMEMBER_MS);
+  }
 
   // isSaving is true while a write or an upload is under way: leaving the page then could lose it
   // (an upload whose item is not yet placed), so EncryptedDrive asks before the page unloads.
@@ -1029,6 +1072,7 @@ export class VaultSession {
 
   // restored reads the whole feed, of which an answer before may have said that it was restored.
   private async restored(vault: string, said: Pending | null, run?: Run) {
+    this.readWhole = true;
     const rest = this.wholeFeed(vault, said, run);
     return { entries: (await rest.next()).value ?? [], whole: true, rest };
   }
@@ -1095,6 +1139,11 @@ export class VaultSession {
       this.verified = this.checked = vault;
     } catch (e) {
       if (this.active?.vault === vault) this.uncheck(vault);
+      // Whatever a refused feed was compared with, the next check starts from nothing stored.
+      if (e instanceof VaultRefused && !(e instanceof NotRecorded) || e instanceof FeedRolledBack || e instanceof AckRequired) {
+        this.remembered = null;
+        await forget(this.user, vault);
+      }
       throw e;
     }
   }
@@ -1105,6 +1154,7 @@ export class VaultSession {
     const mark = reducedName(this.user, vault), first = localStorage.getItem(feedName(this.user, vault)) === null;
     if (first && localStorage.getItem(mark) === null) localStorage.setItem(mark, 'first');
     let ordered = false, moved = 0;
+    if (this.b.call('treeKept') === null) await this.recall(vault);
     for (let attempt = 0; ; attempt++) {
       this.uncheck(vault);
       this.checkpoints.clear();
@@ -1152,6 +1202,7 @@ export class VaultSession {
       if (r.code !== 'ack_required') this.acked = null;
       await this.settle(vault, r, seen.full, seen.signInAgain);
       this.markReduced(vault, r, first);
+      this.remember(vault);
       return;
     }
   }
@@ -1552,4 +1603,5 @@ export async function lockVaultSession(): Promise<void> {
   const current = shared;
   shared = undefined;
   if (current) await current.session.then(s => s.lock(), () => {});
+  await forgetAll();
 }

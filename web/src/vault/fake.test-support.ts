@@ -106,6 +106,19 @@ export class FakeVault {
       }
       return xor(data);
     },
+    // As the adapter: it seals the feed its last check left, and opens one of this vault, browser
+    // and member list.
+    history: (vault, device, sealed) => {
+      if (sealed === null) {
+        if (!this.kept || this.locked) throw new Error('The stored vault history cannot be used');
+        return xor(new TextEncoder().encode(JSON.stringify({ device, ...this.kept })));
+      }
+      let kept: { device?: string; vault?: string; sequence?: number; entries: FeedEntry[] };
+      try { kept = JSON.parse(new TextDecoder().decode(xor(sealed))) as typeof kept; } catch { kept = { entries: [] }; }
+      if (kept.device !== device || kept.vault !== vault || kept.sequence !== this.active?.sequence) throw new Error('The stored vault history cannot be used');
+      this.kept = { vault, sequence: kept.sequence, entries: kept.entries };
+      return new Uint8Array();
+    },
   };
 
   // As the adapter: a pinned head the history no longer reaches is a rollback, and no pin must be
