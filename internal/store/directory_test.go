@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func TestApplyDirectoryUserRefusesBadInputAndLocalAccounts(t *testing.T) {
 	if err := st.Users().CreateUser(ctx, &store.User{ID: "local", Username: "Admin", Role: "admin", Status: "active", SSOProvider: "local"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"", "has space", "tab\t", "ünïcode", string(make([]byte, 129))} {
+	for _, name := range []string{"", "has space", "tab\t", "ünïcode", strings.Repeat("a", 255)} {
 		if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "scim", Username: name, Active: true}); !errors.Is(err, store.ErrInvalidUsername) {
 			t.Fatalf("username %q: %v", name, err)
 		}
@@ -63,6 +64,40 @@ func TestApplyDirectoryUserRefusesBadInputAndLocalAccounts(t *testing.T) {
 	}
 	if u, err := st.Users().GetUserByID(ctx, "local"); err != nil || u.Status != "active" {
 		t.Fatal("local account changed", u, err)
+	}
+}
+
+// A username can be a mail address, which has up to 254 characters.
+func TestApplyDirectoryUserTakesTheLongestAddress(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	name := func(first string) string {
+		n := strings.Repeat(first, 64) + "@" + strings.Repeat(strings.Repeat("d", 50)+".", 3) + "example"
+		return n + strings.Repeat("s", 254-len(n))
+	}
+	for _, id := range []string{"scim", "kysignon"} {
+		made, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: id, Subject: "s-" + id, Username: name(id[:1]), Email: name(id[:1]), Active: true})
+		if err != nil || made.Username != name(id[:1]) {
+			t.Fatalf("%s: create: %+v %v", id, made, err)
+		}
+		renamed := strings.ToUpper(name("r"))[:254-len(id)] + id
+		if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: made.ID, Username: renamed, Active: true}); err != nil {
+			t.Fatalf("%s: rename: %v", id, err)
+		}
+		if u, err := st.Users().GetUserByUsername(ctx, renamed); err != nil || u.ID != made.ID || u.Username != renamed {
+			t.Fatalf("%s: read: %+v %v", id, u, err)
+		}
+		if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: made.ID, Username: renamed + "x", Active: true}); !errors.Is(err, store.ErrInvalidUsername) {
+			t.Fatalf("%s: 255 characters: %v", id, err)
+		}
+		// The deleted account keeps it as its display name, and somebody new can have it.
+		if err := st.Users().DeleteDirectoryUser(ctx, made.ID, 0, time.Time{}); err != nil {
+			t.Fatalf("%s: delete: %v", id, err)
+		}
+		if next, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: id, Subject: "n-" + id, Username: renamed, Active: true}); err != nil || next.ID == made.ID {
+			t.Fatalf("%s: the name again: %+v %v", id, next, err)
+		}
 	}
 }
 
