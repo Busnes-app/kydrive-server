@@ -1,0 +1,125 @@
+package drive_test
+
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
+)
+
+// A restore lost keys, and their replacements, of members who were erased since. Nobody could open the
+// folder for the first time any more, until a member whose device still holds them gives them back.
+func TestLostKeysOfGoneMembersComeBack(t *testing.T) {
+	t.Parallel()
+	p := newVaultPeople(t, "m_1", "m_2", "m_3", "m_4", "m_5")
+	founder := p.pin("m_1")
+	id := p.create(t, "m_1", [2]string{"m_2", vault.Editor}, [2]string{"m_3", vault.Reader}, [2]string{"m_4", vault.Reader})
+	first := vault.Key(p.id["m_3"].PublicKey())
+	replaced := p.replaceKey(t, "m_3")
+	r, err := recoveryMust(p.open("m_1", id, p.id["m_1"], founder)).Rekey(vaultclient.MemberPin{User: "m_3", Fingerprint: replaced.PublicKey().Fingerprint()}, replaced.PublicKey(), nil)
+	p.commit(t, "m_1", r, err)
+	chain, _, err := p.d.VaultRecoveryHistory(p.ctx, "m_2", "m_3", first.Fingerprint(), 0)
+	noErr(t, "chain", err)
+	if len(chain) != 2 {
+		t.Fatalf("%d records", len(chain))
+	}
+	m3 := drive.GivenKey{User: "m_3", Key: vault.Key(replaced.PublicKey()), Chain: chain}
+	m4 := drive.GivenKey{User: "m_4", Key: vault.Key(p.id["m_4"].PublicKey())}
+	give := func(keys ...drive.GivenKey) {
+		t.Helper()
+		noErr(t, "give", p.d.GiveVaultKeys(p.ctx, "m_2", id, keys))
+	}
+	opens := func(want bool, when string) {
+		t.Helper()
+		if _, err := p.open("m_2", id, p.id["m_2"], founder); (err == nil) != want {
+			t.Fatalf("%s: %v, want it to open: %v", when, err, want)
+		}
+	}
+	lose := func(user string) { p.exec(t, `DELETE FROM drive_vault_user_keys WHERE user_id=?`, user) }
+
+	// With an account they enroll it again themselves.
+	lose("m_4")
+	give(m4)
+	if p.keys(t, "m_4") != 0 {
+		t.Fatal("the key of somebody with an account was stored")
+	}
+	noErr(t, "enroll", p.d.EnrollVaultKey(p.ctx, "m_4", drive.VaultKey(m4.Key)))
+
+	p.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-m_3',?,1),('sub-m_4',?,2)`, p.org, p.org)
+	_, err = p.d.EraseMembers(p.ctx)
+	noErr(t, "erase", err)
+	opens(true, "before")
+
+	old := string(recoveryMust(json.Marshal(first)))
+	for name, sql := range map[string][]string{
+		"both keys":                  {`DELETE FROM drive_vault_user_keys WHERE user_id IN ('m_3','m_4')`},
+		"the replacement":            {`DELETE FROM drive_vault_recovery WHERE user_id='m_3' AND sequence=2`, `UPDATE drive_vault_user_keys SET body='` + old + `' WHERE user_id='m_3'`},
+		"the whole chain":            {`DELETE FROM drive_vault_recovery WHERE user_id='m_3'`, `UPDATE drive_vault_user_keys SET body='` + old + `' WHERE user_id='m_3'`},
+		"what was before":            {`DELETE FROM drive_vault_recovery WHERE user_id='m_3' AND sequence=1`},
+		"the chain, but not the key": {`DELETE FROM drive_vault_recovery WHERE user_id='m_3'`},
+	} {
+		for _, q := range sql {
+			p.exec(t, q)
+		}
+		opens(false, name)
+		give(m3, m4)
+		opens(true, name)
+		if n := p.count(t, `SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='m_3' AND recovery_copy IS NULL AND keyring_envelope=''`); n != 2 {
+			t.Fatalf("%s: %d records without a copy, want 2", name, n)
+		}
+	}
+	events := `SELECT COUNT(*) FROM drive_events WHERE action='vault.keys_given'`
+	n := p.count(t, events)
+	give(m3, m4)
+	if p.count(t, events) != n {
+		t.Fatal("keys that are here were stored again")
+	}
+
+	// Only what the folder's history names, or a signed chain leads to from there.
+	lose("m_3")
+	lose("m_4")
+	other := vault.Key(p.id["m_5"].PublicKey())
+	forged := append([]vault.RecoveryRecord{}, chain...)
+	forged[1].Key = other
+	for name, g := range map[string]drive.GivenKey{
+		"another key":                {User: "m_4", Key: other},
+		"somebody else's key":        {User: "m_4", Key: first},
+		"never a member":             {User: "m_9", Key: other},
+		"a chain to another key":     {User: "m_3", Key: other, Chain: chain},
+		"a forged chain":             {User: "m_3", Key: other, Chain: forged},
+		"a chain with a gap":         {User: "m_3", Key: m3.Key, Chain: []vault.RecoveryRecord{chain[0], chain[0], chain[1]}},
+		"somebody else's chain":      {User: "m_4", Key: m3.Key, Chain: chain},
+		"no key":                     {User: "m_4"},
+		"a chain nothing here names": {User: "m_5", Key: m3.Key, Chain: chain},
+	} {
+		give(g)
+		if p.keys(t, "m_3")+p.keys(t, "m_4")+p.keys(t, "m_9") != 0 {
+			t.Fatalf("%s was stored", name)
+		}
+	}
+	for name, c := range map[string]struct {
+		user string
+		keys []drive.GivenKey
+		want error
+	}{
+		"not a member": {"m_5", []drive.GivenKey{m4}, vault.ErrMissing},
+		"nothing":      {"m_2", nil, vault.ErrInvalid},
+		"too many":     {"m_2", make([]drive.GivenKey, drive.MaxGivenKeys+1), vault.ErrInvalid},
+	} {
+		if err := p.d.GiveVaultKeys(p.ctx, c.user, id, c.keys); !errors.Is(err, c.want) {
+			t.Fatalf("%s: %v, want %v", name, err, c.want)
+		}
+	}
+	// A folder that waits for its history can't say whose a key is.
+	p.exec(t, `UPDATE drive_vaults SET restored=? WHERE id=?`, time.Now().UnixMilli(), id)
+	if err := p.d.GiveVaultKeys(p.ctx, "m_2", id, []drive.GivenKey{m4}); !errors.Is(err, vault.ErrRestored) {
+		t.Fatalf("a restored folder: %v", err)
+	}
+	p.exec(t, `UPDATE drive_vaults SET restored=0 WHERE id=?`, id)
+	give(m3, m4)
+	opens(true, "at last")
+}

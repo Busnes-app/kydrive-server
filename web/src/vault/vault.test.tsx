@@ -1142,15 +1142,16 @@ describe('vault client', () => {
   };
   // changedAfterBackup: u9 joined after the backup, this browser opened the workspace since, and
   // the server was restored: it lost that record and u9's key. The witness lost nothing.
+  const nine = { recipient: 'age1pqu9', signing: 'dTk=' };
   async function changedAfterBackup(seen = true, reopen = config) {
     await readyVault();
     const vault = [...fake.records.keys()][0], { kept, store } = memory();
     const s = new VaultSession('u1', config, fake.bridge, location.origin, store);
     await s.open(vault);
     const before = fake.records.get(vault)!, last = before.at(-1)!;
-    const added = { vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } };
+    const added = { vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: await fingerprint(nine), role: 'reader' }] } };
     fake.records.set(vault, [...before, added]);
-    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    fake.keys.set('u9', nine);
     if (seen) await s.open(vault);
     await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: added.sequence } }]) });
     fake.records.set(vault, before);
@@ -1180,6 +1181,48 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  // u9 is gone now, so only a browser that opened the workspace before can say which key was theirs.
+  it('gives a restored server the public keys it lost, so that others can open the workspace', async () => {
+    const { s, vault } = await changedAfterBackup();
+    fake.gone = ['u9'];
+    await s.open(vault);
+    expect(fake.givenKeys.flatMap(g => g.keys.map(k => k.user))).toEqual(['u1', 'u9']); // the server takes u9's alone
+    await new VaultSession('u1', config, fake.bridge, location.origin, memory().store).open(vault); // it never opened it before
+    await s.open(vault);
+    expect(fake.givenKeys).toHaveLength(1); // nothing is given twice
+    // The history is there, and the key went only later, or an answer was lost.
+    fake.keys.delete('u9');
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/keys') ? Response.json({ error: 'unavailable' }, { status: 503 }) : fake.fetch(input, init));
+    await s.open(vault); // it opens here all the same
+    vi.stubGlobal('fetch', fake.fetch);
+    await s.open(vault);
+    expect(fake.givenKeys.slice(1).map(g => g.keys.map(k => k.user))).toEqual([['u9']]);
+    expect(fake.keys.has('u9')).toBe(true);
+  });
+
+  it('keeps the key replacement that a restored server lost, and gives it back', async () => {
+    const { s, vault } = await changedAfterBackup();
+    await s.open(vault);
+    const recs = fake.records.get(vault)!, last = recs.at(-1)!;
+    const newer = { recipient: 'age1pqu9b', signing: 'dTli' }, chain = [{ sequence: 1, key: await fingerprint(nine) }, { sequence: 2, key: await fingerprint(newer) }];
+    fake.records.set(vault, [...recs, { ...last, sequence: last.sequence + 1, change: 'rekey', state: { members: last.state.members.map(m => m.user === 'u9' ? { ...m, fingerprint: chain[1].key } : m) } }]);
+    fake.keys.set('u9', newer); fake.recoveryChains.set('u9', chain);
+    s.acceptKey('u9', chain[1].key);
+    await s.open(vault);
+    // The server is back at the key from before, without the chain.
+    const given = fake.givenKeys.length;
+    fake.gone = ['u9'];
+    for (const lose of [() => { fake.recoveryChains.delete('u9'); }, () => { fake.keys.set('u9', nine); fake.recoveryChains.set('u9', chain.slice(0, 1)); }]) {
+      lose();
+      await s.open(vault);
+      expect(fake.givenKeys.at(-1)).toEqual({ keys: [{ user: 'u9', key: newer, chain }] });
+      expect(fake.keys.get('u9')).toEqual(newer);
+    }
+    expect(fake.givenKeys).toHaveLength(given + 2);
+    await s.open(vault);
+    expect(fake.givenKeys).toHaveLength(given + 2);
   });
 
   // The server answers the replay itself: this browser's clock is off, or it can't take it now.

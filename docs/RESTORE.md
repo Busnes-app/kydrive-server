@@ -59,6 +59,9 @@ Tell the people who use the drive:
   encryption passphrase and does it (KyIdentity accounts with a keyring: by itself). The browser
   keeps its key. If the key was made after the snapshot, the server gets the same one back, and
   the person saves a new recovery key.
+- If somebody made or replaced their key after the snapshot and their account was deleted since, a
+  browser that opened the workspace after that gives their public key back at its next opening.
+  Until then, nobody can open the workspace in a browser that never opened it before.
 - If a workspace's members changed after the snapshot, someone who opened the workspace after the
   last of those changes must open it once more, in the same browser. The web app keeps the list of
   members it saw (since the release that added this) and gives it back. Until then the workspace

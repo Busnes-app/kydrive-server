@@ -293,6 +293,14 @@ everybody else with 409, as only a manager's device can confirm or restart it.
   the vault, and the removal applies once the true log is installed. An empty replay clears
   the mark only when the staged tip is the witness's head. The normal commit's target-key
   checks do not apply.
+- A replay brings back records, not public keys. A living member's own device enrolls theirs again.
+  For somebody whose account is gone, `POST /api/vaults/{id}/keys` takes
+  `{"keys":[{"user","key","chain"}]}` (at most 64) from any member once the history is back:
+  `chain` holds the public recovery records from a key that the vault's records name to `key`, and is
+  left out when they name `key` itself. The server stores what it lacks, without a recovery copy, and
+  passes over everything else: keys of people with an account, keys the records don't name, and
+  chains that aren't signed or don't join what it has. The web app sends them after a replay, and
+  whenever it had to use a key it kept itself.
 - A checkpoint stamped with a witness restore newer than any the vault's own state recorded
   (`restored_ms`; KyDrive keeps the newest stamp each vault saw while not restored) means the
   witness may have lost heads together with KyDrive: its head cannot say which is newest. Then
