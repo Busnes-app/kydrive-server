@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
 import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
-import type { Kept } from './client';
+import type { Item, Kept } from './client';
 import { ClockWrong, toBase64, wrap } from './bridge';
 import type { Transport } from './bridge';
 import { SeenRecord } from './seen';
@@ -3231,7 +3231,7 @@ describe('an upload whose page closed before its file was placed', () => {
 
   // closed uploads Budget.xlsx and closes the page once a request matches step, before the server has
   // it or, with taken, after.
-  async function closed(s: VaultSession, vault: string, parent = '', step = /\/items\//, taken = false) {
+  async function closed(s: VaultSession, vault: string, parent = '', step = /\/items\//, taken = false, replace?: Item) {
     let gone = false;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method !== 'POST' || !step.test(String(input))) return fake.fetch(input, init);
@@ -3239,7 +3239,7 @@ describe('an upload whose page closed before its file was placed', () => {
       gone = true;
       return new Promise<Response>(() => {});
     });
-    void s.upload(vault, parent, new File(['private'], 'Budget.xlsx'), 'Budget.xlsx', () => {});
+    void s.upload(vault, parent, new File(['private'], 'Budget.xlsx'), 'Budget.xlsx', () => {}, replace);
     await vi.waitFor(() => expect(gone).toBe(true));
     vi.stubGlobal('fetch', fake.fetch);
     locks = new FakeLocks(); // the browser frees a closed page's locks
@@ -3274,7 +3274,9 @@ describe('an upload whose page closed before its file was placed', () => {
       await closed(s, vault, '', step, taken);
       expect(notes()).toHaveLength(1);
       const again = await reopened(vault), before = posts('/items/').length;
-      expect(await again.finishUploads()).toEqual([]);
+      const left = await again.finishUploads(); // the file is chosen again
+      expect(left.map(u => [u.name, u.again])).toEqual(files ? [] : [['Budget.xlsx', true]]);
+      left.forEach(u => again.forgetUpload(u));
       expect(again.list('')).toHaveLength(files);
       expect(posts('/items/').length - before).toBe(step.test('/complete') && taken ? 1 : 0);
       expect(notes()).toEqual([]);
@@ -3339,6 +3341,44 @@ describe('an upload whose page closed before its file was placed', () => {
     expect((await again.finishUploads()).map(u => u.name)).toEqual(['Budget.xlsx']);
     expect(again.list('')).toEqual([]);
     vi.stubGlobal('fetch', fake.fetch);
+    expect(await (await reopened(vault)).finishUploads()).toEqual([]);
+    expect(notes()).toEqual([]);
+  });
+
+  it('names the file to choose again when its bytes were not all sent, but not while another page sends it', async () => {
+    const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
+    let reached = () => {};
+    const sending = new Promise<void>(r => { reached = r; });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'PUT' || !String(input).startsWith('/api/vault-uploads/')) return fake.fetch(input, init);
+      reached();
+      return new Promise<Response>(() => {});
+    });
+    void s.upload(vault, parent, new File([new Uint8Array(300 << 10)], 'Budget.xlsx'), 'Budget.xlsx', () => {});
+    await sending;
+    expect(notes()).toHaveLength(1);
+    vi.stubGlobal('fetch', fake.fetch);
+    const other = await reopened(vault);
+    expect(await other.finishUploads()).toEqual([]);
+    expect(notes()).toHaveLength(1);
+    locks = new FakeLocks(); // the browser frees a closed page's locks
+    const again = await reopened(vault), before = posts('').length, [left, ...more] = await again.finishUploads();
+    expect([left, more]).toEqual([{ note: notes()[0], id: left.id, parent, name: 'Budget.xlsx', again: true }, []]);
+    expect(posts('').slice(before).filter(r => /\/(items|uploads)/.test(r.url))).toEqual([]);
+    again.forgetUpload(left);
+    expect(await again.finishUploads()).toEqual([]);
+  });
+
+  it('names a new version of a file that was not sent, and nothing once one was saved', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'Budget.xlsx'), 'Budget.xlsx', () => {});
+    expect(notes()).toEqual([]);
+    const [item] = s.list('');
+    await closed(s, vault, '', /\/complete$/, false, item);
+    const again = await reopened(vault);
+    expect((await again.finishUploads()).map(u => [u.id, u.name, u.again])).toEqual([[item.id, 'Budget.xlsx', true]]);
+    again.forgetUpload((await again.finishUploads())[0]);
+    await closed(again, vault, '', /\/complete$/, true, again.list('')[0]);
     expect(await (await reopened(vault)).finishUploads()).toEqual([]);
     expect(notes()).toEqual([]);
   });

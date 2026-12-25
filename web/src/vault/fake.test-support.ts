@@ -664,9 +664,11 @@ export class FakeVault {
 export class FakeLocks {
   private tails = new Map<string, Promise<unknown>>();
   asked: string[] = [];
-  request<T>(name: string, _options: unknown, callback: () => Promise<T>): Promise<T> {
+  private held = new Set<string>();
+  request<T>(name: string, options: unknown, callback: (lock: unknown) => Promise<T>): Promise<T> {
     this.asked.push(name);
-    const run = (this.tails.get(name) ?? Promise.resolve()).then(() => callback());
+    if ((options as LockOptions).ifAvailable && this.held.has(name)) return callback(null);
+    const run = (this.tails.get(name) ?? Promise.resolve()).then(async () => { this.held.add(name); try { return await callback({ name }); } finally { this.held.delete(name); } });
     this.tails.set(name, run.catch(() => {}));
     return run;
   }
