@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
@@ -58,12 +57,12 @@ func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user
 }
 
 func (s *Server) vaultWorkspaceMembers(w http.ResponseWriter, r *http.Request, user string) {
-	workspace, members, replayed, err := s.store.Drive().VaultWorkspaceMembers(r.Context(), user, r.PathValue("id"))
+	workspace, members, gone, replayed, err := s.store.Drive().VaultWorkspaceMembers(r.Context(), user, r.PathValue("id"))
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace, "members": members, "replayed": replayed})
+	s.writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace, "members": members, "gone": gone, "replayed": replayed})
 }
 
 const witnessLimit = 1 << 20
@@ -117,7 +116,8 @@ func (s *Server) vaultWitness(w http.ResponseWriter, r *http.Request, user strin
 const seenLogs = 4096
 
 // vaultSeenWitness relays the same way to the seen-heads witness, for the logs of the user's own
-// record only: each is named by the org, the account, its enrolled key and an index.
+// record only: each is named by the org, the account, a key of it (the record begins anew with a new
+// key, and the page still checks what came before) and an index.
 func (s *Server) vaultSeenWitness(w http.ResponseWriter, r *http.Request, user string) {
 	log := r.PathValue("log")
 	if !validLog(log) {
@@ -125,18 +125,20 @@ func (s *Server) vaultSeenWitness(w http.ResponseWriter, r *http.Request, user s
 		return
 	}
 	org, err := s.vaultOrg(r, user)
-	var key drive.VaultKey
+	var prints []string
 	if err == nil {
-		key, err = s.store.Drive().VaultUserKey(r.Context(), user, user)
+		prints, err = s.store.Drive().VaultKeyPrints(r.Context(), user)
 	}
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	for i := int64(0); i < seenLogs; i++ {
-		if vaultclient.SeenLog(org, user, key.Fingerprint(), i) == log {
-			s.relayWitness(w, r, s.config.Vault.SeenWitnessURL)
-			return
+	for _, print := range prints {
+		for i := int64(0); i < seenLogs; i++ {
+			if vaultclient.SeenLog(org, user, print, i) == log {
+				s.relayWitness(w, r, s.config.Vault.SeenWitnessURL)
+				return
+			}
 		}
 	}
 	s.vaultError(w, vault.ErrMissing)

@@ -47,16 +47,26 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, draft
 		return u, ErrQuota
 	}
 	err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		record, _, err := vaultDocumentScope(ctx, tx, user, r.Vault, true)
-		if err != nil {
-			return err
-		}
 		r := r
-		r.Org = record.Org
-		if err := vaultFeedOpen(ctx, tx, r.Org, r.Vault); err != nil {
-			return err
+		ready := func() error {
+			record, _, err := vaultDocumentScope(ctx, tx, user, r.Vault, true)
+			if err != nil {
+				return err
+			}
+			r.Org = record.Org
+			clause, args := s.deviceLiveClause(s.nowTime().UTC())
+			var one int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM drive_devices WHERE org_id=? AND id=? AND user_id=? AND export_only=0 AND `+clause, append([]any{r.Org, device, user}, args...)...).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+				return vault.ErrDenied
+			} else if err != nil {
+				return err
+			}
+			if err := vaultFeedOpen(ctx, tx, r.Org, r.Vault); err != nil {
+				return err
+			}
+			return vaultNumberReady(ctx, tx, r)
 		}
-		if err := vaultNumberReady(ctx, tx, r); err != nil {
+		if err := ready(); err != nil {
 			return err
 		}
 		if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, true); err != nil {
@@ -67,6 +77,10 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, draft
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kydrive vault uploads '||?,0))`, user); err != nil {
 				return err
 			}
+		}
+		// The locks can take a while to come, and access may have ended meanwhile.
+		if err := ready(); err != nil {
+			return err
 		}
 		var open int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_uploads WHERE owner=? AND expires>?`, user, time.Now().Unix()).Scan(&open); err != nil {

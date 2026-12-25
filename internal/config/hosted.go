@@ -17,7 +17,7 @@ var hostedIssuerHosts = []string{"id.krotri.app", "id.staging.krotri.app"}
 // multi-tenant maintenance commands and the restore path. The others act on a single-tenant
 // install, its local accounts or its directory, or make a capsule of every organization.
 var hostedCommands = []string{"healthcheck", "version", "accept-replica-config", "storage-seq", "missing-files",
-	"fence-restored-database", "restore", "restore-reset", "bulk-restore"}
+	"fence-restored-database", "release-file-clean-up", "restore", "restore-reset", "bulk-restore"}
 
 // hostedBulkRestoreEnv turns hosted bulk-restore on; it is off unless set to "on".
 const hostedBulkRestoreEnv = "KYDRIVE_HOSTED_BULK_RESTORE"

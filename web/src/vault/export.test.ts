@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { HttpError } from '../pages/drive/client';
 import { ClockWrong } from './bridge';
-import { DeviceWiped } from './client';
+import { AckRequired, DeviceWiped, PinChanged, SeenRefused, SignInAgain, VaultRefused } from './client';
 import type { Item, VaultSession } from './client';
 import { Stopped, Zip, crc32, doneStore, intoFolder, intoZips, listText, missing, plan, safeName, save, stillThere } from './export';
 import type { Done, Options, Place, Sink } from './export';
@@ -32,6 +32,10 @@ class Files {
   confirmReduced() { this.confirmed.push(this.current); }
   list(parent: string) { return this.tree[this.current].filter(i => i.parent === parent); }
   all() { return this.tree[this.current]; }
+  forgot: string[] = [];
+  forgetPin(kind: string, id: string) { this.forgot.push(`${kind} ${id}`); }
+  async recheck(v: string) { this.forgot.push(`record ${v}`); }
+  async acknowledge(ack: string) { this.forgot.push(`restart ${ack}`); this.current = this.opened.at(-1)!; }
   async reachable() { this.up(); }
   async read(v: string, item: Item, write: (p: Uint8Array) => Promise<void>) {
     if (v !== this.current) throw new Error('another workspace is open');
@@ -64,6 +68,14 @@ describe('names', () => {
     const out = safeName('😀'.repeat(100) + '.jpg', new Set());
     expect(out).toBe('😀'.repeat(59) + '.jpg');
   });
+
+  // What the cut leaves is judged like any name, and what is added still fits.
+  it.each([
+    ['a dot', 'a'.repeat(239) + '.' + 'b'.repeat(30), 'a'.repeat(239) + '_'],
+    ['a space', 'a'.repeat(239) + ' ' + 'b'.repeat(30), 'a'.repeat(239) + '_'],
+    ['.lnk', 'a'.repeat(236) + '.lnk' + 'b'.repeat(30), 'a'.repeat(235) + '.lnk_'],
+    ['.lnk as its own ending', 'a'.repeat(260) + '.lnk', 'a'.repeat(235) + '.lnk_'],
+  ])('cleans what a cut leaves: %s', (_what, name, want) => { expect(safeName(name, new Set())).toBe(want); });
 });
 
 describe('plan', () => {
@@ -107,7 +119,7 @@ describe('the encrypted folder this browser knows', () => {
     const p = await planned(f, places);
     f.expected = []; f.opened = []; f.refused = ['v2'];
     const r = await save(f.session, p, intoFolder(new FakeFolder().handle), options());
-    expect([f.expected, f.opened, r.saved, r.stopped]).toEqual([['w1 v1', 'w2 v2'], ['v1'], 1, 'not the one']);
+    expect([f.expected, f.opened, r.saved, r.stopped, r.closed]).toEqual([['w1 v1', 'w2 v2'], ['v1'], 1, '', [{ path: 'Team', reason: 'not the one' }]]);
   });
 });
 
@@ -131,7 +143,7 @@ describe('save into a folder', () => {
     expect(root.files()).toEqual({ 'My files/b.txt': 'content of b' });
     expect(r.problems).toEqual([{ path: 'My files/Trip/a.txt', reason: 'Its content is damaged or incomplete.' }]);
     expect(missing(r)).toBe(1);
-    f.content.set('a', async () => { throw new HttpError('Vault unavailable', 503); });
+    f.content.set('a', async () => { throw new HttpError('Vault unavailable', 503, 'content_missing'); });
     r = await save(f.session, p, intoFolder(new FakeFolder().handle), options());
     expect(r.problems[0].reason).toBe('The server could not send its content.');
     expect(r.saved).toBe(1);
@@ -169,6 +181,17 @@ describe('save into a folder', () => {
     expect(r.problems).toEqual([{ path: 'My files/b.txt', reason: 'It was deleted during the download.' }]);
   });
 
+  it('leaves out a file that grew past the limit since it was listed', async () => {
+    const f = two(), zips: Blob[] = [], p = await planned(f, MINE, 1000);
+    p.files = p.files.map(x => ({ ...x, item: { ...x.item } }));
+    f.content.set('a', async () => { throw new HttpError('Not found', 404); });
+    Object.assign(f.tree.v1[1], { latest: 2, size: 1001 });
+    const r = await save(f.session, p, intoZips(1e6, async z => { zips.push(z); }), options());
+    expect(r.problems).toEqual([{ path: 'My files/Trip/a.txt', reason: 'It is 1001 B, and this browser can save files up to 1000 B.' }]);
+    expect(f.reads).not.toContain('a@2');
+    expect(r.saved).toBe(1);
+  });
+
   it('waits out a server that does not answer and goes on, without losing the file', async () => {
     const f = two(), root = new FakeFolder(), waits: number[] = [], waiting: boolean[] = [];
     let down = false;
@@ -194,6 +217,69 @@ describe('save into a folder', () => {
     const never = await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options());
     expect(never.stopped).toContain('could not be reached for several minutes');
     expect(never.problems).toEqual([]);
+  });
+
+  it('waits for storage that is away as for a busy server, and stops when it stays away', async () => {
+    const f = two(), waits: number[] = [], wait = async (s: number) => { waits.push(s); };
+    let refused = 0;
+    f.content.set('a', async () => { if (refused++ < 5) throw new HttpError('Vault unavailable', 503); return [enc.encode('a at last')]; });
+    const r = await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options({ wait }));
+    expect(waits).toEqual([5, 15, 30, 60, 60]);
+    expect(r).toMatchObject({ saved: 2, problems: [], stopped: '' });
+    // Content that never comes, while the next file's does, is one file's problem.
+    f.content.set('a', async () => { throw new HttpError('Vault unavailable', 503); });
+    expect(await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options())).toMatchObject({ saved: 1, stopped: '', problems: [{ path: 'My files/Trip/a.txt', reason: 'The server could not send its content.' }] });
+    f.content.set('b', async () => { throw new HttpError('Bad gateway', 502); });
+    const away = await save(f.session, await planned(f), intoFolder(new FakeFolder().handle), options());
+    expect(away.stopped).toContain('could not read its storage');
+    expect(missing(away)).toBe(2);
+  });
+
+  it.each<[string, () => unknown, string]>([
+    ['was restored', () => new VaultRefused('closed after a restore'), 'closed after a restore'],
+    ['has no access any more', () => new HttpError('Vault access denied', 403), 'You no longer have access to this workspace.'],
+  ])('ends only the workspace that %s, at its first file', async (_name, error, reason) => {
+    const f = new Files({ v1: [file('a', 'a.txt'), file('b', 'b.txt')], v2: [file('c', 'c.txt')] }), root = new FakeFolder();
+    f.content.set('a', async () => { throw error(); });
+    const r = await save(f.session, await planned(f, [...MINE, { workspace: 'w2', vault: 'v2', name: 'Team' }]), intoFolder(root.handle), options());
+    expect(f.reads).toEqual(['a@1', 'c@1']);
+    expect(root.files()).toEqual({ 'Team/c.txt': 'content of c' });
+    expect(r).toMatchObject({ saved: 1, total: 3, stopped: '', problems: [], closed: [{ path: 'My files', reason }] });
+  });
+
+  it('stops at once when the sign-in\'s time at KyIdentity is over, also while it lists', async () => {
+    const f = two(), places = [...MINE, { workspace: 'w2', vault: 'v2', name: 'Team' }];
+    f.tree.v2 = [file('c', 'c.txt')];
+    const p = await planned(f, places);
+    f.opens = () => { if (f.opened.at(-1) === 'v2') throw new SignInAgain(); };
+    f.opened = [];
+    expect(await save(f.session, p, intoFolder(new FakeFolder().handle), options())).toMatchObject({ saved: 2, total: 3, signIn: true, stopped: expect.stringContaining('Your sign-in ended') });
+    f.opens = () => { throw new SignInAgain(); };
+    f.opened = [];
+    await expect(planned(f, places)).rejects.toMatchObject({ why: 'signin' });
+    expect(f.opened).toEqual(['v1']);
+  });
+
+  it('asks each question of a workspace once, and does what the answer says', async () => {
+    const f = two(), asks: unknown[] = [new PinChanged('changed', 'key', 'u2', 'fp2'), new SeenRefused('refused'), new AckRequired(undefined, 'h1')];
+    const from = (left: unknown[]) => { f.opens = () => { const e = left.shift(); if (e) throw e; }; };
+    const accepted: string[] = [];
+    for (const [i, ask] of ['key:u2:fp2', 'recheck', 'h1'].entries()) {
+      from(asks.slice(0, i + 1));
+      expect((await planned(f, [{ ...MINE[0], accepted: [...accepted] }])).closed).toEqual([expect.objectContaining({ vault: 'v1', ask })]);
+      accepted.push(ask);
+    }
+    f.forgot = [];
+    from(asks.slice());
+    expect((await planned(f, [{ ...MINE[0], accepted }])).files).toHaveLength(2);
+    expect(f.forgot).toEqual(['key u2', 'record v1', 'restart h1']);
+    // The same person's next key, a second refusal and a changed founder are asked about anew, or not at all.
+    for (const [e, ask] of [[new PinChanged('changed', 'key', 'u2', 'fp3'), 'key:u2:fp3'], [new PinChanged('changed', 'vault', 'v1', 'fp3'), undefined]] as const) {
+      from([e]);
+      expect((await planned(f, [{ ...MINE[0], accepted }])).closed[0].ask).toBe(ask);
+    }
+    from([new SeenRefused('refused'), new SeenRefused('refused')]);
+    expect((await planned(f, [{ ...MINE[0], accepted }])).closed).toHaveLength(1);
   });
 
   it('waits to open a workspace too, whether KyDrive or KyIdentity is busy', async () => {
@@ -228,7 +314,7 @@ describe('save into a folder', () => {
 
   it.each<[string, () => unknown, string]>([
     ['the server stays away', () => new TypeError('Failed to fetch'), 'could not be reached for several minutes'],
-    ['the sign-in ended', () => new HttpError('device_revoked', 401, '', '', '', false), 'Sign in again, then start the download again'],
+    ['the sign-in ended', () => new HttpError('device_revoked', 401, '', '', '', false), 'Your sign-in ended'],
     ['the browser was removed', () => new HttpError('device_wipe_pending', 401), 'This browser was removed'],
     ['the browser was wiped', () => new DeviceWiped(), 'This browser was removed'],
   ])('stops, and says why, when %s', async (_name, error, want) => {
@@ -295,6 +381,40 @@ describe('save into zip files', () => {
       { 'My files/3.txt': 'x'.repeat(400) }, { 'My files/4.txt': 'content of c' }]);
     expect(numbers).toEqual([1, 2, 3]);
     expect(r).toMatchObject({ saved: 4, stopped: '' });
+  });
+
+  it('gives what is ready before it stops, but nothing once this browser was removed', async () => {
+    for (const [error, given] of [[new TypeError('Failed to fetch'), 1], [new DeviceWiped(), 0]] as const) {
+      const f = new Files({ v1: [file('a', '1.txt'), file('b', '2.txt')] }), zips: Blob[] = [], done: Done = {};
+      f.content.set('b', async () => { throw error; });
+      f.up = () => { throw error; };
+      const r = await save(f.session, await planned(f), intoZips(1e6, async z => { zips.push(z); }), options({ done }));
+      expect(r.stopped).not.toBe('');
+      expect([zips.length, r.saved, Object.keys(done).length]).toEqual([given, given, given]);
+      if (given) expect(Object.keys(await entries(zips[0]))).toEqual(['My files/', 'My files/1.txt']);
+    }
+  });
+
+  it('gives no zip of nothing but folders after a stop, but one of a drive that has only folders', async () => {
+    const f = new Files({ v1: [folder('d', 'Trip'), file('a', 'a.txt', 'd')] }), zips: Blob[] = [], into = () => intoZips(1e6, async z => { zips.push(z); });
+    expect((await save(f.session, await planned(f), into(), options({ stopped: () => true }))).stopped).not.toBe('');
+    expect(zips).toEqual([]);
+    await save(new Files({ v1: [folder('d', 'Trip')] }).session, await planned(new Files({ v1: [folder('d', 'Trip')] })), into(), options());
+    expect(Object.keys(await entries(zips[0]))).toEqual(['My files/', 'My files/Trip/']);
+  });
+
+  it('gives a zip away before it loads a file that has no room in it', async () => {
+    const f = new Files({ v1: [file('a', '1.txt', '', { size: 200 }), file('b', '2.txt', '', { size: 200 })] }), order: string[] = [];
+    for (const id of ['a', 'b']) f.content.set(id, async () => { order.push('load ' + id); return [enc.encode('x'.repeat(200))]; });
+    await save(f.session, await planned(f), intoZips(450, async () => { order.push('zip'); }), options());
+    expect(order).toEqual(['load a', 'zip', 'load b', 'zip']);
+  });
+
+  it('takes 60,000 files and folders in one zip', async () => {
+    const zips: number[] = [], sink = intoZips(1e9, async z => { const b = await read(z); zips.push(new DataView(b.buffer).getUint16(b.length - 12, true)); });
+    for (let i = 0; i < 60001; i++) await sink.folder([String(i)]);
+    await sink.end();
+    expect(zips).toEqual([60000, 1]);
   });
 
   it('asks again when a workspace has nothing left to be compared with once it is saved', async () => {

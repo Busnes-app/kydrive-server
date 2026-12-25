@@ -185,7 +185,7 @@ func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
 	id := f.bound(t, f.ws, [2]string{"wed", vault.Reader}, [2]string{"wmgr", vault.Manager}, [2]string{"wout", vault.Editor})
 	list := func() string {
 		t.Helper()
-		_, members, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id)
+		_, members, _, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id)
 		noErr(t, "members", err)
 		out := ""
 		for _, m := range members {
@@ -206,6 +206,29 @@ func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
 	} {
 		if status(c.status); list() != c.want {
 			t.Fatalf("%s: %q, want %q", c.status, list(), c.want)
+		}
+	}
+}
+
+// TestWorkspaceMembersNamesTheErased: a member without an account is gone, and one whose
+// erasure is recorded, not a disabled one.
+func TestWorkspaceMembersNamesTheErased(t *testing.T) {
+	t.Parallel()
+	f := newBoundFixture(t)
+	id := f.bound(t, f.ws, [2]string{"wed", vault.Reader}, [2]string{"wmgr", vault.Manager}, [2]string{"wout", vault.Editor}, [2]string{"wrd", vault.Reader})
+	for _, q := range []string{`DELETE FROM users WHERE id='wout'`, `UPDATE users SET status='inactive' WHERE id='wed'`} {
+		if _, err := f.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range [][]string{{"wout"}, {"wout", "wrd"}} {
+		if _, _, gone, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id); err != nil || !slices.Equal(gone, want) {
+			t.Fatalf("gone: %v %v, want %v", gone, err, want)
+		}
+		for _, q := range []string{`UPDATE users SET sso_provider='kysignon',sso_subject='sub-wrd' WHERE id='wrd'`, `INSERT INTO drive_erasures(subject,org_id,revision) SELECT sso_subject,org_id,1 FROM users WHERE id='wrd' ON CONFLICT DO NOTHING`} {
+			if _, err := f.db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

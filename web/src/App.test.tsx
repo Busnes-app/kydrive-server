@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { brandLine, names } from './brand';
 import * as keyring from './vault/keyring';
+import { histories } from './vault/history';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 const admin = { id: 'admin-test', username: 'admin', display_name: 'Administrator', role: 'admin' };
@@ -71,12 +72,18 @@ it('keeps the session on a failed sign-out and resets the shell on success', asy
   expect((await screen.findByText(/Sign out failed, so you are still signed in/)).closest('[role="alert"]')).toBeTruthy();
   expect(screen.getAllByRole('button', { name: 'Sign out' })[0]).toBeTruthy();
 
+  // The settings here name no keyring; whoever signs out by hand still leaves no key and no list of saved files.
+  const forgot = vi.spyOn(histories, 'drop').mockResolvedValue(), cleared = vi.spyOn(keyring, 'clearKeyring').mockResolvedValue();
+  keyring.setKeyringScope(['https://id.example', 'org-a', 'sub-1', 'client-1']);
   const settingsReads = fetcher.mock.calls.filter(([u]) => String(u) === '/api/settings').length;
   fireEvent.click(screen.getAllByRole('button', { name: 'Sign out' })[0]);
   fireEvent.click(await screen.findByRole('button', { name: 'Fake sign in' }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'Server settings' }).getAttribute('aria-current')).toBeNull());
   expect(screen.queryByText(/Sign out failed/)).toBeNull();
   expect(fetcher.mock.calls.filter(([u]) => String(u) === '/api/settings').length).toBeGreaterThan(settingsReads);
+  expect(forgot).toHaveBeenCalledWith(admin.id, ['export-folder', 'export-zip']);
+  expect(cleared).toHaveBeenCalled();
+  keyring.setKeyringScope(null);
 });
 
 it('keeps the session when sign-out cannot reach the server', async () => {

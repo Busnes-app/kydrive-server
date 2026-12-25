@@ -626,7 +626,7 @@ func TestOrgPollRecordsTheFirstPayment(t *testing.T) {
 	now := time.Now().Unix()
 	apply := func(p drive.FirstPayments, rev int64, orgs ...suitedir.Org) {
 		t.Helper()
-		if _, err := o.d.ApplyOrgs(o.ctx, orgs, rev, p); err != nil {
+		if _, err := o.d.ApplyOrgs(o.ctx, orgs, rev, drive.OrgDates{Paid: p}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -646,7 +646,7 @@ func TestOrgPollRecordsTheFirstPayment(t *testing.T) {
 	if paid("org-a") == 0 {
 		t.Fatal("a list without the field took the payment back")
 	}
-	if _, err := o.d.ApplyOrgPage(o.ctx, []suitedir.Org{org("org-page", 1005)}, 1005, drive.FirstPayments{"org-page": now - 7}); err != nil || paid("org-page") != now-7 {
+	if _, err := o.d.ApplyOrgPage(o.ctx, []suitedir.Org{org("org-page", 1005)}, 1005, drive.OrgDates{Paid: drive.FirstPayments{"org-page": now - 7}}); err != nil || paid("org-page") != now-7 {
 		t.Fatalf("a page of a replay: %d %v", paid("org-page"), err)
 	}
 }
