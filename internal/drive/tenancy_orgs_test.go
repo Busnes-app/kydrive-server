@@ -57,6 +57,28 @@ func TestApplyOrgsMirrorsTheDirectory(t *testing.T) {
 	}
 }
 
+// KyIdentity's list says whether the people of a suspended org may take their data out, and takes
+// that back.
+func TestApplyOrgsMirrorsTheExport(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	if _, err := o.db.Exec(`INSERT INTO users(id,username,email,role,status,created_at,updated_at,org_id) VALUES('e1','e1','','user','active',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'org-a')`); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct {
+		status        string
+		export, admit bool
+	}{{"suspended", false, false}, {"suspended", true, true}, {"active", true, false}, {"suspended", true, true}, {"suspended", false, false}, {"deletion_scheduled", false, true}} {
+		rev := int64(10 + i)
+		if _, err := o.d.ApplyOrgs(o.ctx, []suitedir.Org{{ID: "org-a", Status: c.status, Revision: rev, Enabled: true, Export: suitedir.OptIn(c.export), Quotas: json.RawMessage(`{}`)}}, rev); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := o.d.ExportPrincipal(o.ctx, "e1"); err != nil || ok != c.admit {
+			t.Fatalf("step %d %+v: %v, %v", i+1, c, ok, err)
+		}
+	}
+}
+
 func TestSingleTenantHasNoOrgDirectory(t *testing.T) {
 	t.Parallel()
 	st, db := tenancyDB(t)

@@ -71,7 +71,7 @@ func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey
 func vaultPrincipal(ctx context.Context, q queryer, user string) (string, error) {
 	var org sql.NullString
 	var bar Bar
-	err := q.QueryRowContext(ctx, `SELECT (SELECT u.org_id FROM users u WHERE u.id=q.u AND `+activePrincipal("u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&org, &bar)
+	err := q.QueryRowContext(ctx, `SELECT (SELECT u.org_id FROM users u WHERE u.id=q.u AND `+memberSQL(ctx, "u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&org, &bar)
 	switch {
 	case err != nil:
 		return "", err

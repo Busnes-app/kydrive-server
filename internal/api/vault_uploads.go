@@ -12,7 +12,8 @@ import (
 
 // Resumable ciphertext versions (decision 11A) use the ordinary staging, chunk size and
 // KYDRIVE_MAX_FILE_SIZE. Each request is a signed linked-device request; a session answers
-// only the account and device that opened it.
+// only the account and device that opened it. Opening one names the version by number, size and
+// digest; its signed manifest comes with the completion.
 
 func vaultDeviceOf(r *http.Request) string {
 	device, _ := r.Context().Value(vaultDeviceContextKey{}).(string)
@@ -20,27 +21,26 @@ func vaultDeviceOf(r *http.Request) string {
 }
 
 func (s *Server) startVaultUpload(w http.ResponseWriter, r *http.Request, user string) {
-	var rev vault.Revision
-	var cp vault.Checkpoint
-	if decodeVaultHeader(r, vaultManifestHeader, &rev) != nil || decodeVaultHeader(r, vaultCheckpointHeader, &cp) != nil ||
-		rev.Vault != r.PathValue("id") || rev.File != r.PathValue("file") {
+	var in struct {
+		Number int64  `json:"number"`
+		Size   int64  `json:"size"`
+		Digest string `json:"digest"`
+	}
+	if vault.Decode(r.Body, &in) != nil {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
+	draft := vault.Revision{Document: vault.Document{Vault: r.PathValue("id"), File: r.PathValue("file")}, Number: in.Number, Size: in.Size, Digest: in.Digest}
 	var u drive.VaultUpload
 	err := drive.RetryPool(r.Context(), func() (err error) { // a new org's first report may still be on its way
-		u, err = s.store.Drive().StartVaultUpload(r.Context(), user, vaultDeviceOf(r), rev, cp, s.config.Vault.Witness, s.now, s.config.Drive.MaxFileSize)
+		u, err = s.store.Drive().StartVaultUpload(r.Context(), user, vaultDeviceOf(r), draft, s.config.Drive.MaxFileSize)
 		return err
 	})
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	status := http.StatusCreated
-	if u.Committed {
-		status = http.StatusOK
-	}
-	s.writeJSON(w, status, u)
+	s.writeJSON(w, http.StatusCreated, u)
 }
 
 func (s *Server) vaultUploadStatus(w http.ResponseWriter, r *http.Request, user string) {
@@ -81,18 +81,19 @@ func (s *Server) appendVaultUpload(w http.ResponseWriter, r *http.Request, user 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// completeVaultUpload needs a fresh witness checkpoint for the signed head: freshness is
-// checked when the version commits, not when the session opened.
+// completeVaultUpload needs the version signed for the feed's current head and a fresh witness
+// checkpoint for the members' head it names: both are checked when the version commits.
 func (s *Server) completeVaultUpload(w http.ResponseWriter, r *http.Request, user string) {
+	var rev vault.Revision
 	var cp vault.Checkpoint
 	in, err := vaultIntentOf(r)
-	if err != nil || decodeVaultHeader(r, vaultCheckpointHeader, &cp) != nil {
+	if err != nil || decodeVaultHeader(r, vaultManifestHeader, &rev) != nil || decodeVaultHeader(r, vaultCheckpointHeader, &cp) != nil {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
 	// Re-sealing can outlast KY_WRITE_TIMEOUT; the completion budget bounds the work.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-	if err := s.store.Drive().CompleteVaultUpload(r.Context(), s.stagingRoot(), s.blobRoot(), user, vaultDeviceOf(r), r.PathValue("sid"), in, cp, s.config.Vault.Witness, s.now); err != nil {
+	if err := s.store.Drive().CompleteVaultUpload(r.Context(), s.stagingRoot(), s.blobRoot(), user, vaultDeviceOf(r), r.PathValue("sid"), rev, in, cp, s.config.Vault.Witness, s.now); err != nil {
 		s.vaultError(w, completionErr(err))
 		return
 	}
@@ -118,6 +119,15 @@ func (s *Server) deleteVaultFile(w http.ResponseWriter, r *http.Request, user st
 		return
 	}
 	s.applyVaultOp(w, r, user, r.PathValue("file"), in.Deletion, in.Checkpoint)
+}
+
+func (s *Server) vaultPurged(w http.ResponseWriter, r *http.Request, user string) {
+	items, err := s.store.Drive().VaultPurged(r.Context(), user, r.PathValue("id"))
+	if err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) vaultDeletions(w http.ResponseWriter, r *http.Request, user string) {

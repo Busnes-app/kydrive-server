@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -30,12 +31,36 @@ func storageSeq(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(ctx, cfg.Database, cfg.Security.EncryptionKey)
+	st, err := openForSeq(ctx, cfg, *all, stdout)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 	return storageSeqOn(ctx, st, *org, *past, *all, stdout)
+}
+
+// openForSeq opens the database, for -all only once nobody else is connected to it and if its clock is
+// close to this computer's: the new numbers count from that, and one that is far ahead stays with KyIdentity.
+func openForSeq(ctx context.Context, cfg *config.Config, all bool, out io.Writer) (store.Store, error) {
+	if !all {
+		return store.Open(ctx, cfg.Database, cfg.Security.EncryptionKey)
+	}
+	app, err := nameOwnSessions()
+	if err != nil {
+		return nil, err
+	}
+	db, err := openReadOnly(cfg)
+	if err != nil {
+		return nil, err
+	}
+	ahead, err := drive.DatabaseSkew(ctx, db)
+	if err = errors.Join(err, ownSessionsNamed(ctx, db, app), db.Close()); err != nil {
+		return nil, err
+	}
+	if err := clocksApart(ahead, nil); err != nil {
+		return nil, err
+	}
+	return openAlone(ctx, cfg, app, out)
 }
 
 func storageSeqOn(ctx context.Context, st store.Store, org string, past int64, all bool, stdout io.Writer) error {

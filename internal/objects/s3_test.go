@@ -64,12 +64,12 @@ func TestS3ReadsAcrossWindows(t *testing.T) {
 	st, ctx := b.Store(prefix(t)), context.Background()
 	body := make([]byte, 9<<20+123)
 	rand.Read(body)
-	w, err := st.Create(ctx)
+	w, err := st.Create(ctx, "big")
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Write(body)
-	if err := w.Publish("big"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	o, err := st.Open(ctx, "big")
@@ -105,12 +105,12 @@ func TestS3PinsTheVersionOpenRead(t *testing.T) {
 	}
 	st, ctx := b.Store(prefix(t)), context.Background()
 	put := func(name string, body []byte) {
-		w, err := st.Create(ctx)
+		w, err := st.Create(ctx, name)
 		if err != nil {
 			t.Fatal(err)
 		}
 		w.Write(body)
-		if err := w.Publish(name); err != nil {
+		if err := w.Publish(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -158,9 +158,9 @@ func TestS3ErrorsNeverCarryTheSecret(t *testing.T) {
 	var errs []error
 	_, err = st.Open(ctx, "anything")
 	errs = append(errs, err)
-	w, _ := st.Create(ctx)
+	w, _ := st.Create(ctx, "anything")
 	io.WriteString(w, "x")
-	errs = append(errs, w.Publish("anything"), st.Remove(ctx, "anything"), st.List(ctx, func(string, time.Time) error { return nil }))
+	errs = append(errs, w.Publish(), st.Remove(ctx, "anything"), st.List(ctx, func(string, time.Time) error { return nil }))
 	for _, err := range errs {
 		if err == nil {
 			t.Fatal("a wrong secret was accepted")
@@ -214,13 +214,13 @@ func TestS3PublishHonoursCancellation(t *testing.T) {
 	}
 	st := b.Store(prefix(t))
 	ctx, cancel := context.WithCancel(context.Background())
-	w, err := st.Create(ctx)
+	w, err := st.Create(ctx, "cancelled")
 	if err != nil {
 		t.Fatal(err)
 	}
 	io.WriteString(w, "never published")
 	cancel()
-	if err := w.Publish("cancelled"); !errors.Is(err, context.Canceled) {
+	if err := w.Publish(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Publish after cancel: %v", err)
 	}
 	if _, err := st.Open(context.Background(), "cancelled"); !errors.Is(err, fs.ErrNotExist) {
@@ -236,12 +236,12 @@ func TestS3ReadsHonourCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := b.Store(prefix(t))
-	w, err := st.Create(context.Background())
+	w, err := st.Create(context.Background(), "o")
 	if err != nil {
 		t.Fatal(err)
 	}
 	io.WriteString(w, "body")
-	if err := w.Publish("o"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -290,14 +290,15 @@ func TestS3PublishesInParts(t *testing.T) {
 	data := make([]byte, 11<<20+123) // three parts, the last short
 	rand.Read(data)
 	put := func(ctx context.Context, name string) error {
-		w, err := st.Create(ctx)
+		w, err := st.Create(ctx, name)
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer w.Discard()
 		if _, err := w.Write(data); err != nil {
-			t.Fatal(err)
+			return err
 		}
-		return w.Publish(name)
+		return w.Publish()
 	}
 	if err := put(ctx, "cut"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled multipart upload: %v", err)
@@ -330,12 +331,12 @@ func TestS3RemovesNestedOrgNamespace(t *testing.T) {
 	ctx, p := context.Background(), prefix(t)
 	for _, kind := range []string{"blobs/", "search/", "staging/session/"} {
 		st := b.Store(p + "orgs/org-a/" + kind)
-		draft, err := st.Create(ctx)
+		draft, err := st.Create(ctx, "object")
 		if err != nil {
 			t.Fatal(err)
 		}
 		draft.Write([]byte("sealed"))
-		if err := draft.Publish("object"); err != nil {
+		if err := draft.Publish(); err != nil {
 			t.Fatal(err)
 		}
 	}

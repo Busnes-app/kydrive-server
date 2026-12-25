@@ -159,7 +159,7 @@ type pinStore struct {
 	versions map[string]string
 }
 
-func (p pinStore) Create(context.Context) (Draft, error)                     { return nil, fs.ErrPermission }
+func (p pinStore) Create(context.Context, string) (Draft, error)             { return nil, fs.ErrPermission }
 func (p pinStore) Remove(context.Context, ...string) error                   { return fs.ErrPermission }
 func (p pinStore) List(context.Context, func(string, time.Time) error) error { return fs.ErrPermission }
 func (p pinStore) Open(ctx context.Context, name string) (Object, error) {

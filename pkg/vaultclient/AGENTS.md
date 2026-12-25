@@ -20,6 +20,13 @@ and the WebAssembly adapter.
   `ConfirmHead` into a staging batch followed by an empty confirming batch), and refuses early
   when the caller is not a manager for every batch (at the checkpoint record when absent from an
   earlier batch, or at the batch end).
+- `ErrClock`: a checkpoint is right in everything but its time. `OldAnswer` keeps an old answer out of
+  it: one dated over a minute before the newest this Session accepted from any witness
+  (`Session.Witnessed`) is an ordinary refusal. Check witnesses through `Session.verifyCheckpoint`,
+  which does both, and return its `ErrClock` only after every refusal of your own (restart, replay,
+  open, reading a revision, opening an editor); after several checkpoints ask `OldAnswer` again. `Witnessed` never goes down: a new Session gets the date with `RaiseWitnessed`, and
+  `vaulttest.Reference` counts the seen-heads witness's too. The device's code for it is
+  `vaulttest.Clock`; like every refusal it opens nothing.
 - Callers own transport, enrollment, session serialization and durable key storage. Native
   clients keep secrets in the OS keystore. The standalone staging adapter keeps its fixture
   key storage local.
@@ -33,18 +40,24 @@ and the WebAssembly adapter.
 - `tree.go` keeps the encrypted tree. `VerifyFeed` applies feed entries to a `Tree` only when
   each statement chains to the verified tree head, is signed by an editor at a verified
   membership head that never goes back, and obeys the server's tree rules, and each file's
-  versions are contiguous. `CheckSnapshot` trusts a snapshot only against that tree.
+  versions are contiguous. An entry that names its place (`vault.FeedEntry.After`) is taken only
+  directly after that head, and after the first such entry none may lack it (`TestChangesHoldAtOnePlace`).
+  `CheckSnapshot` trusts a snapshot only against that tree.
   `SignTreeChange` seals names (AES-256-GCM under HKDF of the generation key) and tags them
   with the name-index key bound to the parent.
 - `stored.go`: the verified feed for a device to store across restarts (`SealFeed`, `OpenFeed`).
   Sealed with a key from the account's own identity, bound to the account, device, vault and
   `StoredRules`. It holds the members' head, the last entry's position and link, and every entry
   without its signature but with its `Record`, which covers the signature; restarts keep theirs.
+  Only a tree made `Storable` (`Reference.Store`, before its first entry) keeps what this takes, so
+  clients that store nothing pay nothing. `ErrStoredFeedSize`: over `MaxStoredFeed`, don't try again.
   `OpenFeed` applies every rule of `VerifyFeed` but the signatures (`addFeed`) and gives an
   unconfirmed tree: only `ContinueFeed` and `CheckFeed`, with the witness's current checkpoint,
   make it one to show, so an older stored feed only means more to read (`TestStoredFeedPutBack`).
   Raise `StoredRules` with every change to those rules or to how a signature is checked, a fixed
-  mistake above all; `TestStoredRulesVersion` fails when their sources change and it does not.
+  mistake above all. `TestStoredRulesVersion` fails when their sources change and it does not: those of
+  this package it names, `internal/vault` without the witness's, and what checking a signature and a
+  digest takes from modules and Go, as built for the browser. So it fails after such an update too.
 - `feed.go`: the feed log (rollback spec, "the feed log"). `VerifyFeed` links every entry into
   `vault.FeedLink`'s chain, one witness log per restart epoch, and unconfirms the tree.
   `CheckFeed` confirms it only when the feed holds the caller's `Pin` (or `FirstOpen`) and the
@@ -104,7 +117,13 @@ and the WebAssembly adapter.
   a restart only covers (the acknowledgement check, §5.2). `Tree.HoldsOp` tells whether the
   feed holds exactly one signed statement: a client reports a tree change as saved by that, never by
   the server's answer.
-- A write KyDrive refused before commit (a 409) is settled like any other intent: cancelled,
+- Changes signed today name their place, and `WriteIntent.Item` says so: such a write is never listed or
+  published. In the feed it publishes; it is `IntentDead` once the feed went on from its base without
+  it (every device computes that), and before that on the server's word. For that one case, a 409 or a lost
+  answer with the head unmoved, `Reference` keeps it aside (`State.Refused`, at most 16 for one head, damaged
+  means none): if it comes after all the feed stays open and `Result.Late` names the item. The list and the
+  evidence of older writes stay in force and gain nothing (`TestSettlePlacedIntent`, vaulttest `place/`).
+- A write from before that which KyDrive refused (a 409) is settled like any other intent: cancelled,
   listed and published as evidence. Neither the refusal nor a feed position another entry took
   proves it can never land, because a covering restart can free that position for a fresh
   device; the evidence refuses it at any position (vaulttest
@@ -161,8 +180,10 @@ and the WebAssembly adapter.
   change (`TestSeenResetOpVector`).
 - `stream.go` seals and opens revisions of any size in bounded memory. `BeginSeal` and
   `BeginOpen` apply the same checks as `SealRevision` and `ReadRevision` (they share
-  `revisionKey`); the sealer signs only if the document (head, generation, checkpoint age) is
-  unchanged at `End`, and the opener's `End` refuses unless the whole ciphertext's size and
+  `revisionKey`). Sealing signs nothing: `SignRevision` signs the manifest for the feed's head when it is
+  sent, and again after a conflict, over the same ciphertext. It refuses with `ErrRekeyed` when the vault has
+  another key by then (or, for a version from an editor, other members: seal again), and with
+  `ErrRevisionTaken` when the file has that version already or takes none. The opener's `End` refuses unless the whole ciphertext's size and
   SHA-256 equal the manifest. The opener runs age in a goroutine fed over channels, so it never
   waits on a JavaScript event.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
@@ -187,6 +208,9 @@ and the WebAssembly adapter.
   entry. `Run`/`Play` drive a `Device` (a new app start per step) over a `Transport`;
   `ServedTransport` plays KyIdentity's seen-heads PUT (If-Match, scripted 412s, lost responses,
   outages) and the seen-heads witness, which it signs for with the fixture's test key.
+  `Config.ReadOnly` (the page of an export-only sign-in) makes it refuse and show the same without
+  sending or pinning anything; writes stay held (`TestReadOnlyDevice` plays every open beside an
+  ordinary device).
   `Reference` is this package as a device over a `Storage` (`MemoryStorage`), with the browser
   key names: it stays closed whenever the record cannot be read fresh (no equal-pin exception,
   and no intent is reconciled), publishes before display (§4.4), saves a cancelled write to its

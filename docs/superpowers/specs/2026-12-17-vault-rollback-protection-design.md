@@ -31,6 +31,20 @@ This document does not redesign that work. It maps the launch item to the built 
 
 ## Changes since approval
 
+- **24 Dec, changes name their place:** every tree statement and file version now signs the hash of the feed
+  head it was made for (`after`), and is valid directly after that head and nowhere else. A write that didn't
+  get its place is therefore dead for every device without a record of it.
+  - It replaces, for these writes, §4.4's rule that a refused or lost write is put on the cancelled list and
+    published as evidence: once the verified feed went on from the intent's base without it, or KyDrive answered
+    `cancelled` or `expired`, the intent is deleted and nothing is recorded. The same content is signed again for
+    the next head.
+  - While the feed's head is still the intent's base, only KyDrive's word says that the write won't come. The
+    device keeps it aside (`kydrive-vault-refused:<user>:<vault>`); if it comes after all, the vault stays open and the
+    page says so. It holds nothing the user didn't ask for, at the place it was asked for.
+  - Cancelled lists, evidence, holds and their caps from before keep their rules and grow no more. After the first
+    entry with `after` a feed may hold none without it.
+  - Tests: `TestChangesHoldAtOnePlace`, `TestSettlePlacedIntent`, vaulttest `place/`,
+    `TestOneChangeTakesAPlaceAcrossReplicas`.
 - **17 Dec, Security review clarification, matching #310:** cancelled writes stay
   uncommittable permanently. Outcomes and the device's cancelled-heads list could otherwise
   expire after 30 days and let a delayed write with an unchanged base commit.
@@ -112,7 +126,7 @@ Revision 4 makes only the r3 fixes. It adds no new mechanism beyond what they re
 | 2 Rollover deletion broke old pins | A rollover entry now carries its log's full, padded link list. It is the signed bridge. KyIdentity keeps every rollover entry for the account's lifetime and deletes only the middle entries of older logs. A device with an old pin verifies the pin against that list, the chain of rollovers, and its own stored slots. *Superseded by r4 row 3.* |
 | 3 The notice did not enforce its loss and checkpoint | The notice adds a unique `restore_id`. Devices and KyDrive require exact equality of deployment, vault, `From`, `Lost` and `Epoch` with the restart. They verify the notice's embedded checkpoint (signature, head = `Lost`), and require its `restored_ms` to equal the fresh checkpoint's. Otherwise they refuse (§5.1). |
 | 4 Rotation for a device with only the new key (non-blocking) | The new log's first entry, signed by the new key, names the old public key, and the old key's successor entry is sealed to both recipients, so the binding is mutual (§4.1). |
-| 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing 5-minute device-clock freshness check bounds the witness clock (§5.1). |
+| 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing device-clock check (at most 5 minutes old, 2 minutes ahead) bounds the witness clock (§5.1). |
 | 6 Reseed (non-blocking) | Reseed is a new vault with an explicit loss disclosure, not a recovery. The 32-epoch alert stops further restores (§5.3). |
 | 7 The audit trail (non-blocking) | KyDrive reports each restart to the fleet monitor's append-only event log, as an advisory, not an authority. "Visible to every member" is narrowed to devices that read a verified feed (§5.2). |
 
@@ -495,6 +509,8 @@ intent:
     device's **cancelled list**, then publish it to the record (below), then delete the
     intent. The evidence is H and the digests of the entry records the write carried
     (`FeedEntry.Record`, which is position-independent).
+    The entry is then never sent again, under any intent: its record is listed, so a feed holding it is
+    refused. One more try needs a newly signed entry (a file is sealed anew).
   - On `expired`: treat it as unknown and decide from the verified feed. If the feed holds H,
     publish H as above. If not, the write window has long passed, so treat it as `cancelled`.
   - On any other answer, or no answer: keep the intent. The vault stays held, and reads follow
@@ -621,10 +637,56 @@ witness restore stamp, so only the first two conditions apply. A device with no 
 a slot in the record opens without the reduced-assurance prompt, trusting the head KyIdentity
 serves; that is the launch residual (§1).
 
-In reduced assurance the device shows: "This device has no earlier record of this workspace to
-compare with. Its files match what the witness holds now, but this can't show whether they are
-the newest." The choices are **Open** and **Cancel**, per vault and per device. The same rule
-replaces a first open with no record.
+In reduced assurance the device shows: "There is no earlier record of this workspace to compare with yet,
+so we can't check whether these are the newest files. From now on this browser will notice if older ones
+are shown. This is normal the first time you open a workspace in this browser, or after its data was
+cleared." The choices are **Open** and **Cancel**, per vault and per device. The same rule replaces a
+first open with no record.
+
+**No vault is spared the question,** a new account's first one neither. That an account has no key, that
+its record is empty (KyDrive relays it, and an empty answer carries no signature) and that a workspace has
+no vault or files are all only the server's word, and a page makes a new vault whenever it hears so.
+
+A vault that this page made during this visit is asked about in other words, as long as it is as it was
+made: one membership record, this account's, an empty feed, nothing held or unrecorded. The page says "Your
+new encrypted workspace is ready. It is empty. If you expected files here, don't continue and tell your
+administrator" (Krotri support in a Krotri build), with **Start** and **Cancel**, which do what Open and
+Cancel do. That choice is the page's own and only picks the words; after a reload the ordinary ones stand
+there.
+
+Until the first check of a vault it created has passed, the page refuses another vault for that
+workspace, and that vault for another workspace.
+
+**Which vault belongs to a workspace** is only the server's word too, so the browser remembers it
+(`kydrive-vault-workspace:<user>:<workspace>`), from the moment the files are shown: after a check that asks
+nothing, or after Open or Start. Cancel keeps nothing. From then on the page refuses, before it opens or
+creates anything:
+
+- another vault in that workspace, and that vault in another workspace;
+- no vault: the page makes no new one by itself;
+- a workspace shown as not encrypted, whatever the page has heard about encryption on this server. It never
+  shows the readable view there. Shared with me opens and offers nothing of such a workspace, and no readable
+  file is copied or moved into it.
+
+When it refuses, the page reads the list of workspaces once more by itself, once per chosen workspace.
+
+The way out is for managers, by their own choice, and only for the first two answers about the workspace
+itself (another vault, or none): they type the workspace's name. What they accept is the one vault they were
+shown, for as long as the page is unlocked, or one attempt to make a new one; if the server shows something
+else by then, they are asked again. A vault known in another workspace is refused without a question. The remembered vault stays until the files of the other one
+were shown, so a server that then calls the workspace readable is still refused. It then moves to an entry
+that nothing reads (`kydrive-vault-workspace-was:…`). Nothing is deleted on the server. A wipe removes both, and a tab still open then keeps nothing
+anew and shows no files.
+
+What this doesn't do:
+
+- It begins with the first opening in each browser. Before that, and after the browser's data was cleared,
+  the question above is all there is.
+- Who is a manager of a workspace that can't be opened is the server's word. The name to type and the words
+  are for the person, not against the server.
+- Other members have no way out in the page. If a vault is really lost, a manager starts a new one, and
+  every other browser that knew the old one has to clear this site's data and be linked again (a self-hosted
+  account needs its recovery key for that).
 
 A device that has a local floor uses it in every case. If the record (or, after row 5, its
 witness) is unavailable, the vault stays closed (§4.4).
@@ -653,7 +715,7 @@ witness) is unavailable, the vault stays closed (§4.4).
   - the notice's embedded checkpoint verifies with the feed witness key and names exactly
     `Lost`;
   - a fresh feed witness checkpoint (the one the restart already needs, `VerifyCheckpoint`'s
-    5-minute freshness against the device clock) names exactly `Lost`, has the **same
+    window against the device clock, at most 5 minutes old and 2 minutes ahead) names exactly `Lost`, has the **same
     `restored_ms`** as the embedded one, and an `issued_ms` no earlier than the embedded one
     and before `expires_ms`;
   - `Lost` is at least each of the device's own floors in that log. If not, it refuses, because

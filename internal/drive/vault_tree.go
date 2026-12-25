@@ -99,39 +99,44 @@ func insertVaultFeedRow(ctx context.Context, tx *sql.Tx, org, id, kind, body str
 	return err
 }
 
-// purgeVaultSubtree purges item and everything under it, and returns the blobs to remove
-// after commit.
+// purgeVaultSubtree purges item, in the tree or not, and everything under it, in a fixed number of statements, and
+// returns the blobs to remove after commit: the versions, and checkpoints, which are blobs of
+// their own.
 func purgeVaultSubtree(ctx context.Context, tx *sql.Tx, org, id, item string) ([]string, error) {
-	ids, err := column(ctx, tx, `WITH RECURSIVE sub(id) AS (
- SELECT file_id FROM drive_vault_file_states WHERE org_id=?1 AND vault_id=?2 AND file_id=?3
- UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
-SELECT id FROM sub`, org, id, item)
+	const sub = `(WITH RECURSIVE sub(id) AS (
+ SELECT CAST(?3 AS TEXT) UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
+SELECT id FROM sub)`
+	blobs, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id IN `+sub+` UNION ALL
+SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
+WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id IN `+sub+` AND x.checkpoint_object IS NOT NULL`, org, id, item)
 	if err != nil {
 		return nil, err
 	}
-	var blobs []string
-	for _, x := range ids {
-		b, err := purgeVaultFile(ctx, tx, org, id, x)
-		if err != nil {
-			return nil, err
-		}
-		blobs = append(blobs, b...)
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET state='purged',at=? WHERE org_id=? AND vault_id=? AND file_id=?`, time.Now().Unix(), org, id, x); err != nil {
+	for _, q := range []string{
+		// CryptPad keeps a purged room's history, so its ID may never be reserved again.
+		retireRooms + ` WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id IN ` + sub + ` ON CONFLICT DO NOTHING`,
+		`DELETE FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub,
+		`DELETE FROM drive_vault_bindings WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub,
+		`DELETE FROM drive_vault_upload_segments WHERE session IN (SELECT id FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub + `)`,
+		`DELETE FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub,
+	} {
+		if _, err := tx.ExecContext(ctx, q, org, id, item); err != nil {
 			return nil, err
 		}
 	}
-	return blobs, nil
+	_, err = tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET state='purged',at=?4 WHERE org_id=?1 AND vault_id=?2 AND file_id IN `+sub, org, id, item, time.Now().Unix())
+	return blobs, err
 }
 
 // ApplyVaultOp applies one member-signed tree statement: create or move an item, or trash,
 // restore or purge it. The signer must be the caller, an editor at the exact current membership
 // head under a fresh witness checkpoint; the statement must extend the tree head and its nonce
-// must be new to the vault. A retry of the statement at the tree head changes nothing. With a
+// must be new to the vault, and it must name the feed head it is added after. A retry of the statement at the tree head changes nothing. With a
 // write intent the statement commits only on the intent's base feed head, never after the
 // intent was cancelled (vault_intents.go). It returns the blobs to remove after commit.
 func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) ([]string, error) {
-	if d.Kind == "" {
-		return nil, vault.ErrInvalid // S1's unchained statements are no longer accepted
+	if d.Kind == "" || d.After == "" {
+		return nil, vault.ErrInvalid // neither S1's unchained statements nor any without a place are accepted any more
 	}
 	statement, _ := json.Marshal(d)
 	hash := d.Hash()
@@ -212,6 +217,12 @@ func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement s
 		// create places it, live, as any unplaced file. A purged one stays purged.
 		if found && (item.kind != "" || item.state == vaultPurged) {
 			return nil, vault.ErrConflict
+		}
+		if gone, err := cleanedUp(ctx, tx, org, id, d.File); err != nil || gone {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_unplaced WHERE org_id=? AND vault_id=? AND file_id=?`, org, id, d.File); err != nil {
+			return nil, err
 		}
 		// Versions uploaded before placement make the ID a file's.
 		if latest, err := vaultLatest(ctx, tx, org, id, d.File); err != nil || (latest > 0 && d.Kind == vault.FolderItem) {

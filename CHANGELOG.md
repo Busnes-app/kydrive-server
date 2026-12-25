@@ -4,14 +4,146 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
+  takes 0.14 s instead of 0.8 s.
+- **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
+  and `Session.Kind` says what the founder signed. KyDrive serves `Workspace` vaults only, so
+  nothing changes for people. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
+- **Several people saving in one encrypted workspace no longer get in each other's way.** Each save needs the
+  newest state of the workspace, so of two at the same moment one was refused and had to start again. The page
+  now waits for its turn first; when that takes more than five seconds, it says how many come before it. With an
+  older server, or when the server doesn't answer, it saves as before. Most of an upload is sent
+  before the turn, so a slow connection holds nobody up. Database schema 65.
+- **A save in an encrypted workspace that was refused or interrupted no longer leaves a mark for good.** Every
+  change and every file version now names the place in the workspace's history it was made for, and is worth
+  nothing anywhere else. Before, each refused save was noted for good, up to about 2,000 for a workspace and
+  2,800 for an account, after which it was read-only. Those notes stay valid and no new ones are added. When
+  several people save at once, only the signature is made again, not the encryption and the upload. If a
+  change that was reported as not saved is there after all, the page says so and the workspace stays open.
+  **Stop every old server before this update, and don't go back to an older one after it:** it can't read a
+  workspace in which somebody has saved since. A page that was open during the update asks to be reloaded.
+- **Version history for files in encrypted workspaces.** Replacing a file kept the version before it, which
+  counted as used storage and could be neither seen nor deleted. The file's menu now lists its versions
+  with their size. Everybody who can open the file can download an older one; a manager can delete it
+  for good. Encrypted versions carry no date.
+- **Large uploads no longer fill the server's disk with S3 storage.** A file larger than 64 MiB was
+  written to the local disk in full before it went to the bucket. It now goes there in 64 MiB parts
+  while it is being saved, and what a killed server left behind is removed. Every installation with a
+  bucket needs a lifecycle rule for incomplete multipart uploads, as before (`docs/DEPLOYMENT.md`).
+- **An encrypted file that never got its place is cleaned up.** If a browser is closed between the last
+  two steps of an upload, the file is stored, but no folder shows it, and it counted as used storage
+  for good. It is now deleted after 30 days in which it could have been placed. Files from before this
+  release stay. Database schema 64.
+- **The trash of an encrypted workspace no longer lists files that were deleted at the trash age.** They
+  stayed in the list and could be neither restored nor deleted.
+- **Erasing a person finishes while their organization is suspended or KyDrive is turned off for it.** It
+  waited until KyDrive was on again. It still waits while the organization's deletion is scheduled.
+- **The witness routes ask which encrypted workspace a log belongs to** and pass on only its own logs. A page
+  that was open during the update asks to be reloaded.
+- **On PostgreSQL a request ends a database statement that takes longer than one minute** and answers `503`, so
+  a stuck one gives its connection back. Personal exports, backups, background jobs, erasures, migrations and
+  commands have no such limit.
+- **A server that is shutting down waits for a public link's upload to be saved,** as for other uploads.
+- **Download all my files.** The files view has a button that saves the newest version of every
+  file, with its real name and folders, from every encrypted workspace that is ticked. Chrome and
+  Edge on a computer save straight into a chosen folder; other browsers make zip files of about
+  1 GiB, saved one at a time. A file that is too large for the browser (3.5 GiB without a folder,
+  500 MiB on a phone) is named before the download starts. Each file is checked before it counts
+  as saved; damaged or missing ones, and names that had to change for Windows, macOS or a zip,
+  are in a list at the end that can be saved. A stopped download goes on where it was, and one
+  that meets a limit of requests or an outage waits and goes on. The files are saved without
+  encryption, and with the date of the download: encrypted files carry no other.
+- **People can download their encrypted files after their organization stops.** On the shared
+  service, a sign-in while a deletion is scheduled opened a zip file of My files; encrypted files
+  could not be taken out. It now opens a page with **Download all my files**, which opens the
+  encrypted workspaces the person may open and saves their files as above; a My files that is not
+  encrypted keeps its zip file. The same page opens for a suspended organization while KyIdentity's
+  list says its people may export (`export` in `/api/suite/orgs`; 30 days after a plan ends or is
+  refunded, and while a payment is late). Nothing can be changed there: the browser is linked for
+  reading only, and only until the sign-in ends, after one hour. The page still checks the files
+  against the person's other devices. Database schema 63; needs KyIdentity's export sign-in for
+  suspended organizations.
+- **Download all my files asks about a workspace it can't vouch for.** One this browser has
+  nothing to compare with, or one restored without some changes, was left out with a note to open it
+  first; the dialog now asks, and includes it after a yes.
+- **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
+  that it is empty and what to do if you expected files, and opens with **Start**. Every other first
+  opening still asks, in plainer words.
+- **A page refuses another encrypted workspace** in place of the one it has just created.
+- **A browser remembers which encrypted folder belongs to a workspace** once it has shown its files. If the
+  server later shows another one, none, or a workspace that isn't encrypted, the page opens and creates nothing and
+  says so. The same holds for items of such a workspace in **Shared with me**, and it is no longer offered for
+  copying or moving a readable file. A manager can go on with another or a new one after typing the
+  workspace's name, for example when a restore lost the folder; not when the workspace is shown as not
+  encrypted.
+- **A two-step reset in KyIdentity, or a changed or reset local KyDrive password, only asks the person to sign in
+  again.** Their guest and public links and
+  the links' contents stay; before, all were revoked. Linked computers and phones get the plain refusal of an
+  expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
+  before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
+  serve nothing until it is active again. Disabling or deleting an account still ends all of them.
+- **`GET /api/drive/files/{id}` also answers `digest` and `modified`,** as the lists do, so an app can check a
+  file that was shared by itself.
+- **On a hosted (multi-tenant) KyDrive, being in a group gives no access.** Such a server doesn't follow
+  KyIdentity's groups, so it no longer counts memberships an older version left. Self-hosted servers don't
+  change.
+- **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
+  the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
+  account or organization leaves. The number of questions to the database no longer grows with the files.
+- **Saving an encrypted file no longer fails for a moment while the organization's storage is being counted.**
+  The server waits for the answer, up to 11 seconds, as it already did for other files.
+- **A deleted account's files are handed on and deleted in steps.** Each shared item goes to its new
+  owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
+  a line for each item and for each 1,000 deleted files. If the new owner shares or moves the folder with
+  the first items meanwhile, the next ones go into a new folder that only they see.
+- **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
+  a fraction of a second behind the witness's was refused, and the page said that the workspace did not
+  verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
+  page says what is wrong: "Your computer's clock is wrong. It shows <time and time zone>. Set the
+  time and the time zone to automatic and try again.", with **Try again**. The files on the screen,
+  an upload and what was typed stay, and the browser is not linked again. A signed request more than
+  5 minutes off is now answered with the code `device_clock` (still 401); apps treat it as before,
+  as a pause.
+- **Files uploaded together never take each other's names.** With **Keep both** a numbered file could get
+  the name of a later file of the same upload, which then failed. An upload also ends, and says so,
+  when its workspace is left. Hosted accounts are no longer shown a recovery key to save after they
+  entered an old passphrase: their account key holds it.
+- **An upload into an encrypted workspace that was interrupted while it was being saved is saved after all.** If the
+  server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
+  the same one again. The workspace then stayed closed with "A change this device cancelled was saved
+  anyway". The page now saves the file again by itself.
+  It says that the file may already be saved only while that isn't known, and an upload that was given up takes no
+  storage any more.
+- **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
+  a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
+  database ended, or a changed or reset local password. It gets
+  the same plain refusal as before, is not listed and takes no place. If the account is then signed out
+  everywhere, disabled or deleted, the device hears the same as one that was still linked. **Stop every older
+  KyDrive server before the first one of this release starts, and don't go back to an older one:** it
+  unlinks such computers and phones for good or forgets them, on self-hosted servers too, and takes a revocation on purpose for an ordinary sign-out.
+  `docs/PERMISSIONS.md` has the whole list.
+- **An account can approve at most 60 computers and phones in 24 hours.** After that the server answers `429`
+  and says so. The browsers it opens encrypted workspaces in don't count.
+- **An erasure in KyIdentity also removes the names of the person's computers and phones at once,** even if
+  the removal of the account itself has to wait.
+- **Computers and phones erase KyDrive's files when somebody revokes the account's access on purpose** and
+  KyIdentity says so (`ky_reason: "access_revoked"` on the notice about linked devices). Edits that were never
+  uploaded stay on the computer, in `Unsynced`. A password change erases nothing, nor does a notice without a reason. A policy
+  that keeps files on devices is respected.
 - **`kydrive-server fence-restored-database` prepares a hosted database that went back to an earlier
   point in time.** It runs before any server starts on it, and does in one step what a capsule restore
   does: sign-ins, linked devices, tokens and links end, organizations and erasures are read again from
-  the start, and storage reports get new numbers. An offline device that was to delete its copies still learns
-  so. Without `-confirm` it only reports
+  the start, and storage reports get new numbers. An offline device that was already due to delete its copies at
+  the time of the backup still learns so, after a disabled account only once KyIdentity says that it is
+  still disabled. A "sign out and delete" that was asked for after the backup is lost. Without `-confirm` it only reports
   (`docs/RESTORE.md`, "Restoring a hosted database in place").
-- **After a restore, a hosted server serves an organization only once KyIdentity's groups are applied.**
-  Until then somebody taken out of a group since the backup could have opened its workspace.
+- **After a restore of a hosted database, KyIdentity has to send every account again** ("Resync directory"). Until an
+  account has come, its devices are told to try again. An erasure waits up to a day for the people
+  the files were shared with, and for an encrypted folder of theirs that is still closed. The day starts when
+  KyIdentity can send the accounts, not with the restore. The server alerts after six hours (`docs/RESTORE.md`, step 6).
+- **A restore of a hosted database empties its groups.** Who was in them is as old as the backup, and a hosted
+  server doesn't read KyIdentity's groups. The groups and their workspaces stay.
+- **Nothing is removed from the trash of an encrypted folder that a restore closed** until it is open again.
 - **A confirmed "sign out and delete" holds for a year from the day the account is disabled**, if that
   comes later, as it already does when an account is deleted. A server whose policy keeps files on
   devices doesn't extend it.
@@ -20,6 +152,7 @@ Interface and behaviour changes, newest first.
   as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
   restore**, instead of one command for each.
+  restore**, instead of one command for each. It runs only while nobody else is connected to the database.
 - **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
   checked, sealed with a key only the account has, and at the next opening reads only what is new.
   Nothing is shown from it alone: every opening still compares the whole of it with the witness's
@@ -37,6 +170,13 @@ Interface and behaviour changes, newest first.
   more at once, and the others only read until a manager's page has made a new key. Switch it on only
   when every replica runs this release, and don't go back to an older one afterwards
   (`docs/VAULT-INTEGRATION.md`, "People folders").
+  read everything. The histories of all workspaces take 64 MB at most. Signing out in any tab, a wipe
+  and a changed password delete them, and so does a browser that was removed or signed out from
+  elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
+  off is finished when KyDrive is next opened.
+- **KyDrive sets its transaction level itself once it is connected to PostgreSQL,** no longer as a
+  startup parameter, so PgBouncer needs no exception for it. PgBouncer must be in session mode. A
+  direct connection behaves as before.
 - **On a multi-tenant server KyIdentity alone signs people in and makes administrators.** Password
   sign-in, password change and password confirmation answer `404` there, for staff too. A person of
   the staff organization with the role `kydrive.admin` in KyIdentity is an administrator from their
@@ -117,7 +257,8 @@ Interface and behaviour changes, newest first.
   is still shown by it. The new account starts empty. A disabled person keeps the name.
 - **After "Delete everything" on a multi-tenant server, the person's name and address go at once,** not
   with the rest of their data. Files they shared are handed on in a folder that is now called "Handover
-  from a removed account".
+  from a removed account" and no longer says whose files they were. Any number of people can be removed
+  on one day, and when two of the shared items have the same name, the second one gets a number.
 - **The web page loads less, and encrypted workspaces open sooner.** The server now sends the page's
   files compressed, and browsers keep the scripts, stylesheets and the encryption module, whose bytes
   they check; the module is 2.6 MB on the wire instead of 9.7 MB, and only once per release. The history
@@ -180,8 +321,8 @@ Interface and behaviour changes, newest first.
   KyIdentity repeats within 20 minutes ends nothing if KyIdentity can't be asked then. The reason
   counts only when the notice names the account's own organization. `access_ended`, no reason
   or an unknown one signs the person out of everything as before, also during a pause.
-  `sign_in_again` (KyIdentity was restored from a backup) ends sessions and linked devices as
-  expired, so no phone erases its copy. A signed KyPost request for a paused person gets
+  `sign_in_again` (a password change, or KyIdentity was restored from a backup) ends sessions and
+  linked devices as expired, so no phone erases its copy. A signed KyPost request for a paused person gets
   `403 org_not_active`, not `404 no_user`. A SCIM `PUT` or `PATCH` that leaves out `active` no longer changes anyone's
   access; a `PUT` without it used to enable the account. A paused person's vaults stay charged
   to their storage. A poll of KyIdentity's organizations reads the list to its end before it

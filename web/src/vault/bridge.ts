@@ -1,4 +1,5 @@
 import { integrity, url } from 'virtual:vault-wasm';
+import { askForHelp } from '../brand';
 
 // Bridge is the vault WebAssembly's surface (cmd/vault-browser): JSON actions through
 // kyDriveVault and byte streams through kyDriveVaultBytes. Tests pass a fake.
@@ -8,7 +9,7 @@ export type Bridge = {
   // wait runs an action that makes requests through transport (cmd/vault-browser rollback_js.go):
   // each method takes a JSON string and resolves to one.
   wait<T = unknown>(action: string, input: unknown, transport: Transport): Promise<T>;
-  // history seals the feed the last check verified, for this browser to store, or with sealed
+  // history seals the feed the last check verified, for this browser to store (empty: it is too large), or with sealed
   // opens one for the next check to continue (cmd/vault-browser stored_js.go).
   history(vault: string, device: string, sealed: Uint8Array | null): Uint8Array;
 };
@@ -22,8 +23,33 @@ type Exports = {
   kyDriveVaultFeed(vault: string, device: string, sealed: Uint8Array | null): unknown;
 };
 
+// ClockWrong: this device's clock is the only reason that something was refused. It names the time the
+// clock shows and its zone, so the user can compare both: with the zone wrong and the time set by hand
+// the time alone looks right. The server says it itself (device_clock); the
+// WebAssembly's word for it (pkg/vaultclient ErrClock) counts only with clockError.
+export class ClockWrong extends Error {
+  constructor() {
+    const shows = new Date().toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+    super(`Your computer's clock is wrong. It shows ${shows}. Set the time and the time zone to automatic and try again. If the time and the time zone shown are right, ${askForHelp}.`);
+  }
+}
+
+// off is how far this device's clock was from the server's Date header in its last answer, in ms.
+let off = 0;
+export function heardDate(date: string | null) {
+  const at = Date.parse(date ?? '');
+  off = Number.isNaN(at) ? 0 : Date.now() - at;
+}
+// clockError is what a checkpoint whose date alone does not fit this clock means: the clock is wrong
+// if the server's Date header is over a minute from it too, else it stays refused. The header opens
+// nothing. It chooses the words and, as they do, whether an open workspace keeps the list its last
+// passed check verified on the screen: a refusal takes it off, a wrong clock leaves it, as an answer
+// that did not come (5xx) does (EncryptedDrive fail).
+export const clockError = (refused: Error): Error => Math.abs(off) > 60_000 ? new ClockWrong() : refused;
+
 const unwrap = (raw: string): unknown => {
-  const result = JSON.parse(raw) as { value?: unknown; error?: string };
+  const result = JSON.parse(raw) as { value?: unknown; error?: string; clock?: boolean };
+  if (result.clock) throw clockError(new Error('The vault witness checkpoint did not verify'));
   if (result.error) throw new Error(result.error);
   return result.value;
 };

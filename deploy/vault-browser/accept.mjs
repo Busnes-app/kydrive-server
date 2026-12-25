@@ -24,7 +24,7 @@ async function leaseAndJoin({ drive, gateway, file, invite, create }) {
   };
   const api = async (method, path, data) => {
     const body = data === undefined ? undefined : JSON.stringify(data);
-    const headers = call('sign', { Origin: drive, Method: method, Path: path, Body: body ? new TextEncoder().encode(body).toBase64() : '' });
+    const headers = { ...call('sign', { Origin: drive, Method: method, Path: path, Body: body ? new TextEncoder().encode(body).toBase64() : '' }), 'KyDrive-Vault-Format': '2' };
     if (body) headers['Content-Type'] = 'application/json';
     const result = await fetch(drive + path, { method, body, headers, credentials: 'omit', redirect: 'error' });
     if (!result.ok) throw Error('Vault request failed (' + result.status + ')');
@@ -319,8 +319,8 @@ try {
     };
     const api = (method, uri, payload) => {
       const body = payload === undefined ? undefined : JSON.stringify(payload);
-      const headers = wasm('sign', { Origin: drive, Method: method, Path: uri,
-        Body: body ? new TextEncoder().encode(body).toBase64() : '' });
+      const headers = { ...wasm('sign', { Origin: drive, Method: method, Path: uri,
+        Body: body ? new TextEncoder().encode(body).toBase64() : '' }), 'KyDrive-Vault-Format': '2' };
       if (body) headers['Content-Type'] = 'application/json';
       return fetch(drive + uri, { method, body, headers, credentials: 'omit', redirect: 'error' }).then(json);
     };

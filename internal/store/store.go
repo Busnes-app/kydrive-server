@@ -110,8 +110,8 @@ type UserStore interface {
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
 	// for good, and disables its account if there is one. Repeating it changes nothing.
 	EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error
-	// RevokeDirectoryCredentials ends a directory account's sessions and every credential it
-	// issued, as disabling does, but leaves it active. KyIdentity's MFA reset calls it.
+	// RevokeDirectoryCredentials ends a directory account's sessions and what drive.RequireSignInAgain
+	// ends, and leaves it active. KyIdentity's MFA reset calls it.
 	RevokeDirectoryCredentials(ctx context.Context, id string) error
 	ResetAdminPassword(ctx context.Context, userID, newHash string) error
 	RenameLocalAdmin(ctx context.Context, oldName, newName string) error
@@ -200,12 +200,11 @@ type SessionStore interface {
 	NoteLogout(ctx context.Context, subject, notice string, until time.Time) error
 	LogoutNoted(ctx context.Context, subject, notice string) (bool, error)
 	// EndLinkedDevices disconnects the computers and phones the provider subject linked before
-	// cutoff, without a wipe, and revokes the service tokens it made or renewed before then; no
-	// session ends. With expire the devices end as expired, not as revoked
-	// (drive.RevokeLinkedDevices). A non-empty org limits it to that org, and returns how many
+	// cutoff, telling them what end says, and revokes the service tokens it made or renewed before then; no
+	// session ends (drive.RevokeLinkedDevices). A non-empty org limits it to that org, and returns how many
 	// live devices and service tokens it left because they belong elsewhere. token is spent as
 	// EndSSOSubject's.
-	EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, expire bool, token LogoutToken) (otherOrg int, err error)
+	EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, end drive.LinksEnd, token LogoutToken) (otherOrg int, err error)
 	EndSession(ctx context.Context, tokenHash string) error
 	CleanExpiredSessions(ctx context.Context) error
 	CleanExpiredMFAChallenges(ctx context.Context) error

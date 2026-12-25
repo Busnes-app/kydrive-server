@@ -21,13 +21,13 @@ func (s *Server) vaultRoutes() {
 	}
 	s.mux.HandleFunc("GET /api/vault/account", s.vaultDevice(s.vaultAccount))
 	s.mux.HandleFunc("PUT /api/vault-keys", s.vaultDevice(s.enrollVaultKey))
-	s.mux.HandleFunc("GET /api/vault-keys/{user}", s.vaultDevice(s.vaultUserKey))
+	s.mux.HandleFunc("GET /api/vault-keys/{user}", s.vaultRead(s.vaultUserKey))
 	s.mux.HandleFunc("POST /api/vaults/{id}/records", s.vaultDevice(s.commitVaultRecord))
-	s.mux.HandleFunc("GET /api/vaults/{id}/records", s.vaultDevice(s.vaultRecords))
+	s.mux.HandleFunc("GET /api/vaults/{id}/records", s.vaultRead(s.vaultRecords))
 	s.mux.HandleFunc("POST /api/vaults/{id}/replay", s.vaultDevice(s.replayVault))
 	s.mux.HandleFunc("POST /api/vaults/{id}/check", s.vaultDevice(s.checkVaultAccess))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.writeVaultVersion))
-	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.readVaultVersion))
+	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultRead(s.readVaultVersion))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/uploads", s.vaultDevice(s.startVaultUpload))
 	s.mux.HandleFunc("GET /api/vault-uploads/{sid}", s.vaultDevice(s.vaultUploadStatus))
 	s.mux.HandleFunc("PUT /api/vault-uploads/{sid}", s.vaultDevice(s.appendVaultUpload))
@@ -35,13 +35,16 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("DELETE /api/vault-uploads/{sid}", s.vaultDevice(s.cancelVaultUpload))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/deletions", s.vaultDevice(s.deleteVaultFile))
 	s.mux.HandleFunc("GET /api/vaults/{id}/deletions", s.vaultDevice(s.vaultDeletions))
+	s.mux.HandleFunc("GET /api/vaults/{id}/purged", s.vaultDevice(s.vaultPurged))
 	s.mux.HandleFunc("POST /api/vaults/{id}/items/{item}", s.vaultDevice(s.postVaultOp))
-	s.mux.HandleFunc("GET /api/vaults/{id}/feed", s.vaultDevice(s.vaultFeed))
-	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultDevice(s.vaultFeedReceipts))
+	s.mux.HandleFunc("GET /api/vaults/{id}/feed", s.vaultRead(s.vaultFeed))
+	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultRead(s.vaultFeedReceipts))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/restart", s.vaultDevice(s.restartVaultFeed))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/confirm", s.vaultDevice(s.confirmVaultFeed))
 	s.mux.HandleFunc("POST /api/vaults/{id}/intents/{intent}/cancel", s.vaultDevice(s.cancelVaultIntent))
-	s.mux.HandleFunc("GET /api/vaults/{id}/notices", s.vaultDevice(s.vaultNotices))
+	s.mux.HandleFunc("PUT /api/vaults/{id}/turns/{turn}", s.vaultDevice(s.takeVaultTurn))
+	s.mux.HandleFunc("DELETE /api/vaults/{id}/turns/{turn}", s.vaultDevice(s.endVaultTurn))
+	s.mux.HandleFunc("GET /api/vaults/{id}/notices", s.vaultRead(s.vaultNotices))
 	s.mux.HandleFunc("GET /api/vaults/{id}/tree", s.vaultDevice(s.vaultTree))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.bindVaultEditor))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.readVaultEditor))
@@ -50,14 +53,14 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("GET /api/vaults/{id}/workspace-members", s.vaultDevice(s.vaultWorkspaceMembers))
 	s.peopleFolderRoutes()
 	s.mux.HandleFunc("POST /api/vault-recovery", s.vaultDevice(s.commitVaultRecovery))
-	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultDevice(s.vaultRecoveryCopy))
-	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultDevice(s.vaultRecoveryHistory))
+	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultRead(s.vaultRecoveryCopy))
+	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultRead(s.vaultRecoveryHistory))
 	if s.config.Vault.WitnessURL != "" {
-		s.mux.HandleFunc("GET /api/vault-witness/{log}", s.vaultDevice(s.vaultWitness))
-		s.mux.HandleFunc("POST /api/vault-witness/{log}", s.vaultDevice(s.vaultWitness))
+		s.mux.HandleFunc("GET /api/vault-witness/{log}", s.vaultRead(s.vaultWitness))
+		s.mux.HandleFunc("POST /api/vault-witness/{log}", s.vaultRead(s.vaultWitness))
 		if s.config.Vault.SeenWitnessURL != "" {
-			s.mux.HandleFunc("GET /api/vault-seen-witness/{log}", s.vaultDevice(s.vaultSeenWitness))
-			s.mux.HandleFunc("POST /api/vault-seen-witness/{log}", s.vaultDevice(s.vaultSeenWitness))
+			s.mux.HandleFunc("GET /api/vault-seen-witness/{log}", s.vaultRead(s.vaultSeenWitness))
+			s.mux.HandleFunc("POST /api/vault-seen-witness/{log}", s.vaultRead(s.vaultSeenWitness))
 		}
 	}
 	s.seenRoutes()
@@ -69,6 +72,15 @@ func (s *Server) vaultRoutes() {
 		s.mux.HandleFunc("POST /api/vault-browser/token", s.handleVaultBrowserToken)
 	}
 }
+
+// Every vault request names the format its page writes, so that one opened before an update neither
+// writes what the others refuse nor reads what it doesn't know. Format 2: changes name their place in
+// the feed (vault.FeedEntry.After).
+const (
+	vaultFormatHeader = "KyDrive-Vault-Format"
+	vaultFormat       = "2"
+	vaultPageTooOld   = "The server was updated after this page was opened. Reload the page to open encrypted files."
+)
 
 type vaultDeviceContextKey struct{}
 type vaultOrgContextKey struct{}
@@ -119,10 +131,25 @@ func (s *Server) handleVaultBrowserToken(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, http.StatusForbidden, "Vault browser origin required")
 		return
 	}
+	if s.deviceClockOff(r) { // no request of the new device would count
+		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "device_clock"})
+		return
+	}
 	s.handleDeviceToken(w, r.WithContext(drive.WithVaultBrowserDevice(r.Context())))
 }
 
 func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return s.vaultRequest(handle, false)
+}
+
+// vaultRead is vaultDevice for a route that changes nothing of a person's: a browser linked from
+// an export-only sign-in may use it too. A witness's POST is one: it takes only receipts this
+// server signed, and only moves its log forward.
+func (s *Server) vaultRead(handle func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return s.vaultRequest(handle, true)
+}
+
+func (s *Server) vaultRequest(handle func(http.ResponseWriter, *http.Request, string), export bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		browser := s.vaultBrowser(r)
@@ -140,6 +167,9 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		if browser {
 			r = r.WithContext(drive.WithVaultBrowserDevice(r.Context()))
 		}
+		if export {
+			r = r.WithContext(drive.WithExportReads(r.Context()))
+		}
 		p, ok := s.deviceAuth(w, r, token)
 		if !ok {
 			return
@@ -149,8 +179,15 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 			s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
 			return
 		}
+		if r.Header.Get(vaultFormatHeader) != vaultFormat { // after the sign-in, whose own answers an old page has to hear
+			s.writeError(w, http.StatusBadRequest, vaultPageTooOld)
+			return
+		}
 		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)
 		ctx = context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID)
+		if p.ExportOnly {
+			ctx = drive.WithExport(ctx)
+		}
 		handle(w, r.WithContext(ctx), p.UserID)
 	}
 }
@@ -190,21 +227,25 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 	}
 }
 
+// vaultOrg is the org of the signed device's user. A store error is no refusal: 503.
+func (s *Server) vaultOrg(r *http.Request, user string) (string, error) {
+	if org, _ := r.Context().Value(vaultOrgContextKey{}).(string); org != "" {
+		return org, nil
+	}
+	org, err := s.store.Drive().UserOrg(r.Context(), user)
+	if err == nil && org == "" {
+		err = vault.ErrDenied
+	}
+	return org, err
+}
+
 // vaultAccount lets native clients learn the vault scope of their signed device,
 // including single-tenant servers whose ordinary sync account omits the org.
 func (s *Server) vaultAccount(w http.ResponseWriter, r *http.Request, user string) {
-	org, _ := r.Context().Value(vaultOrgContextKey{}).(string)
-	if org == "" {
-		var err error
-		org, err = s.store.Drive().UserOrg(r.Context(), user)
-		if err != nil {
-			s.vaultError(w, err) // a store error, never a refusal: 503
-			return
-		}
-		if org == "" {
-			s.vaultError(w, vault.ErrDenied)
-			return
-		}
+	org, err := s.vaultOrg(r, user)
+	if err != nil {
+		s.vaultError(w, err)
+		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"user_id": user, "org_id": org})
 }

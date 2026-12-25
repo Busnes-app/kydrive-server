@@ -25,7 +25,7 @@ func (s *Server) publicLinkRoutes() {
 	s.mux.HandleFunc("POST /api/public-links", s.requireAuthenticated(s.requireStepUp(s.publicCreate)))
 	s.mux.HandleFunc("GET /api/public-links/{id}/upload", s.requireAuthenticated(s.publicUploadStatus))
 	s.mux.HandleFunc("PUT /api/public-links/{id}/upload", s.requireAuthenticated(s.publicAppend))
-	s.mux.HandleFunc("POST /api/public-links/{id}/complete", s.requireAuthenticated(s.publicComplete))
+	s.mux.HandleFunc("POST /api/public-links/{id}/complete", s.tracked(s.requireAuthenticated(s.publicComplete)))
 	s.mux.HandleFunc("DELETE /api/public-links/{id}", s.requireAuthenticated(s.publicRevoke))
 	// Anonymous: no session, per-client limit, one 404 for every unusable link.
 	s.mux.HandleFunc("GET /api/public/{id}", s.publicInfo)

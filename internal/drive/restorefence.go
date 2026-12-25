@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -123,6 +124,24 @@ func ReadRestoreFence(ctx context.Context, q queryRower) (RestoreFence, error) {
 		return RestoreFence{}, err
 	}
 	return ParseRestoreFence(v)
+}
+
+// refuseSuperseded refuses a database that a bulk restore superseded: it is never served again. A
+// fence that cannot be read or parsed may be one that says so, so it refuses too.
+func refuseSuperseded(ctx context.Context, q queryRower) error {
+	f, err := ReadRestoreFence(ctx, q)
+	if errors.Is(err, ErrMalformedRestoreFence) {
+		return fmt.Errorf("drive: the restore fence (server_settings key %q) is malformed. "+
+			"If a bulk restore of this cell was imported, this database is superseded: serve the restored one. "+
+			"If none was imported and none is running, delete that server_settings row and start again", RestoreFenceSetting)
+	}
+	if err != nil {
+		return fmt.Errorf("drive: cannot read the restore fence (server_settings key %q): %w; try again, and check the database", RestoreFenceSetting, err)
+	}
+	if f.Imported {
+		return errors.New("drive: a bulk restore superseded this database; serve the restored one")
+	}
+	return nil
 }
 
 // restoreFenced reports whether the fence binds now, read through q.

@@ -227,7 +227,7 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
  CASE WHEN p.workspace IS NULL THEN w.name ELSE COALESCE((SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=p.owner),p.owner_name) END
  FROM (SELECT CAST(? AS TEXT) AS u) q
  JOIN (SELECT s.resource_kind AS kind,s.resource_id AS rid,s.workspace,s.role,s.principal_kind AS pk,s.principal_id AS pid FROM drive_shares s) g
-  ON (g.pk='user' AND g.pid=q.u) OR (g.pk='group' AND EXISTS(SELECT 1 FROM group_members m WHERE m.group_id=g.pid AND m.user_id=q.u))
+  ON (g.pk='user' AND g.pid=q.u) OR (g.pk='group' AND EXISTS(SELECT 1 FROM `+groupMembers+` m WHERE m.group_id=g.pid AND m.user_id=q.u))
  JOIN drive_workspaces w ON w.id=g.workspace AND w.deleted_at=''
  LEFT JOIN drive_personal_workspaces p ON p.workspace=g.workspace
  LEFT JOIN drive_files f ON g.kind='file' AND f.id=g.rid AND f.trashed=false

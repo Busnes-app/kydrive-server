@@ -233,15 +233,17 @@ func TestAccountUpdateReason(t *testing.T) {
 			}
 		}
 	}
-	// revoked also checks what every device route says about the files: wipe them, or not.
-	revoked := func(t *testing.T, when string, c *credentials, wipe bool) {
+	// revoked also checks what every device route says: wipe the files, keep them, or no more than
+	// to an unknown device.
+	const wiped, kept, expired = `{"error":"device_revoked","wipe":true}`, `{"error":"device_revoked","wipe":false}`, `{"error":"Invalid device credential"}`
+	revoked := func(t *testing.T, when string, c *credentials, want string) {
 		t.Helper()
 		for what, got := range c.answers() {
 			body := got.Body.String()
 			switch {
 			case strings.HasPrefix(what, "device"):
-				if got.Code != http.StatusUnauthorized || strings.TrimSpace(body) != fmt.Sprintf(`{"error":"device_revoked","wipe":%v}`, wipe) {
-					t.Fatalf("%s, %s: %d %s, want device_revoked, wipe %v", when, what, got.Code, body, wipe)
+				if got.Code != http.StatusUnauthorized || strings.TrimSpace(body) != want {
+					t.Fatalf("%s, %s: %d %s, want %s", when, what, got.Code, body, want)
 				}
 			case got.Code != http.StatusUnauthorized && !strings.Contains(body, `"authenticated":false`):
 				t.Fatalf("%s, %s: %d %s, want ended", when, what, got.Code, body)
@@ -288,25 +290,38 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.updated", true, 5, "")
 		c.work("its own org's return")
 	})
+	told := func(reason string) string {
+		if reason == `"sign_in_again"` {
+			return expired
+		}
+		return wiped
+	}
 	for name, reason := range map[string]string{"access ended": `"access_ended"`, "no reason": "", "unknown reason": `"new_reason"`, "wrong type": `7`, "null": `null`, "sign in again": `"sign_in_again"`} {
 		t.Run(name, func(t *testing.T) {
 			_, c, send := setup(t)
 			send("user.updated", false, 2, reason)
-			revoked(t, name, c, name != "sign in again")
+			revoked(t, name, c, told(reason))
 		})
 		t.Run(name+" while paused", func(t *testing.T) {
 			_, c, send := setup(t)
 			send("user.updated", false, 2, `"org_not_active"`)
 			c.paused("app off")
 			send("user.updated", false, 3, reason)
-			revoked(t, name, c, name != "sign in again")
+			revoked(t, name, c, told(reason))
 		})
 	}
+	t.Run("two-step reset", func(t *testing.T) {
+		_, c, send := setup(t)
+		send("user.mfa_reset", true, 1, "")
+		revoked(t, "two-step reset", c, expired)
+		send("user.updated", false, 2, `"access_ended"`)
+		revoked(t, "disabled later", c, wiped)
+	})
 	t.Run("deleted while paused", func(t *testing.T) {
 		_, c, send := setup(t)
 		send("user.updated", false, 2, `"org_not_active"`)
 		send("user.deleted", false, 3, `"org_not_active"`) // never has one; it would change nothing
-		revoked(t, "deleted", c, true)
+		revoked(t, "deleted", c, wiped)
 	})
 	t.Run("erased", func(t *testing.T) { // more in TestPhoneOfAnErasedMember
 		m, c, send := setup(t)
@@ -314,7 +329,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		revoked(t, "erased", c, true)
+		revoked(t, "erased", c, wiped)
 	})
 	// Offline through both, the phone hears only that it must be linked again. The person reaches their
 	// files (encrypted ones: TestEditorIsBackAfterBeingDisabled) and links it.
@@ -331,7 +346,7 @@ func TestAccountUpdateReason(t *testing.T) {
 				t.Fatalf("active %v: %d %s", active, w.Code, w.Body)
 			}
 		}
-		revoked(t, "enabled again", c, false)
+		revoked(t, "enabled again", c, kept)
 		f.org = "org-a"
 		cookie := sessionCookie(ssoLogin(t, m.srv, f, "sub-a1", "sid-2"))
 		if cookie == nil {
@@ -362,7 +377,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		m.exec(t, `UPDATE server_settings SET value='1' WHERE key=?`, drive.OrgsFreshUntil)
 		held("the cell is held")
 		m.exec(t, `UPDATE server_settings SET value=? WHERE key=?`, polledNow(), drive.OrgsFreshUntil)
-		revoked(t, "read again", c, true)
+		revoked(t, "read again", c, wiped)
 		d := m.st.Drive()
 		if err := d.HoldOrg(t.Context(), "org-a"); err != nil {
 			t.Fatal(err)
@@ -375,7 +390,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		revoked(t, "the org's status read again", c, true)
+		revoked(t, "the org's status read again", c, wiped)
 	})
 	t.Run("ended stays ended", func(t *testing.T) {
 		m, c, send := setup(t)
@@ -383,12 +398,12 @@ func TestAccountUpdateReason(t *testing.T) {
 		// The person is back while the app is off: what was revoked stays so, and the account is
 		// served once the app is on.
 		send("user.updated", false, 3, `"org_not_active"`)
-		revoked(t, "app off after access ended", c, true)
+		revoked(t, "app off after access ended", c, wiped)
 		if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='inactive'`); n != 1 {
 			t.Fatal("a pause replaced an ended access")
 		}
 		send("user.updated", true, 4, "")
-		revoked(t, "active again", c, false)
+		revoked(t, "active again", c, kept)
 		if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='active'`); n != 1 {
 			t.Fatal("the account is not active again")
 		}
@@ -1092,7 +1107,7 @@ func TestVaultUploadGoesOnAfterAPause(t *testing.T) {
 	}
 	stage := pausingStage{objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging")), func() { status(drive.UserPaused) }}
 	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
-	if err := v.st.Drive().CompleteVaultUpload(t.Context(), stage, blobs, "usr_upmgr", device, u.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); !errors.Is(err, drive.ErrOrgNotActive) {
+	if err := v.st.Drive().CompleteVaultUpload(t.Context(), stage, blobs, "usr_upmgr", device, u.ID, v.signed(u.ID), drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); !errors.Is(err, drive.ErrOrgNotActive) {
 		t.Fatalf("stopped during the completion: %v", err)
 	}
 	status("active")
@@ -1164,32 +1179,67 @@ func TestSingleTenantLogoutOfATurnedOffApp(t *testing.T) { // not parallel: newF
 	}
 }
 
-// A linked device told to sign in again is refused as any expired token, never as revoked, which
-// a phone answers by erasing its copy. A pause leaves it linked.
+// What a linked device hears after a sign-out everywhere goes by the notice's reason. Told to sign in
+// again, as after a password change, it is refused as any expired token, never as revoked. Access that
+// somebody revoked on purpose erases its files, whether or not the link had expired. Any other notice
+// only unlinks it. A pause leaves it linked.
 func TestLinkedDevicesByLogoutReason(t *testing.T) { // not parallel: newFakeKySignOn
-	m, f := multiSSO(t)
-	f.org = "org-a"
-	m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
-	m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-b'`)
-	stepUpSession(t, m.st, m.session["a1"], "")
-	device := linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
-	ask := func() *httptest.ResponseRecorder {
-		return serve(m.srv, device.request(http.MethodGet, "/api/drive/device", nil))
-	}
-	sid := "devices." + strconv.FormatInt(time.Now().Unix(), 10) + "."
-	m.exec(t, `UPDATE users SET status='paused' WHERE id='a1'`)
-	w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid+"a", "j1", "org_not_active"))
-	m.exec(t, `UPDATE users SET status='active' WHERE id='a1'`)
-	if w.Code != http.StatusOK || ask().Code != http.StatusOK {
-		t.Fatalf("a stopped org's: %d, device %d", w.Code, ask().Code)
-	}
-	if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid+"b", "j2", "sign_in_again")); w.Code != http.StatusOK {
-		t.Fatalf("sign in again: %d %s", w.Code, w.Body)
-	}
-	if got := ask(); got.Code != http.StatusUnauthorized || strings.Contains(got.Body.String(), "device_revoked") {
-		t.Fatalf("device after sign_in_again: %d %s, want a plain 401", got.Code, got.Body.String())
-	}
-	if n := m.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='device.expired' AND user_id='a1'`); n != 1 {
-		t.Fatalf("%d device.expired events, want 1", n)
+	const (
+		plain    = "a plain 401"
+		unlinked = `"wipe":false`
+		erased   = `"wipe":true`
+	)
+	for name, c := range map[string]struct {
+		reasons []any
+		want    string
+	}{
+		"password change":                   {[]any{"sign_in_again"}, plain},
+		"access revoked":                    {[]any{"access_revoked"}, erased},
+		"password change, access revoked":   {[]any{"sign_in_again", "access_revoked"}, erased},
+		"access revoked, password change":   {[]any{"access_revoked", "sign_in_again"}, erased},
+		"no reason":                         {[]any{nil}, unlinked},
+		"a reason this version can't know":  {[]any{"new_reason"}, unlinked},
+		"password change, then no reason":   {[]any{"sign_in_again", nil}, unlinked},
+		"no reason, then a password change": {[]any{nil, "sign_in_again"}, unlinked},
+		"no reason, then access revoked":    {[]any{nil, "access_revoked"}, erased},
+	} {
+		for _, platform := range []string{"android", "windows"} {
+			t.Run(name+", "+platform, func(t *testing.T) {
+				m, f := multiSSO(t)
+				f.org = "org-a"
+				m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+				m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-b'`)
+				jti := 0
+				notice := func(reason any) {
+					t.Helper()
+					jti++
+					// The token's own time: the next notice covers every link before it.
+					sid := fmt.Sprintf("devices.%d.%d", time.Now().Unix(), jti)
+					if w := postLogout(m.srv, f.reasonToken(t, "sub-a1", sid, fmt.Sprintf("j%d", jti), reason)); w.Code != http.StatusOK {
+						t.Fatalf("reason %v: %d %s", reason, w.Code, w.Body)
+					}
+				}
+				stepUpSession(t, m.st, m.session["a1"], "")
+				device := linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
+				m.exec(t, `UPDATE drive_devices SET platform='`+platform+`'`)
+				ask := func() *httptest.ResponseRecorder {
+					return serve(m.srv, device.request(http.MethodGet, "/api/drive/device", nil))
+				}
+				m.exec(t, `UPDATE users SET status='paused' WHERE id='a1'`)
+				notice("org_not_active")
+				m.exec(t, `UPDATE users SET status='active' WHERE id='a1'`)
+				if got := ask(); got.Code != http.StatusOK {
+					t.Fatalf("after a stopped org's notice: %d", got.Code)
+				}
+				for _, reason := range c.reasons {
+					notice(reason)
+				}
+				got := ask()
+				revoked := strings.Contains(got.Body.String(), "device_revoked")
+				if got.Code != http.StatusUnauthorized || revoked != (c.want != plain) || revoked && !strings.Contains(got.Body.String(), c.want) {
+					t.Errorf("%d %s, want %s", got.Code, got.Body, c.want)
+				}
+			})
+		}
 	}
 }

@@ -17,11 +17,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # The race and strong-key passes run beside everything else.
-  # The real-password API suite can exceed Go's 10-minute package default.
+  # Shard internal/api across 3 runners (scripts/test-api-shard.sh) and run the remaining
+  # packages in parallel so the race gate finishes in ~10m instead of ~30m.
   race:
+    name: race (${{ matrix.leg }})
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [api-1, api-2, api-3, packages]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -29,8 +35,28 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
+          cache: true
       - run: sudo apt-get update && sudo apt-get install -y restic
-      - run: go test -race -count=1 -timeout=40m ./... && go vet ./...
+      - name: Run race shard
+        env:
+          LEG: ${{ matrix.leg }}
+        run: |
+          set -euo pipefail
+          case "$LEG" in
+            api-*)
+              scripts/test-api-shard.sh "${LEG#api-}" 3 -timeout=20m
+              ;;
+            packages)
+              mapfile -t rest < <(go list ./... | grep -vx 'github\.com/Busnes-app/kydrive-server/internal/api')
+              [ "${#rest[@]}" -gt 0 ] || { echo "no non-api packages found"; exit 1; }
+              go test -race -count=1 -timeout=20m "${rest[@]}"
+              go vet ./...
+              ;;
+            *)
+              echo "unknown leg: $LEG" >&2
+              exit 1
+              ;;
+          esac
 
   fips:
     if: github.event.pull_request.draft != true
@@ -89,21 +115,26 @@ jobs:
       # all of them together. Predicate locks have a table of their own, 6,400 too: those of a
       # finished serializable transaction stay while one that overlapped it is open, and with the
       # packages side by side one mostly is. The limit per relation stays what it is by default,
-      # so tests see the same conflicts. A service container cannot take a setting, so it restarts
-      # here.
-      - name: enlarge PostgreSQL's lock tables
+      # so tests see the same conflicts. Finished serializable transactions also have a table, of
+      # ten times max_connections: when a long one of one test (70,000 files handed on) filled it,
+      # PostgreSQL refused every write of another test until that one ended. Both lock tables are
+      # sized by connection too: 128 for each of 1,000. A service container cannot take a setting,
+      # so it restarts here.
+      - name: enlarge PostgreSQL's lock and transaction tables
         env:
           PG: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
           set_pg() { docker exec "$PG" psql -U postgres -c "ALTER SYSTEM SET $1 = $2"; }
-          set_pg max_locks_per_transaction 1024
-          set_pg max_pred_locks_per_transaction 1024
+          set_pg max_connections 1000
+          set_pg max_locks_per_transaction 128
+          set_pg max_pred_locks_per_transaction 128
           set_pg max_pred_locks_per_relation 32
           docker restart "$PG"
           for _ in $(seq 60); do docker exec "$PG" pg_isready -q -h 127.0.0.1 -U postgres && break; sleep 1; done
-          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 1024
-          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_pred_locks_per_transaction')" = 1024
+          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_connections')" = 1000
+          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_locks_per_transaction')" = 128
+          test "$(docker exec "$PG" psql -U postgres -Atc 'SHOW max_pred_locks_per_transaction')" = 128
       - name: test PostgreSQL and S3 packages
         env:
           KY_TEST_POSTGRES_DSN: postgres://postgres:ci@127.0.0.1:5432/postgres?sslmode=disable

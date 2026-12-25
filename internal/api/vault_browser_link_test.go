@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -72,8 +73,12 @@ func TestVaultBrowserScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokenRequest := url.Values{"code": {callback.Query().Get("code")}, "verifier": {linkVerifier}, "publicKey": {base64.StdEncoding.EncodeToString(spki)}}
+	var date string
 	exchange := func(path, site string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", path, strings.NewReader(tokenRequest.Encode()))
+		if date != "" {
+			r.Header.Set("KyDrive-Date", date)
+		}
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		if site != "" {
 			r.Header.Set("Origin", site)
@@ -86,6 +91,18 @@ func TestVaultBrowserScope(t *testing.T) {
 	if out := exchange("/api/devices/token", ""); out.Code != 400 {
 		t.Fatalf("vault code redeemed on native route: %d", out.Code)
 	}
+	// With a clock over 5 minutes off nothing the new device signs would count: it is not linked, and
+	// the code stays good for when the clock is right.
+	for _, by := range []time.Duration{-6 * time.Minute, 6 * time.Minute} {
+		date = strconv.FormatInt(time.Now().Add(by).UnixMilli(), 10)
+		if out := exchange("/api/vault-browser/token", origin); out.Code != 401 || strings.TrimSpace(out.Body.String()) != saysClock {
+			t.Fatalf("a clock %s off: %d %s", by, out.Code, out.Body)
+		}
+	}
+	if devices, err := st.Drive().Devices(t.Context(), "usr_vaultscope"); err != nil || len(devices) != 0 {
+		t.Fatalf("linked with a wrong clock: %v %v", devices, err)
+	}
+	date = strconv.FormatInt(time.Now().Add(-4*time.Minute).UnixMilli(), 10)
 	out = exchange("/api/vault-browser/token", origin)
 	var browser struct {
 		Token string

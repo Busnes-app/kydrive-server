@@ -8,8 +8,55 @@ import (
 	"time"
 )
 
+// orgExportSchema is drive schema 63: whether KyIdentity's list lets the members of an org that is
+// not active sign in to take their data out (suitedir.Org.Export), and whether a device was linked
+// from such a sign-in. The device keeps that itself: its session's row may go before it does.
+// The index lets an erasure read the shares of one workspace alone (heirShares).
+const orgExportSchema = `ALTER TABLE drive_orgs ADD COLUMN export_allowed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_devices ADD COLUMN export_only BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX drive_shares_workspace ON drive_shares(workspace);`
+
+// ErrExportOnly refuses a browser linked from an export-only sign-in on any route but the reads
+// it may use (WithExportReads).
+var ErrExportOnly = errors.New("drive: only the export of a person's data is available")
+
+type exportReadsKey struct{}
+type exportKey struct{}
+
+// WithExportReads admits a browser linked from an export-only sign-in to DeviceAuth. Only a route
+// that changes nothing passes it.
+func WithExportReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exportReadsKey{}, true)
+}
+
+// WithExport makes the reads under ctx ask for exportPrincipal instead of activePrincipal: the
+// caller is such a browser (DevicePrincipal.ExportOnly) or an export-only session. Only reads look
+// at it (memberSQL); every write still asks for an active principal, which an export-only
+// caller's org never gives.
+func WithExport(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exportKey{}, true)
+}
+
+// Exporting reports whether ctx is an export-only caller's (WithExport).
+func Exporting(ctx context.Context) bool { return ctx.Value(exportKey{}) != nil }
+
+// memberSQL is the principal test of a read under ctx for user, a column reference.
+func memberSQL(ctx context.Context, user string) string {
+	if Exporting(ctx) {
+		return exportPrincipal(user)
+	}
+	return activePrincipal(user)
+}
+
+// exportSessionSQL is true when session, a column reference to a session token hash, is an
+// export-only one.
+func exportSessionSQL(session string) string {
+	return `EXISTS(SELECT 1 FROM sessions xs WHERE xs.token_hash=` + session + ` AND xs.export_only)`
+}
+
 // ExportPrincipal is the sole exception to activePrincipal: an active member whose org is
-// scheduled for deletion, enabled for Drive and freshly mirrored. It grants no ordinary access.
+// scheduled for deletion, or suspended while KyIdentity still allows the export, enabled for Drive
+// and freshly mirrored. It grants no ordinary access.
 func (s *Store) ExportPrincipal(ctx context.Context, user string) (bool, error) {
 	var ok bool
 	err := s.db.QueryRowContext(ctx, `SELECT `+exportPrincipal("?"), user).Scan(&ok)
@@ -21,7 +68,7 @@ func (s *Store) ExportPrincipal(ctx context.Context, user string) (bool, error) 
 func ExportPrincipalSQL(user string) string { return exportPrincipal(user) }
 
 func exportPrincipal(user string) string {
-	return `(` + multiTenantSQL + ` AND EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=` + user + ` AND u.status='active' AND ` + orgAvailable("o", "deletion_scheduled") + `))`
+	return `(` + multiTenantSQL + ` AND EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=` + user + ` AND u.status='active' AND ` + orgStanding("o", `(o.status='deletion_scheduled' OR o.status='suspended' AND o.export_allowed=1)`) + `))`
 }
 
 // PersonalExport is a snapshot of the caller's own My files, including trash and every

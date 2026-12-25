@@ -112,8 +112,13 @@ func TestHostedKeepsAnArchivedGroupsFolder(t *testing.T) {
 	if _, err := st.Drive().ApplyOrgs(t.Context(), []suitedir.Org{{ID: org, Status: suitedir.OrgActive, Revision: 1, Enabled: true}}, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Settings().SetSetting(t.Context(), "orgs_fresh_until", strconv.FormatInt(time.Now().Add(drive.OrgsMaxAge).Unix(), 10)); err != nil {
-		t.Fatal(err)
+	for key, value := range map[string]string{
+		"orgs_fresh_until": strconv.FormatInt(time.Now().Add(drive.OrgsMaxAge).Unix(), 10),
+		"test_groups":      "on", // as if a hosted server followed them
+	} {
+		if err := st.Settings().SetSetting(t.Context(), key, value); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ann, err := st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{Provider: "kysignon", Subject: "sub-ann", Username: "ann", Email: "ann@local.test", Active: true, Revision: 1, OrgID: org})
 	if err != nil {

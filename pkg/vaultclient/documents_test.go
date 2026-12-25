@@ -41,8 +41,8 @@ func TestSealRevisionSizeBoundary(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			sealed, err := b.SealRevision(RevisionInput{File: file, Number: 1, Body: make([]byte, size)})
 			if size > plaintextLimit {
-				if err == nil || len(sealed.Body) != 0 || len(sealed.Manifest.Signature) != 0 {
-					t.Fatal("an oversized plaintext produced a signed or encrypted result")
+				if err == nil || len(sealed.Body) != 0 || sealed.Manifest.Digest != "" {
+					t.Fatal("an oversized plaintext produced an encrypted result")
 				}
 				return
 			}
@@ -53,8 +53,8 @@ func TestSealRevisionSizeBoundary(t *testing.T) {
 				t.Fatalf("ciphertext length %d, manifest length %d, wire limit %d",
 					len(sealed.Body), sealed.Manifest.Size, vault.MaxDocumentBytes)
 			}
-			if err := sealed.Manifest.Verify(signer.Public()); err != nil {
-				t.Fatal(err)
+			if signed, err := b.SignRevision(NewTree(sealed.Manifest.Vault), sealed.Manifest); err != nil || signed.Verify(signer.Public()) != nil || signed.After == "" {
+				t.Fatal(signed.After, err)
 			}
 		})
 	}

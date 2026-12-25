@@ -20,6 +20,7 @@ type treeVault struct {
 	records []vault.Record
 	tree    *Tree // the manager's own tree
 	entries []vault.FeedEntry
+	old     bool // changes are signed as before they named their place in the feed
 }
 
 func openTest(t *testing.T, b *Session, records []vault.Record, keys map[string]MemberKey) {
@@ -84,6 +85,10 @@ func (v *treeVault) change(b *Session, own *Tree, in TreeChange) vault.Deletion 
 	if err != nil {
 		v.t.Fatal(err)
 	}
+	if v.old {
+		op.After = ""
+		op = must(op.Sign(b.signing))
+	}
 	v.push(vault.FeedEntry{Op: &op})
 	if err := b.VerifyFeed(own, v.entries[len(v.entries)-1:]); err != nil {
 		v.t.Fatal(err)
@@ -102,16 +107,23 @@ func (v *treeVault) version(file string, number int64) vault.Revision {
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	v.push(vault.FeedEntry{Revision: &sealed.Manifest})
+	signed := oldForm(v.mgr, sealed.Manifest)
+	if !v.old {
+		signed = must(v.mgr.SignRevision(v.tree, sealed.Manifest))
+	}
+	v.push(vault.FeedEntry{Revision: &signed})
 	if err := v.mgr.VerifyFeed(v.tree, v.entries[len(v.entries)-1:]); err != nil {
 		v.t.Fatal(err)
 	}
-	return sealed.Manifest
+	return signed
 }
+
+// oldForm signs a version as before versions named their place in the feed.
+func oldForm(b *Session, r vault.Revision) vault.Revision { return must(r.Sign(b.signing)) }
 
 // verify replays entries on a fresh tree as the editor.
 func (v *treeVault) verify(entries []vault.FeedEntry) (*Tree, error) {
-	tree := NewTree(v.records[0].Vault)
+	tree := NewTree(v.records[0].Vault).Storable()
 	return tree, v.ed.VerifyFeed(tree, entries)
 }
 
@@ -304,6 +316,7 @@ func TestTreeSnapshotAfterFolderRetention(t *testing.T) {
 func TestTreeFeedBackfilledPurge(t *testing.T) {
 	t.Parallel()
 	v := newTreeVault(t)
+	v.old = true
 	file := uuid.NewString()
 	doc, err := v.mgr.currentDocument(file, true)
 	if err != nil {
@@ -318,6 +331,7 @@ func TestTreeFeedBackfilledPurge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sealed.Manifest = oldForm(v.mgr, sealed.Manifest)
 	if _, err := v.verify(renumber([]vault.FeedEntry{{Revision: &one}, {Op: &purge}, {Revision: &sealed.Manifest}})); err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +339,7 @@ func TestTreeFeedBackfilledPurge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	two.Manifest = oldForm(v.mgr, two.Manifest)
 	// An editor's S1 purge: the manager rule covers backfilled purges too.
 	edDoc, err := v.ed.currentDocument(file, true)
 	if err != nil {
@@ -493,4 +508,8 @@ func TestTreeFeedPurgeNeedsManager(t *testing.T) {
 	if _, err := v.verify(renumber(append(slices.Clone(v.entries), vault.FeedEntry{Op: &purge}))); err == nil {
 		t.Fatal("an editor's purge verified")
 	}
+}
+
+func withEntry(entries []vault.FeedEntry, e vault.FeedEntry) []vault.FeedEntry {
+	return renumber(append(append([]vault.FeedEntry{}, entries...), e))
 }

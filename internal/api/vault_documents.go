@@ -36,6 +36,7 @@ func decodeVaultHeader(r *http.Request, name string, out any) error {
 }
 
 func (s *Server) writeVaultVersion(w http.ResponseWriter, r *http.Request, user string) {
+	s.answerAfterBody(w)
 	var rev vault.Revision
 	var cp vault.Checkpoint
 	number, err := strconv.ParseInt(r.PathValue("revision"), 10, 64)

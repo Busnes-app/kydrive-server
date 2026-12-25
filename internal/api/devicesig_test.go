@@ -37,6 +37,9 @@ type signer struct {
 
 var signedNames = []string{"content-range", "depth", "destination", "if", "if-match", "if-none-match", "kydrive-vault-intent", "lock-token", "overwrite", "timeout", "x-oc-mtime"}
 
+// vaultFormat is the header each encrypted page names its format with.
+const vaultFormat = "Kydrive-Vault-Format"
+
 func hexSum(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
 
 // sign sets the signing headers for r, whose body is body.
@@ -64,6 +67,9 @@ func (d *signer) sign(r *http.Request, body []byte) {
 		panic(err)
 	}
 	r.Header.Set("Authorization", "Bearer "+d.token)
+	if _, set := r.Header[vaultFormat]; !set && (strings.HasPrefix(r.URL.Path, "/api/vault") || strings.HasPrefix(r.URL.Path, "/api/drive/people-folders")) {
+		r.Header.Set(vaultFormat, "2")
+	}
 	r.Header.Set("KyDrive-Date", date)
 	r.Header.Set("KyDrive-Nonce", n)
 	r.Header.Set("KyDrive-Content-SHA256", hexSum(body))

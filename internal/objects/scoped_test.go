@@ -24,18 +24,18 @@ func TestScopedStoresAndTrees(t *testing.T) {
 		}
 		return nil, fs.ErrPermission
 	}, All: func(context.Context) ([]objects.Store, error) { return all, nil }}
-	if _, err := st.Create(ctx); !errors.Is(err, fs.ErrPermission) {
+	if _, err := st.Create(ctx, "same"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatal("unscoped create", err)
 	}
 	for _, org := range []string{"a", "b"} {
 		contract(t, objects.Scope(st, org))
 	}
-	a, err := objects.Scope(st, "a").Create(ctx)
+	a, err := objects.Scope(st, "a").Create(ctx, "same")
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.Write([]byte("a"))
-	if err := a.Publish("same"); err != nil {
+	if err := a.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := objects.Scope(st, "b").Open(ctx, "same"); !errors.Is(err, fs.ErrNotExist) {
@@ -58,12 +58,12 @@ func TestScopedStoresAndTrees(t *testing.T) {
 	}, All: func(context.Context) ([]objects.Tree, error) { return trees, nil }}
 	treeContract(t, objects.ScopeTree(tr, "a"))
 	treeContract(t, objects.ScopeTree(tr, "b"))
-	draft, err := objects.Scope(tr.Sub("session"), "a").Create(ctx)
+	draft, err := objects.Scope(tr.Sub("session"), "a").Create(ctx, "segment")
 	if err != nil {
 		t.Fatal(err)
 	}
 	draft.Write([]byte("segment"))
-	if err := draft.Publish("segment"); err != nil {
+	if err := draft.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	count := 0

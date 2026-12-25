@@ -144,6 +144,24 @@ refuses to start below 4 (2 for requests, 2 for the locks); budget the database 
 a deposit already sealing or uploading when its session dies finishes. Multi-mode startup
 and acceptance gates all remain.
 
+### Long transactions
+
+KyDrive's transactions are serializable. While one that writes stays open, PostgreSQL has to remember
+every other transaction that ends. It has room for about 10 times `max_connections` of them; once that is
+full, it refuses other people's writes until the long one ends, and they get an error to try again
+(`503`). With `max_connections` 300 that is about 3,000 transactions, so a transaction of 10 seconds does
+harm from about 300 transactions a second on the whole PostgreSQL server, other databases included.
+
+KyDrive keeps its own short: what deletes files asks the database a fixed number of questions, and a deleted
+account or organization goes in steps of 1,000 files. One case can take longer: **a single shared
+folder with very many files that is handed on because its owner's account was deleted.** It moves in one
+transaction, so that nobody sees half of it, at about a second for each 10,000 files.
+
+Watch for `transaction_retries_exhausted` in KyDrive's log and for transactions open for more than 5
+seconds (`SELECT pid, now()-xact_start, state FROM pg_stat_activity WHERE xact_start < now() - interval '5 s'`).
+A session somebody left open in a console or a backup tool has the same effect. If it happens with work that
+belongs there, raise `max_connections`: the room grows with it, also when the connections stay unused.
+
 
 ## Hosted object storage and cells (end-to-end test and hosted builds only)
 
@@ -194,8 +212,25 @@ configuration fingerprint; credential rotation does not change the destination i
 Every object is under `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` (owner, 2026-11-28: one bucket per cell can serve every suite app; a KyDrive purge, list or GC never addresses keys outside the prefix, `TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`; no live hosted install existed, so no object moved): `blobs/`, `staging/` or `view/`. The home is fixed after KyIdentity assigns it. The replica configuration check must approve the cell list before activation; a refused
 startup leaves serving cells and directory freshness untouched. Dropping a
 cell at a validated restart immediately blocks its existing principals and exports; a regioned KyPost
-peer resolves only through that org's `home_region`. Configure a bucket lifecycle rule to
-abort incomplete multipart uploads left by a killed process.
+peer resolves only through that org's `home_region`.
+
+Configure this lifecycle rule on the bucket. It aborts the multipart uploads that a killed process
+left, which cost storage and appear in no list of objects. No write of KyDrive lasts longer than three
+hours, so never set less than one day. Setting a lifecycle configuration replaces the whole one: add
+the rule to those the bucket has. A rule with the same part for the whole bucket is enough.
+
+```xml
+<Rule>
+  <ID>abort-incomplete-uploads</ID>
+  <Filter><Prefix></Prefix></Filter>
+  <Status>Enabled</Status>
+  <AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload>
+</Rule>
+```
+
+A file larger than 64 MiB goes to the bucket in parts while it arrives, so an upload takes at most
+64 MiB in `<KY_DATA_DIR>/object-spool`. Drafts a killed process left there are removed hourly, once
+they are over two and a half hours old.
 
 Only a sealed blob of at most 64 MiB gets a hedged PUT. A primary still pending at the
 configured delay can start one second PUT, with the same key and sealed bytes. The first

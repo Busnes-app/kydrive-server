@@ -239,9 +239,13 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 	}
 	stamp := at.UTC().Format(time.RFC3339Nano)
 	// Suite group workspaces are kept forever (suitegroups.go).
-	// A suspended org's deleted workspaces wait (orgRetains).
-	expired := `deleted_at!='' AND julianday(?)-julianday(deleted_at)>? AND id NOT IN (SELECT workspace FROM drive_suite_groups) AND ` + orgRetains("drive_workspaces")
-	ids, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE `+expired+` ORDER BY deleted_at`, stamp, days)
+	// A suspended org's deleted workspaces wait (orgRetains). After a restore one with an encrypted folder has
+	// all its time again: what came after the backup, a restored workspace too, is lost, and the folder
+	// can't be opened to compare.
+	expired := `deleted_at!='' AND julianday(?1)-julianday(deleted_at)>?2 AND id NOT IN (SELECT workspace FROM drive_suite_groups) AND ` + orgRetains("drive_workspaces") + `
+AND NOT EXISTS(SELECT 1 FROM drive_vaults v WHERE v.workspace=drive_workspaces.id AND (v.restored>?3 OR v.feed_restored>?3))`
+	restored := at.AddDate(0, 0, -days).UnixMilli()
+	ids, err := column(ctx, s.db, `SELECT id FROM drive_workspaces WHERE `+expired+` ORDER BY deleted_at`, stamp, days, restored)
 	if err != nil {
 		return nil, err
 	}
@@ -251,26 +255,14 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			b = nil
 			var org string
-			err := tx.QueryRowContext(ctx, `SELECT org_id FROM drive_workspaces WHERE id=? AND `+expired, id, stamp, days).Scan(&org)
+			err := tx.QueryRowContext(ctx, `SELECT org_id FROM drive_workspaces WHERE id=?4 AND `+expired, stamp, days, restored, id).Scan(&org)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil // restored meanwhile
 			}
 			if err != nil {
 				return err
 			}
-			candidates, err := column(ctx, tx, `SELECT DISTINCT v.blob FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?`, id)
-			if err != nil {
-				return err
-			}
-			counts, err := run(ctx, tx, id, []step{
-				// Rows left by the removed Euro-Office (D10), until a schema version drops the tables.
-				{"", `DELETE FROM drive_editor_saves WHERE key IN (SELECT key FROM drive_editor_documents WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?))`},
-				{"", `DELETE FROM drive_editor_documents WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-				{"", `DELETE FROM drive_editor_sessions WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-				{"versions", `DELETE FROM drive_versions WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-				{"files", `DELETE FROM drive_files WHERE workspace=?`},
-				{"folders", `DELETE FROM drive_folders WHERE workspace=?`},
-			})
+			ids, counts, err := purgeItems(ctx, tx, id)
 			if err != nil {
 				return err
 			}
@@ -292,10 +284,6 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 			if err != nil {
 				return err
 			}
-			ids, err := unreferenced(ctx, tx, candidates)
-			if err != nil {
-				return err
-			}
 			b = inOrg(org, append(ids, vaultBlobs...))
 			return event(WithOrg(ctx, org), tx, "system", "workspace.purged", id+counts+rest)
 		})
@@ -307,13 +295,27 @@ func (s *Store) PurgeDeletedWorkspaces(ctx context.Context, at time.Time, days i
 	return blobs, nil
 }
 
-// step is one statement over a workspace ID; a labelled step's row count goes into the event.
+// step is one statement over a workspace ID (runArgs: over the caller's parameters); a labelled step's row count goes into the event.
 type step struct{ label, query string }
 
 func run(ctx context.Context, tx *sql.Tx, workspace string, steps []step) (string, error) {
+	return runArgs(ctx, tx, steps, workspace)
+}
+
+// purgeItems deletes a workspace's files and folders, and returns the blobs left unreferenced.
+func purgeItems(ctx context.Context, tx *sql.Tx, workspace string) (blobs []string, counts string, err error) {
+	blobs, counts, _, err = purgeSet(ctx, tx, `SELECT f.id FROM drive_files f WHERE f.workspace=?1`, workspace)
+	if err != nil {
+		return nil, "", err
+	}
+	folders, err := run(ctx, tx, workspace, []step{{"folders", `DELETE FROM drive_folders WHERE workspace=?`}})
+	return blobs, counts + folders, err
+}
+
+func runArgs(ctx context.Context, tx *sql.Tx, steps []step, args ...any) (string, error) {
 	out := ""
 	for _, c := range steps {
-		res, err := tx.ExecContext(ctx, c.query, workspace)
+		res, err := tx.ExecContext(ctx, c.query, args...)
 		if err != nil {
 			return "", err
 		}
