@@ -216,6 +216,25 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   }
   await guest.close();
 
+  // Replace keeps the version before: it saves from Version history until a manager deletes it.
+  await page.goto('/#/drive');
+  await expect(page.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  await page.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: Buffer.from(`${marker} second`) });
+  await page.getByRole('button', { name: 'Replace (new version)' }).click();
+  await expect(page.getByRole('row').filter({ hasText: name }).getByText(`${marker.length + 7} B`).filter({ visible: true })).toHaveCount(1, { timeout: 20000 });
+  await page.getByRole('button', { name: `Actions for ${name}` }).click();
+  await page.getByRole('menuitem', { name: 'Version history' }).click();
+  const versions = page.getByRole('dialog', { name: 'Version history' });
+  await expect(versions.getByRole('row').filter({ hasText: 'Version 2' })).toContainText('Current');
+  const [older] = await Promise.all([page.waitForEvent('download'), versions.getByRole('button', { name: 'Download version 1' }).click()]);
+  expect(Buffer.compare(await readFile(await older.path()), content)).toBe(0);
+  await expect(versions.getByRole('button', { name: 'Delete version 2' })).toHaveCount(0);
+  await versions.getByRole('button', { name: 'Delete version 1' }).click();
+  await page.getByRole('button', { name: 'Delete version', exact: true }).click();
+  await expect(versions.getByRole('button', { name: 'Download version 1' })).toHaveCount(0, { timeout: 20000 });
+  await expect(versions.getByRole('button', { name: 'Download version 2' })).toBeVisible();
+  await versions.getByRole('button', { name: 'Close' }).last().click();
+
   const secrets = [marker, name, PASSPHRASE, recovery];
   const forms = secrets.flatMap(s => [s, encodeURIComponent(s), Buffer.from(s).toString('base64').slice(0, 16)]);
   expect(sent.some(r => r.url.includes('/api/vault-uploads/'))).toBe(true);

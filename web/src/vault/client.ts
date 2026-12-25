@@ -32,6 +32,7 @@ export function vaultConfigFrom(v: unknown): VaultConfig | null {
 }
 // name_error marks an item whose sealed name did not verify; it lists without a usable name.
 export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; size?: number; name: string; name_error?: boolean };
+export type Version = { number: number; size: number };
 export type Entitled = { user_id: string; name: string; role: string };
 // Undecided is somebody whom a restored workspace lists with a role that a later change took away;
 // now is their role in the vault, '' if they are not in it.
@@ -1820,6 +1821,14 @@ export class VaultSession {
     const out: Item[] = [], queue = [''], seen = new Set<string>();
     while (queue.length) for (const it of this.list(queue.shift()!)) if (!seen.has(it.id)) { seen.add(it.id); out.push(it); if (it.kind === 'folder') queue.push(it.id); }
     return out;
+  }
+
+  // versions lists a file's versions that are still kept, newest first, as the signed history has them.
+  versions(file: string): Version[] {
+    if (!this.checked) throw new Error(UNCHECKED);
+    const v = this.b.call<unknown>('treeVersions', { File: file });
+    if (!Array.isArray(v) || !v.every(x => record(x) && typeof x.number === 'number' && typeof x.size === 'number')) throw invalid();
+    return v as Version[];
   }
 
   // change signs a tree statement on the verified head and posts it as a write with its intent

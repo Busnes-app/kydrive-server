@@ -22,10 +22,10 @@ const json = (v: unknown, status = 200, headers: Record<string, string> = {}) =>
 
 type Member = { user: string; fingerprint: string; role: string };
 type Rec = { vault: string; sequence: number; signer: string; change?: string; state: { members: Member[] } };
-type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string };
+type Op = { vault: string; file: string; action: string; revision?: number; kind: string; parent?: string; name?: string };
 // A feed entry is a tree statement or a manager's restart into a later epoch.
 // intent is the write's intent ID, which the fake server keeps with the entry it committed.
-type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number } & Record<string, unknown>; intent?: string };
+type FeedEntry = { seq: number; op?: Op; version?: { file: string; number: number }; restart?: { epoch: number } & Record<string, unknown>; intent?: string };
 type Head = { log: string; sequence: number };
 export const feedLog = (vault: string, epoch: number) => epoch === 0 ? 'feed-' + vault : `feed-${vault}-${epoch}`;
 type Node = { id: string; kind: string; parent: string; state: string; latest: number; sealed: string };
@@ -64,6 +64,7 @@ export class FakeVault {
   conflicts = 0;
   closed: number[] = [];
   private tree = new Map<string, Node>();
+  private purgedVersions = new Set<string>();
   private cursor = 0;
   private said = new Set<string>(); // every statement in the verified feed
   // confirmed: as the adapter, nothing is listed or signed until the device showed the feed.
@@ -393,6 +394,7 @@ export class FakeVault {
           this.cursor = e.seq;
           this.confirmed = false;
           if (e.restart) { this.epoch = e.restart.epoch; this.epochStart = e.seq - 1; this.epochs.push(this.epoch); continue; }
+          if (e.version) this.tree.get(e.version.file)!.latest = e.version.number;
           if (!e.op) continue; // a version's revision entry
           this.said.add(JSON.stringify(e.op));
           const op = e.op, node = this.tree.get(op.file);
@@ -400,6 +402,7 @@ export class FakeVault {
           else if (op.action === 'move' && node) Object.assign(node, { parent: op.parent ?? '', sealed: op.name });
           else if (op.action === 'trash' && node) node.state = 'trashed';
           else if (op.action === 'restore' && node) node.state = 'live';
+          else if (op.action === 'purge' && op.revision) this.purgedVersions.add(`${op.file}:${op.revision}`);
           else if (op.action === 'purge') this.tree.delete(op.file);
         }
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
@@ -413,7 +416,8 @@ export class FakeVault {
       case 'treeHolds': { if (!this.confirmed) throw new Error('unconfirmed tree'); return JSON.stringify(this.versions.get(String(input.file))?.manifest) === JSON.stringify(input); }
       case 'treeHoldsOp': if (!this.confirmed) throw new Error('unconfirmed tree'); return this.said.has(JSON.stringify(input));
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
-      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID() };
+      case 'treeVersions': { if (!this.confirmed) throw new Error('unconfirmed tree'); const f = String(input.File), n = this.tree.get(f)?.latest ?? 0; return Array.from({ length: n }, (_, i) => ({ number: n - i, size: 1536 })).filter(v => !this.purgedVersions.has(`${f}:${v.number}`)); }
+      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, revision: input.Revision, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID() };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;

@@ -204,6 +204,9 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "treeHolds", sealed.Manifest, nil); e == "" {
 		t.Fatal("told a version of an unconfirmed tree")
 	}
+	if e := call(t, "treeVersions", map[string]string{"File": file}, nil); e == "" {
+		t.Fatal("listed the versions of an unconfirmed tree")
+	}
 	if e := call(t, "treeHoldsOp", op, nil); e == "" {
 		t.Fatal("told a statement of an unconfirmed tree")
 	}
@@ -217,6 +220,12 @@ func TestBrowserVaultActions(t *testing.T) {
 	must(t, "treeHolds", later, &next)
 	if !held || other1 || next {
 		t.Fatalf("treeHolds answered %v, %v, %v", held, other1, next)
+	}
+	var listed, none []treeVersion
+	must(t, "treeVersions", map[string]string{"File": file}, &listed)
+	must(t, "treeVersions", map[string]string{"File": uuid.NewString()}, &none)
+	if len(listed) != 1 || listed[0] != (treeVersion{1, int64(len(body))}) || none == nil || len(none) != 0 {
+		t.Fatalf("treeVersions answered %+v and %+v", listed, none)
 	}
 	// The statement itself, not another one that says the same.
 	var said, unsaid bool
