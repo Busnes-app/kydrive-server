@@ -854,8 +854,9 @@ export class VaultSession {
     localStorage.setItem(verifiedName(this.user), JSON.stringify({ ...this.verifiedKeys(), [m.user]: m.fingerprint }));
   }
 
-  // forgetPin drops a changed pin after the user confirmed the change out of band.
-  forgetPin(kind: 'vault' | 'key', id: string) { const p = this.pins(); if (kind === 'vault') delete p.vaults[id]; else delete p.keys[id]; this.savePins(p); }
+  // acceptKey pins the one key of an account that the user confirmed out of band (PinChanged): any
+  // other key is asked about again, also when the next opening fails.
+  acceptKey(id: string, fingerprint: string) { const p = this.pins(); p.keys[id] = fingerprint; this.savePins(p); }
 
   private witnessPath(log: string) { return `/api/vault-witness/${encodeURIComponent(log)}`; }
   // about names the vault a witness request is for: the server passes on only its logs.
