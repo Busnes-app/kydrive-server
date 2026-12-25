@@ -57,6 +57,8 @@ describe('names', () => {
     ['ends with dot.', 'ends with dot_'], ['ends with space ', 'ends with space_'], ['..', '__'], ['', '_'],
     ['CON', '_CON'], ['nul.txt', '_nul.txt'], ['com1.tar.gz', '_com1.tar.gz'], ['console.txt', 'console.txt'],
     ['page.url', 'page.url_'], ['x.LNK', 'x.LNK_'], ['e\u0301.txt', '\u00e9.txt'], ['日本語.pdf', '日本語.pdf'],
+    ['invoice\u202efdp.exe', 'invoice_fdp.exe'], ['a\u2066b\u2069c.txt', 'a_b_c.txt'], ['\u200fx.txt', '_x.txt'], ['x.lnk\u200b', 'x.lnk_'], ['x\u0085\u2028y', 'x__y'],
+    ['\u0645\u06cc\u200c\u062e.txt', '\u0645\u06cc\u200c\u062e.txt'], ['\ud83d\udc69\u200d\ud83d\udcbb.txt', '\ud83d\udc69\u200d\ud83d\udcbb.txt'],
   ])('%j becomes %j', (name, want) => { expect(safeName(name, new Set())).toBe(want); });
 
   it('numbers names that differ only in upper and lower case, or in how an accent is written', () => {
@@ -106,6 +108,23 @@ describe('plan', () => {
     expect((await planned(f, [{ ...MINE[0], accepted: ['another question'] }])).closed).toHaveLength(1);
     expect((await planned(f, [{ ...MINE[0], accepted: ['unknown'] }])).files).toHaveLength(2);
     expect(f.confirmed).toEqual(['v1']); // the files view need not ask again
+  });
+});
+
+describe('a name', () => {
+  it('that hides its ending is changed, and the list says so', async () => {
+    const p = await planned(new Files({ v1: [file('a', 'invoice\u202efdp.exe')] }));
+    expect(p.renamed).toEqual([{ from: 'My files/invoice\u202efdp.exe', to: 'My files/invoice_fdp.exe' }]);
+  });
+
+  it('that this browser refuses is that file\'s or folder\'s problem, and the rest is saved', async () => {
+    const f = new Files({ v1: [folder('d1', 'bad one'), file('a', 'inside.txt', 'd1'), file('b', 'bad.txt'), file('c', 'good.txt')] }), root = new FakeFolder();
+    root.refuses = n => n.startsWith('bad');
+    const p = await planned(f), r = await save(f.session, p, intoFolder(root.handle), options());
+    expect(r.stopped).toBe('');
+    expect(Object.keys(root.files())).toEqual(['My files/good.txt']);
+    expect(r.problems.map(x => x.path).sort()).toEqual(['My files/bad one', 'My files/bad one/inside.txt', 'My files/bad.txt']);
+    expect(new Set(r.problems.map(x => x.reason))).toEqual(new Set(['This browser refuses its name.']));
   });
 });
 
@@ -316,6 +335,7 @@ describe('save into a folder', () => {
     ['the server stays away', () => new TypeError('Failed to fetch'), 'could not be reached for several minutes'],
     ['the sign-in ended', () => new HttpError('device_revoked', 401, '', '', '', false), 'Your sign-in ended'],
     ['the browser was removed', () => new HttpError('device_wipe_pending', 401), 'This browser was removed'],
+    ['the organization may not export any more', () => new HttpError('Your organization is not active', 403, 'org_not_active'), 'Access has ended'],
     ['the browser was wiped', () => new DeviceWiped(), 'This browser was removed'],
   ])('stops, and says why, when %s', async (_name, error, want) => {
     const f = two();

@@ -63,7 +63,7 @@ func TestServeExportBrowser(t *testing.T) {
 	page := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/__test/stop":
-			if _, err := m.db.Exec(`UPDATE drive_orgs SET status='suspended',export_allowed=1 WHERE id=?`, org); err != nil {
+			if _, err := m.db.Exec(`UPDATE drive_orgs SET status='suspended',export_allowed=revision WHERE id=?`, org); err != nil {
 				http.Error(w, err.Error(), 500)
 				return
 			}
