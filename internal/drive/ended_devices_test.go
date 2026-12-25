@@ -30,6 +30,12 @@ func endedAccount(t *testing.T) *ended {
 	return &ended{t: t, st: st, d: st.Drive(), ann: signIn(t, st.Drive(), "ann", "sid-ann"), user: "ann", rev: 10}
 }
 
+// mfaReset is KyIdentity's word, signed now, that the person's second factor was reset.
+func (e *ended) mfaReset() error {
+	now := time.Now()
+	return e.st.Users().RevokeDirectoryCredentials(context.Background(), "sub-ann", now, fmt.Sprint(now.UnixNano()))
+}
+
 func (e *ended) link(grant string) string {
 	e.t.Helper()
 	token, _, err := redeemFor(e.t, e.d, e.ann, grant)
@@ -247,7 +253,7 @@ func TestExpiredLinkKeepsFilesOfAnActiveAccount(t *testing.T) {
 	}
 	ends := map[string]func(e *ended, id string) error{
 		"removed without a wipe": func(e *ended, id string) error { return e.d.RevokeDevice(ctx, "ann", id, false, false) },
-		"second factor reset":    func(e *ended, _ string) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") },
+		"second factor reset":    func(e *ended, _ string) error { return e.mfaReset() },
 		"signed out everywhere": func(e *ended, _ string) error {
 			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", now.Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: now.Add(time.Minute)})
 			return err
@@ -322,7 +328,7 @@ func TestOtherRevocationsDoNotWipe(t *testing.T) {
 		end  func(e *ended) error
 		told func(e *ended, when, token string)
 	}{
-		"second factor reset": {func(e *ended) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") }, (*ended).unknown},
+		"second factor reset": {(*ended).mfaReset, (*ended).unknown},
 		"signed out everywhere": {func(e *ended) error {
 			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: time.Now().Add(time.Minute)})
 			return err
@@ -655,15 +661,14 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 		arg  any
 		goes func(*orgs) error
 		over bool // unlinked, and told so for long enough, before the org is deleted
-		stay bool // in a deleted org the whole step is refused, as it can't log it, and the rows stay
 	}{
-		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, false, false},
-		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, false, false},
-		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, false, false},
-		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, true, false},
-		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, true, false},
-		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, false, true},
-		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, false, true},
+		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, false},
+		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, false},
+		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, false},
+		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, true},
+		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, true},
+		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, false},
+		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, false},
 	} {
 		for _, gone := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, org gone %v", name, gone), func(t *testing.T) {
@@ -687,8 +692,7 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 				if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); n != 2 {
 					t.Fatalf("the purge did not wait: %d devices", n)
 				}
-				stays := gone && c.stay
-				if err := c.goes(o); (err != nil) != stays {
+				if err := c.goes(o); err != nil {
 					t.Fatal(err)
 				}
 				want := 2

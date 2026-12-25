@@ -810,7 +810,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 						return nil, err
 					}
 				}
-				if status == "inactive" || d.KeepFiles {
+				if status == "inactive" {
 					old := drive.ForbiddenWipes
 					if d.KeepFiles {
 						old = drive.AllWipes
@@ -1095,41 +1095,62 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 	})
 }
 
-func (u *userStore) RevokeDirectoryCredentials(ctx context.Context, id string) error {
-	return qmark.Retry(ctx, func() error {
-		var subject string
-		err := u.store.db.QueryRowContext(ctx, u.store.rebind(`SELECT COALESCE(sso_subject, '') FROM users WHERE id = ? AND sso_provider IN ('scim', 'kysignon')`), id).Scan(&subject)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
+func (u *userStore) RevokeDirectoryCredentials(ctx context.Context, subject string, at time.Time, event string) error {
+	const provider = "kysignon"
+	done := "reset:" + event
+	if known, err := u.store.noted(ctx, u.store.db, done); err != nil || known {
+		return err
+	}
+	// The ID token's iat has whole-second precision, so the cutoff rounds up, as a back-channel logout's
+	// does. A callback holding an older one must not sign in after this, one of a first login included.
+	cutoff := at.Add(time.Second)
+	if err := u.store.fenceSSOSubject(ctx, provider, subject, cutoff, u.store.now().Add(SSOLogoutFence)); err != nil {
+		return err
+	}
+	return u.store.inTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, u.store.rebind(`SELECT id FROM users WHERE sso_subject = ? AND sso_provider IN ('scim', 'kysignon')`), subject)
 		if err != nil {
 			return err
 		}
-		// A callback holding a pre-reset ID token must not sign in after this. iat has whole-second
-		// precision, so the cutoff rounds up, as a back-channel logout's does.
-		now := time.Now()
-		if subject != "" {
-			if err := u.store.fenceSSOSubject(ctx, "kysignon", subject, now.Add(time.Second), now.Add(SSOLogoutFence)); err != nil {
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				break
+			}
+			ids = append(ids, id)
+		}
+		if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM sessions WHERE user_id = ? AND created_at < ?`), id, cutoff.UTC()); err != nil {
 				return err
 			}
 		}
-		tx, err := u.store.db.BeginTx(ctx, nil)
-		if err != nil {
+		if err := u.store.drive.RevokeSSOSubjectGrants(ctx, tx, provider, subject, cutoff); err != nil {
 			return err
 		}
-		defer tx.Rollback()
-		if err := u.store.revokeGrants(ctx, tx, id); err != nil {
+		if _, err := u.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, "", cutoff, drive.LinksExpired); err != nil {
 			return err
 		}
-		if err := u.store.drive.RequireSignInAgain(ctx, tx, id); err != nil {
-			return err
+		for _, id := range ids {
+			if gone, err := drive.InDeletedOrg(ctx, tx, id); err != nil {
+				return err
+			} else if gone {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions, device links and service tokens ended", "", time.Now().UTC()); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions, device links and service tokens ended", "", time.Now().UTC()); err != nil {
-			return err
-		}
-		return tx.Commit()
+		return u.store.note(ctx, tx, LogoutToken{JTI: done, Expires: u.store.now().Add(resetRepeats)})
 	})
 }
+
+// resetRepeats is how long a two-step reset that was carried out is known by its event's ID. KyIdentity
+// signs each delivery anew, so only the ID tells a repeat after a lost answer from another reset.
+const resetRepeats = 30 * 24 * time.Hour
 
 // newerThan compares an event's revision to the account's last one. An equal revision is a
 // redelivery, so a tie goes to the restrictive event: disabling or deleting applies, enabling does not.

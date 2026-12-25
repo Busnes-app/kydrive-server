@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
@@ -58,18 +59,28 @@ WHERE room=? AND history_bytes<?`, r.Bytes, r.Bytes, r.Bytes, r.Room, r.Bytes); 
 
 // ReserveVaultHistory admits a write of bytes to room of the grant's binding when it fits the
 // vault's quota, and reserves the bytes until a measurement covers them. A room already over
-// quota refuses every write. An ephemeral (34-character) room stores nothing.
-func (s *Store) ReserveVaultHistory(ctx context.Context, grant VaultRelayGrant, room string, bytes int64) error {
+// quota refuses every write. An ephemeral (34-character) room stores nothing. Each attempt checks the
+// grant anew: the one before may have waited for a storage report.
+func (s *Store) ReserveVaultHistory(ctx context.Context, grant VaultRelayGrant, room string, bytes int64, clock func() time.Time) error {
 	if bytes < 0 || bytes > 1<<20 || !vault.ValidRoom(room) {
 		return vault.ErrInvalid
 	}
 	return retryPool(ctx, historyPoolWait, func() error {
 		return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+			if err := s.lockVaultQuota(ctx, tx, grant.Org, grant.Vault); err != nil {
+				return err
+			}
+			if err := grant.check(ctx, tx, room, "", true, clock); err != nil {
+				return err
+			}
 			if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, bytes, s.pg, true); err != nil || len(room) != 32 {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `UPDATE drive_vault_rooms SET history_pending=history_pending+?,history_pending_at=unixepoch()
-WHERE room=? AND binding_id=?`, bytes, room, grant.Binding)
+			n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_vault_rooms SET history_pending=history_pending+?,history_pending_at=unixepoch()
+WHERE room=? AND binding_id=?`, bytes, room, grant.Binding))
+			if err == nil && n != 1 {
+				err = vault.ErrDenied // retired meanwhile
+			}
 			return err
 		})
 	})
