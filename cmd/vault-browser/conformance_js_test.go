@@ -214,6 +214,15 @@ func (d *webDevice) async(action string, t vaulttest.Transport, ack []string) (v
 // Open is the page's flow: an open that asks for an acknowledgement stores nothing, and a user
 // who chooses to open the restored copy opens again acknowledging the restart it named.
 func (d *webDevice) Open(t vaulttest.Transport, ack bool) (res vaulttest.Result, err error) {
+	// The newest date accepted stays with the page, whichever Session an open leaves it.
+	newest := d.b.vault.Witnessed()
+	defer func() {
+		now := d.b.vault.Witnessed()
+		accepted := res.Shown != nil || slices.Contains([]string{vaulttest.RolledBack, vaulttest.Behind, vaulttest.AckRequired}, res.Code)
+		if err == nil && (now < newest || accepted && now == 0) {
+			err = fmt.Errorf("%s: the newest date accepted is %d, was %d", res.Code, now, newest)
+		}
+	}()
 	err = d.use(func() error {
 		var acks []string
 		res, err = d.async("rollbackOpen", t, nil)
