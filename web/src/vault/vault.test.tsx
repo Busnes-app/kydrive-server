@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Kept } from './client';
-import { toBase64, wrap } from './bridge';
+import { ClockWrong, toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Histories } from './history';
-import { PAUSED } from '../pages/drive/client';
+import { HttpError, PAUSED } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -205,7 +205,7 @@ describe('vault client', () => {
   }, BIG_FILE);
 
   // Every request an upload makes can meet a stop: it is sent again, signed anew, until it is answered.
-  it('waits out a stopped org at each step of an upload and seals only once', async () => {
+  it('waits out a stopped org at each step of an upload, and seals again only what was cancelled with it', async () => {
     const { s, vault } = await readyVault();
     const stoppedAt: string[] = [], heard: boolean[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -221,10 +221,10 @@ describe('vault client', () => {
       await done;
     } finally { vi.useRealTimers(); }
     for (const step of ['POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id', 'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id']) expect(stoppedAt).toContain(step);
-    expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+    expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(2);
     expect([heard[0], heard.at(-1)]).toEqual([true, false]);
     expect(s.list('').map(i => i.name)).toEqual(['p.bin']);
-    expect(fake.uploads.size).toBe(1);
+    expect([...fake.uploads.values()].map(u => !!u.done)).toEqual([false, true]); // ending the first one met a stop too: it expires
   }, BIG_FILE); // hashed again after each stop
 
   // The pause may start right after the server took a write: what it took is not sent again.
@@ -302,7 +302,7 @@ describe('vault client', () => {
         return new Response('proxy', { status });
       });
       const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
-      // Unsaved, a 5xx is asked again, and a 409 for the item is a change by somebody else.
+      // Unsaved, a 5xx is tried again, a version sealed anew, and a 409 for the item is a change by somebody else.
       const refused = !saved && status < 500 && !(what === 'item' && status === 409);
       vi.useFakeTimers({ toFake: ['setTimeout'] });
       try {
@@ -313,14 +313,15 @@ describe('vault client', () => {
         expect(kept.sending !== undefined).toBe(refused && what === 'item');
         if (refused) await send();
       } finally { vi.useRealTimers(); }
-      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(refused && what === 'version' ? 2 : 1);
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(!saved && what === 'version' ? 2 : 1);
       expect(fake.requests.filter(r => r.method === 'POST' && r.url.endsWith('/complete'))).toHaveLength(1);
       expect(fake.requests.filter(r => r.method === 'POST' && r.url.includes('/items/'))).toHaveLength(1);
       expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
     });
 
-  // A success is no proof either: something in between can answer in place of the server. The page asks
-  // again until the checked tree has exactly this version, and this item.
+  // A success is no proof either: something in between can answer in place of the server. The page goes on
+  // until the checked tree has this item, or, once, the file as a new version of its own: the one that
+  // was not there was cancelled, and is never sent again.
   for (const [what, step, replace] of [['version of a new file', /\/complete$/, false], ['new version', /\/complete$/, true], ['item', /\/items\//, false]] as const) for (const always of [false, true])
     it(`does not take a success for the ${what} that never reached the server for saved${always ? ', however often' : ''}`, async () => {
       const { s, vault } = await readyVault();
@@ -338,14 +339,15 @@ describe('vault client', () => {
       try {
         const first = send().then(() => 'saved', (e: Error) => e.message);
         await elapse(first);
-        expect([await first, why, swallowed]).toEqual(always ? [MAYBE_SAVED, [CHECKING, CHECKING, CHECKING], 4] : ['saved', [CHECKING], 1]);
+        if (what === 'item') expect([await first, why, swallowed]).toEqual(always ? [MAYBE_SAVED, [CHECKING, CHECKING, CHECKING], 4] : ['saved', [CHECKING], 1]);
+        else expect([await first, why, swallowed]).toEqual(always ? [expect.stringContaining('the workspace does not have it'), [AGAIN], 2] : ['saved', [AGAIN], 1]);
         if (always) {
           expect(s.list('').map(i => version(i.id))).toEqual(replace ? [1] : []);
           off = true;
           await send();
         }
       } finally { vi.useRealTimers(); }
-      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(what === 'item' ? 1 : always ? 3 : 2);
       expect(s.list('').map(i => [i.name, version(i.id)])).toEqual([['a.txt', replace ? 2 : 1]]);
       expect(kept.sending).toBeUndefined();
     });
@@ -484,10 +486,10 @@ describe('vault client', () => {
     return { s, send, kept, seals: () => call.mock.calls.filter(([action]) => action === 'sealBegin').length };
   };
 
-  for (const session of ['is gone', 'lost some of it']) it(`seals a file again, with nothing of the first try, when its completion never arrived and its session ${session}`, async () => {
+  for (const session of ['is gone', 'lost some of it', 'has all of it']) it(`seals a file again, with nothing of the first try, when its completion never arrived and its session ${session}`, async () => {
     let once = false;
     const { s, send, seals } = await again(() => {
-      if (!once) for (const u of fake.uploads.values()) if (session === 'is gone') u.done = true; else u.parts.pop();
+      if (!once) for (const u of fake.uploads.values()) if (session === 'is gone') u.done = true; else if (session === 'lost some of it') u.parts.pop();
       once = true;
       return undefined;
     });
@@ -498,27 +500,48 @@ describe('vault client', () => {
     expect(second[0]).not.toBe(first[0]);
     expect(second[1].file).not.toBe(first[1].file);
     expect(second[1].manifest).not.toEqual(first[1].manifest);
-    expect(first[1].done).toBe(true); // a session that lost something was ended
+    expect(first[1].done).toBe(true); // its room is free again
     // Nothing is sent for the first one once the second began.
     const all = fake.requests.map(r => r.url);
     expect(all.slice(all.lastIndexOf(`/api/vaults/${second[1].vault}/files/${second[1].file}/uploads`)).filter(u => u.includes(first[0]) || u.includes(first[1].file))).toEqual([]);
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
   });
 
-  // Only KyDrive's own answer says that a session is gone: until then the file stays as it is.
+  // The check cancelled the first version for good, so nothing depends on what becomes of its session.
   for (const [what, answer] of [
     ['no answer', async () => { throw new TypeError('network'); }], ['a server error', async () => Response.json({ error: 'busy' }, { status: 503 })],
     ['a 404 that is not KyDrive\'s', async () => new Response('<h1>Not found</h1>', { status: 404 })], ['an answer that can\'t be read', async () => new Response('<h1>Hello</h1>')],
     ['a refusal', async () => Response.json({ error: 'no' }, { status: 403 })]] as const)
-    it(`does not seal a file again on ${what} about its session`, async () => {
-      let odd = true;
-      const { s, send, kept, seals } = await again(() => { if (!odd) return undefined; for (const u of fake.uploads.values()) u.done = true; return answer(); });
-      expect(await send()).toBe(what === 'a refusal' ? 'no' : MAYBE_SAVED);
-      expect([kept.sending?.asked, seals(), fake.uploads.size]).toEqual([true, 1, 1]);
-      odd = false;
+    it(`saves the file as a new version on ${what} about its first session`, async () => {
+      const { s, send, kept, seals } = await again((_, init) => init?.method === 'DELETE' ? answer() : undefined);
       expect(await send()).toBe('saved');
-      expect([seals(), s.list('').map(i => i.name)]).toEqual([2, ['p.txt']]);
+      expect([kept.sending, seals(), s.list('').map(i => i.name)]).toEqual([undefined, 2, ['p.txt']]);
     });
+
+  // Every cancelled version takes room in the account's record for good, so the page doesn't go on for ever.
+  it('uploads a file anew only once by itself when every completion is lost, and again on Retry', async () => {
+    const { s, vault } = await readyVault();
+    const kept: Kept = {}, call = vi.spyOn(fake.bridge, 'call');
+    let off = false, lost = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!off && init?.method === 'POST' && String(input).endsWith('/complete')) { lost++; throw new TypeError('network'); }
+      return fake.fetch(input, init);
+    });
+    const send = async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept).then(() => 'saved', (e: Error) => e.message);
+        await elapse(done);
+        return await done;
+      } finally { vi.useRealTimers(); }
+    };
+    expect(await send()).toBe(NOT_SAVED);
+    expect([lost, fake.cancels.length, kept.sending, s.list('')]).toEqual([2, 2, undefined, []]);
+    off = true;
+    expect(await send()).toBe('saved');
+    expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(3);
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
 
   // The browser holds the original by reference. Another content never goes up under its name.
   for (const how of ['was changed', 'can\'t be read']) it(`says so when the original ${how} before it is sealed again`, async () => {
@@ -932,6 +955,21 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  // The server answers the replay itself: this browser's clock is off, or it can't take it now.
+  it.each([['device_clock', 401, ClockWrong], ['unavailable', 503, HttpError]])('leaves no workspace open when the server answers the replay %s, and gives the changes back later', async (error, status, kind) => {
+    const { s, vault, added } = await changedAfterBackup(), server = fake.fetch;
+    let asked = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/replay') ? (asked++, Response.json({ error }, { status })) : server(input, init));
+    await expect(s.open(vault)).rejects.toBeInstanceOf(kind);
+    expect(asked).toBe(1);
+    expect(s.role()).toBe('');
+    await expect(s.loadTree()).rejects.toThrow('Open the encrypted workspace first.');
+    expect(fake.replays).toHaveLength(0);
+    vi.stubGlobal('fetch', server);
+    await s.open(vault);
+    expect(fake.records.get(vault)!.at(-1)).toEqual(added);
   });
 
   // tookBack: u2 (Editor) and u3 (Manager) are in the backup. Then u2 was removed and u3 made Reader,

@@ -231,6 +231,30 @@ func TestBrowserVaultActions(t *testing.T) {
 	if len(items) != 1 || items[0].Size == nil || *items[0].Size != int64(len(body)) {
 		t.Fatalf("treeList sized a file of %d bytes as %+v", len(body), items)
 	}
+	// An entry whose write was cancelled gets no other intent, a new one of the same change does, and
+	// nothing gets one while the cancelled list is damaged.
+	ls, _ := fakeStorage("")
+	page := js.Global().Get("localStorage")
+	js.Global().Set("localStorage", ls)
+	defer js.Global().Set("localStorage", page)
+	user := b.account.User
+	keep := func(count string, writes ...vaultclient.CancelledWrite) {
+		ls.Call("setItem", "kydrive-vault-cancelled:"+user+":"+create.Vault, string(vaultclient.Cancelled{Vault: create.Vault, Writes: writes}.Encode()))
+		ls.Call("setItem", "kydrive-vault-cancelled-recorded:"+user+":"+create.Vault, count)
+	}
+	must(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": twin}, nil)
+	keep("1", vaultclient.CancelledWrite{Head: *feedPin, Records: []string{vault.FeedEntry{Op: &twin}.Record()}})
+	if e := call(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": twin}, nil); e != errResent.Error() {
+		t.Fatalf("a cancelled change may be sent again: %q", e)
+	}
+	var fresh vault.Deletion
+	must(t, "treeChange", vaultclient.TreeChange{Action: vault.Move, Kind: vault.FileItem, Item: file, Name: "notes.txt"}, &fresh)
+	must(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": fresh}, nil)
+	keep("2", vaultclient.CancelledWrite{Head: *feedPin, Records: []string{vault.FeedEntry{Op: &twin}.Record()}})
+	if e := call(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": fresh}, nil); e != vaultclient.ErrCancelledDamaged.Error() {
+		t.Fatalf("a change was made with a damaged cancelled list: %q", e)
+	}
+
 	items[0].Size = nil
 	if items[0] != (treeEntry{ID: file, Kind: vault.FileItem, State: "live", Latest: 1, Name: "notes.txt"}) {
 		t.Fatalf("treeList returned %+v", items)

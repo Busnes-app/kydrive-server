@@ -1,6 +1,6 @@
 // A stand-in for the vault WebAssembly and the server's vault routes, for the vault tests.
 // "Sealing" XORs bytes and reverses names, so a plaintext leak shows up in a request.
-import { fromBase64, toBase64 } from './bridge';
+import { clockError, fromBase64, toBase64 } from './bridge';
 import type { Bridge, Transport } from './bridge';
 
 export const SECRET_KEY = 'SECRET-KEY-MATERIAL';
@@ -131,6 +131,24 @@ export class FakeVault {
     },
   };
 
+  // clock is how far the servers' clocks are ahead of this browser's, in ms: the witnesses date their
+  // checkpoints by it, the server its answers, and it refuses a signed request more than 5 minutes off.
+  // date: what the server's answers say instead.
+  clock = 0;
+  date: string | null | undefined = undefined;
+  private witnessed = 0;
+  // newPage is a reload: the WebAssembly forgets the link, the open vault and what it accepted.
+  newPage() { this.locked = true; this.active = undefined; this.kept = null; this.witnessed = 0; }
+  // dated is vaultclient's rule for a genuine checkpoint's date (Session.verifyCheckpoint): up to 2
+  // minutes ahead of this browser's clock and less than 5 minutes old, else the clock is wrong. One
+  // older than another this page accepted is an old answer.
+  private dated(cp: { issued_ms: number }): void {
+    const age = Date.now() - cp.issued_ms;
+    if (age >= 300_000 && cp.issued_ms < this.witnessed - 60_000) throw new Error('The vault witness checkpoint did not verify');
+    if (age < -120_000 || age >= 300_000) throw clockError(new Error('The vault witness checkpoint did not verify'));
+    this.witnessed = Math.max(this.witnessed, cp.issued_ms);
+  }
+
   // As the adapter: a pinned head the history no longer reaches is a rollback, and no pin must be
   // an explicit first open.
   private pinned(action: string, input: Record<string, unknown>): Rec[] {
@@ -148,6 +166,8 @@ export class FakeVault {
   // cancelAnswer is the server's answer to an intent cancel; null is no answer.
   cancelAnswer: string | null = 'cancelled';
   cancels: string[] = [];
+  // signed is the version each intent was made for: a cancelled one is refused under any intent.
+  private signed = new Map<string, string>();
   notices: Record<string, unknown>[] = [];
   notRecorded = false;
   // readSeen: the device reads the seen-heads record through the transport before it answers.
@@ -199,7 +219,7 @@ export class FakeVault {
     // covers): only the record pin goes.
     if (action === 'rollbackRecheck') { localStorage.removeItem(`kydrive-vault-seen:${this.user}`); return {}; }
     if (action === 'rollbackUsage') {
-      void t;
+      if (this.record) await t.seenHeads('{"pin":null,"floor":0}');
       const code = this.usageCode ?? (this.recordedVaults >= LIMITS.max_vaults ? 'too_many_vaults' : 'ok');
       return { code, vaults: this.recordedVaults, evidence: 0, limits: LIMITS };
     }
@@ -269,7 +289,8 @@ export class FakeVault {
     if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
     const cancelledKey = `kydrive-vault-cancelled:${this.user}:${v}`;
     const cancelled = JSON.parse(localStorage.getItem(cancelledKey) ?? '[]') as string[];
-    if (entries.some(e => e.intent && cancelled.includes(e.intent))) return { code: 'cancelled_saved' };
+    const dead = cancelled.map(id => this.signed.get(id) ?? id);
+    if (entries.some(e => e.intent && dead.includes(this.signed.get(e.intent) ?? e.intent))) return { code: 'cancelled_saved' };
     let held = false;
     for (const key of Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
       const id = key.split(':').at(-1)!;
@@ -329,9 +350,9 @@ export class FakeVault {
       case 'seenLimits': return LIMITS;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
-      case 'openVault': { const recs = this.pinned(action, input); this.opened = recs; this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
+      case 'openVault': { const recs = this.pinned(action, input); this.dated(input.Checkpoint as { issued_ms: number }); this.opened = recs; this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
       // As the adapter: only a checkpoint of the head that was verified and opened.
-      case 'refreshCheckpoint': if ((input as unknown as { signature: string }).signature !== 'c2ln' || Date.now() - (input as unknown as { issued_ms: number }).issued_ms >= 300_000) throw new Error('The vault witness checkpoint did not verify'); if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
+      case 'refreshCheckpoint': if ((input as unknown as { signature: string }).signature !== 'c2ln') throw new Error('The vault witness checkpoint did not verify'); this.dated(input as unknown as { issued_ms: number }); if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
       case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
       case 'changeMembership': {
         const recs = this.records.get(this.active!.vault)!, last = recs[recs.length - 1];
@@ -347,6 +368,7 @@ export class FakeVault {
         if (!this.confirmed) throw new Error('unconfirmed tree');
         const v = String(input.Vault), id = Date.now().toString(16).padStart(12, '0') + crypto.randomUUID().replaceAll('-', '').slice(0, 20);
         if (Object.keys(localStorage).some(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) throw new Error('An earlier change is still being checked. Try again shortly.');
+        if (input.Revision) this.signed.set(id, JSON.stringify(input.Revision));
         return { id, key: `kydrive-vault-intent:${this.user}:${v}:${id}`, intent: JSON.stringify({ intent_id: id, vault: v }), header: toBase64(enc.encode(JSON.stringify({ id }))) };
       }
       // As the adapter (Session.CheckFeed): a genuine, fresh checkpoint of every epoch, the last one
@@ -354,8 +376,9 @@ export class FakeVault {
       case 'treeCheckFeed': {
         const cps = input.Checkpoints as { head: Head; issued_ms: number; signature: string }[], v = this.active!.vault, at = this.cursor - this.epochStart + 1;
         if (cps.length !== this.epoch + 1) throw new Error('Ask the witness about every epoch of the feed');
-        if (cps.some((cp, e) => cp.signature !== 'c2ln' || Date.now() - cp.issued_ms >= 300_000 || cp.head.log !== feedLog(v, e))) throw new Error('The vault witness checkpoint did not verify');
+        if (cps.some((cp, e) => cp.signature !== 'c2ln' || cp.head.log !== feedLog(v, e))) throw new Error('The vault witness checkpoint did not verify');
         if ((input.Pin as Head).sequence !== at || cps[this.epoch].head.sequence !== at || input.NextUnknown !== true) throw new Error('The vault feed is older than one the device or the witness has seen');
+        for (const cp of cps) this.dated(cp);
         return input.Pin;
       }
       case 'treeFeedLog': return feedLog(this.active!.vault, Number(input.Epoch));
@@ -383,7 +406,7 @@ export class FakeVault {
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;
         this.handles.delete(Number(input.Handle));
-        return { manifest: { vault: this.active!.vault, file: h.file, number: h.number, size: h.size, digest: 'c'.repeat(64) }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
+        return { manifest: { vault: this.active!.vault, file: h.file, number: h.number, size: h.size, digest: String(input.Handle).padStart(64, 'c') }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
       }
       case 'openBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'openEnd': this.handles.delete(Number(input.Handle)); return '';
@@ -412,6 +435,11 @@ export class FakeVault {
 
   // fetch is the server: it records every request as sent.
   fetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+    const r = await this.answer(input, init), date = this.date === undefined ? new Date(Date.now() + this.clock).toUTCString() : this.date;
+    if (date !== null) r.headers.set('Date', date);
+    return r;
+  };
+  private answer = async (input: RequestInfo | URL, init: RequestInit): Promise<Response> => {
     const url = String(input), method = init.method ?? 'GET', headers = Object.fromEntries(new Headers(init.headers).entries());
     const raw = init.body;
     const body = ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : typeof raw === 'string' ? enc.encode(raw) : raw instanceof URLSearchParams ? enc.encode(raw.toString()) : new Uint8Array();
@@ -420,6 +448,7 @@ export class FakeVault {
     const header = (name: string) => JSON.parse(dec.decode(fromBase64(headers[name.toLowerCase()])));
     const path = url.split('?')[0], after = Number(new URL(url, 'http://x').searchParams.get('after') ?? 0);
     let m: RegExpMatchArray | null;
+    if (headers['kydrive-date'] && Math.abs(this.clock) > 300_000) return json({ error: 'device_clock' }, 401);
     if (path === '/api/public-links/status') return json(this.sharing);
     if (path === '/api/public-links' && method === 'POST') {
       if (this.stepUp) { this.stepUp = false; return json({ error: 'Confirm it is you', code: 'step_up_required', method: 'password' }, 403); }
@@ -479,14 +508,15 @@ export class FakeVault {
     }
     if (path.startsWith('/api/vault-seen-witness/')) {
       if (method === 'POST') this.seenWitness = (text() as { link: { sequence: number } }[]).at(-1)!.link.sequence;
-      return json({ head: { log: 'seen-0', sequence: this.seenWitness, hash: 'h' + this.seenWitness }, issued_ms: Date.now(), ...this.seenRestored && { restored_ms: this.seenRestored }, signature: 'c2ln' });
+      return json({ head: { log: 'seen-0', sequence: this.seenWitness, hash: 'h' + this.seenWitness }, issued_ms: Date.now() + this.clock, ...this.seenRestored && { restored_ms: this.seenRestored }, signature: 'c2ln' });
     }
     if ((m = path.match(/^\/api\/vault-witness\/(.+)$/))) {
       const log = decodeURIComponent(m[1]);
-      if (method === 'GET') return this.checkpoints.has(log) ? json(this.checkpoints.get(log)) : json({ error: 'Not found' }, 404);
+      const signed = () => { const cp = this.checkpoints.get(log)!; return json({ ...cp, issued_ms: cp.issued_ms + this.clock }); };
+      if (method === 'GET') return this.checkpoints.has(log) ? signed() : json({ error: 'Not found' }, 404);
       const receipts = text() as { link: { sequence: number } }[];
       this.checkpoints.set(log, { head: { log, sequence: receipts[receipts.length - 1].link.sequence, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
-      return json(this.checkpoints.get(log));
+      return signed();
     }
     if ((m = path.match(/^\/api\/vaults\/([^/]+)\/(.+)$/))) {
       const [, vault, rest] = m;

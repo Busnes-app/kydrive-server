@@ -774,14 +774,16 @@ func decrypt(data []byte, identity age.Identity, limit int64) ([]byte, error) {
 	return opened, nil
 }
 
-// envelope is an action's answer to the page: {"value": ...} or {"error": "..."}.
+// envelope is an action's answer to the page: {"value": ...} or {"error": "..."}, with "clock"
+// when the device's clock is the reason (vaultclient.ErrClock).
 func envelope(value any, err error) string {
 	result := struct {
 		Value any    `json:"value"`
 		Error string `json:"error,omitempty"`
+		Clock bool   `json:"clock,omitempty"`
 	}{Value: value}
 	if err != nil {
-		result.Error = err.Error()
+		result.Error, result.Clock = err.Error(), errors.Is(err, vaultclient.ErrClock)
 	}
 	body, _ := json.Marshal(result)
 	return string(body)
