@@ -267,10 +267,13 @@ func (s *Store) commitVaultRecord(ctx context.Context, user string, record vault
 		var result sql.Result
 		if before == nil {
 			logID = hash
-			// The founder's My files carries the vault's quota (vaultWorkspace).
-			var ws string
-			if ws, err = ensurePersonal(ctx, tx, user); err != nil {
-				return err
+			// The founder's My files carries the vault's quota, but not a people folder's (vaultWorkspace).
+			var ws sql.NullString
+			if kind != vault.People {
+				if ws.String, err = ensurePersonal(ctx, tx, user); err != nil {
+					return err
+				}
+				ws.Valid = true
 			}
 			result, err = tx.ExecContext(ctx, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace,kind) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, org, record.Vault, logID, link.Sequence, hash, ws, kind)
 		} else {
@@ -381,6 +384,9 @@ func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.
 		record, head, err := vaultDocumentScope(ctx, tx, user, id, edit)
 		if err == nil {
 			err = s.vaultReadable(ctx, tx, record.Org, id)
+		}
+		if err == nil && edit {
+			err = vaultFeedOpen(ctx, tx, record.Org, id)
 		}
 		if err != nil {
 			return err

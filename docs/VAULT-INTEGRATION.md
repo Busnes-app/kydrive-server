@@ -419,8 +419,10 @@ folders that exist go on.
 - **Without a manager** (the account was erased): the folder stays open for reading. Somebody has to copy
   the files into a new folder. Name a second manager in time.
 - **Deleting:** a manager deletes a folder and can take it back until the server's trash age is over.
-- **After a restore:** any member can open it again for reading, if nothing that a member signed is
-  missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
+  After a restore that time starts again.
+- **Storage:** the folder counts towards the organization's storage and in nobody's My files.
+- **After a restore:** nobody can leave or delete the folder before its list of members is back. Any
+  member can open it again for reading, if nothing that a member signed is missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
   backup may be in it again, and the server can't know. The confirmation names the list by the hash of
   its signed head (`feed/confirm` with `members`) and is refused if that list has changed meanwhile.
   Accepting lost files doesn't replace it. Without a manager the folder stays readable, and nobody can

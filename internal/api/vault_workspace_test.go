@@ -711,7 +711,9 @@ func TestVaultWebConfig(t *testing.T) {
 	}
 	cfg.Vault.WitnessURL = "https://witness.example.test"
 	srv = api.NewServer(cfg, st)
-	if got := get(srv, user); got["enabled"] != true || got["witness_key"] != base64.StdEncoding.EncodeToString(witness.Public().Bytes()) || got["steward"] != false {
+	cfg.Database.PeopleFolders = true // no such folders on a self-hosted server
+	srv = api.NewServer(cfg, st)
+	if got := get(srv, user); got["enabled"] != true || got["witness_key"] != base64.StdEncoding.EncodeToString(witness.Public().Bytes()) || got["steward"] != false || got["people_folders"] != false {
 		t.Fatalf("web vault: %v", got)
 	}
 	if got := get(srv, user); got["seen_witness_key"] != "" || got["identity_origin"] != "" || got["deployment"] != "" || len(got["notice_keys"].([]any)) != 0 {
