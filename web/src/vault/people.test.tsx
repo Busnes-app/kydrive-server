@@ -675,6 +675,31 @@ describe('people folders: the pages', () => {
     await waitFor(() => expect(who(id)).toEqual(['ben:manager', 'cleo:editor', 'u1:manager']));
   });
 
+  it('does not take a role ticked beside another key', async () => {
+    await page();
+    await click('New shared folder');
+    const box = within(await screen.findByRole('dialog', { name: 'New shared folder' }));
+    fireEvent.change(box.getByLabelText('Folder name'), { target: { value: 'Budget' } });
+    fireEvent.click(await box.findByRole('checkbox', { name: 'Add Ben' }));
+    fireEvent.click(await box.findByRole('checkbox', { name: 'Add Cleo' }));
+    fireEvent.click(box.getByRole('checkbox', { name: 'Cleo can also manage people' }));
+    fake.keys.set('cleo', keyOf('mallory'));
+    fireEvent.click(box.getByRole('button', { name: 'Create' }));
+    await screen.findByText('Not in this folder yet: Cleo.');
+    fake.keys.set('cleo', keyOf('cleo'));
+    await click('Add people');
+    const manages = async () => await screen.findByRole('checkbox', { name: 'Cleo can also manage people' }) as HTMLInputElement;
+    fireEvent.click(await manages());
+    expect((await manages()).checked).toBe(true);
+    // Another key while the dialog is open.
+    fake.keys.set('cleo', keyOf('mallory'));
+    fireEvent.change(screen.getByLabelText('Find a person'), { target: { value: 'cl' } });
+    await click('Use the new key of Cleo');
+    expect((await manages()).checked).toBe(false);
+    fireEvent.click(await button('Add Cleo'));
+    await waitFor(() => expect(who([...fake.folders.keys()][0])).toEqual(['ben:manager', 'cleo:editor', 'u1:manager']));
+  });
+
   it('is not offered where the server has it off, but folders are still listed', async () => {
     fake.peopleOn = false;
     fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);

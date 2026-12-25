@@ -525,7 +525,6 @@ func TestKeepKey(t *testing.T) {
 	}
 }
 
-// TestBrowserReplay gives a restored server back the record past its head.
 // A people folder is made with its name, its name reads before it is opened, and nobody gets in
 // without the key a manager was shown.
 func TestPeopleFolderActions(t *testing.T) {
@@ -596,6 +595,7 @@ func TestPeopleFolderActions(t *testing.T) {
 	must(t, "changeMembership", add, nil)
 }
 
+// TestBrowserReplay gives a restored server back the record past its head.
 func TestBrowserReplay(t *testing.T) {
 	b := &browser{}
 	register(b)

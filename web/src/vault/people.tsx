@@ -211,11 +211,13 @@ export function People({ session, folder, members, checked, user, manager, uncon
   session: VaultSession; folder: string; members: FolderMember[]; checked: Checked[]; user: string; manager: boolean; unconfirmed: boolean; invited: Invite[];
   act: Act; onVerify: (p: Checked) => void; onClose: () => void;
 }) {
+  // manages is what was ticked beside a key: beside another one it starts anew.
   const [manages, setManages] = useState<Record<string, boolean>>({});
+  const beside = (who: Candidate) => `${who.user} ${who.fingerprint}`;
   // Somebody chosen with the new folder keeps the role chosen then, as long as the key is the same. With
   // another one a manager says first that this is the person.
   const otherThanChosen = (who: Candidate) => invited.some(i => i.user === who.user && i.fingerprint !== who.fingerprint);
-  const managing = (id: string) => manages[id] ?? invited.find(i => i.user === id)?.role !== 'editor';
+  const managing = (who: Candidate) => manages[beside(who)] ?? invited.find(i => i.user === who.user)?.role !== 'editor';
   const { busy, error, run, remove, confirmNode } = usePeopleChange(session, act);
   const at = (id: string) => members.find(m => m.user_id === id), me = at(user), changes = manager && !unconfirmed;
   return <><Dialog wide title={`People in ${folder}`} onClose={onClose} footer={<>{busy && <span role="status">{busy}</span>}<button type="button" className="btn-secondary" onClick={onClose}>Done</button></>}>
@@ -242,8 +244,8 @@ export function People({ session, folder, members, checked, user, manager, uncon
       <Choose session={session} without={new Set([user, ...checked.map(c => c.user)])} first={invited} warn={who => otherThanChosen(who) && notChosen(who.name)} action={who => otherThanChosen(who)
         ? <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Use the new key of ${who.name}`} onClick={() => void run('Saving…', async () => session.chooseAgain(who))}>I compared them, use this key</button>
         : <>
-        <Manages name={who.name} on={managing(who.user)} busy={!!busy} set={on => setManages(m => ({ ...m, [who.user]: on }))} />
-        <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Add ${who.name}`} onClick={() => void run(`Adding ${who.name}…`, () => session.letIn({ user: who.user, name: who.name, fingerprint: who.fingerprint, role: managing(who.user) ? 'manager' : 'editor' }), `${who.name} joined. Compare safety numbers.`)}><UserPlus size={16} aria-hidden="true" />Add</button>
+        <Manages name={who.name} on={managing(who)} busy={!!busy} set={on => setManages(m => ({ ...m, [beside(who)]: on }))} />
+        <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Add ${who.name}`} onClick={() => void run(`Adding ${who.name}…`, () => session.letIn({ user: who.user, name: who.name, fingerprint: who.fingerprint, role: managing(who) ? 'manager' : 'editor' }), `${who.name} joined. Compare safety numbers.`)}><UserPlus size={16} aria-hidden="true" />Add</button>
       </>} />
     </section>}
   </Dialog>{confirmNode}</>;
