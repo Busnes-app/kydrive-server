@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
@@ -20,24 +23,35 @@ type Stored struct {
 	Current  bool   // not an older version
 	Blob     string
 	Saved    string // when: RFC 3339 for a file, Unix seconds for a link, "" if not recorded
+	Size     int64  // of the content, before it is sealed
+	Sealed   bool
+}
+
+// SizeOK reports whether disk bytes can hold s. On a single-tenant install a file that is not sealed
+// yet may be by now.
+func (s Stored) SizeOK(disk int64) bool {
+	if s.Home != "" {
+		return disk == OrgSealedSize(s.Org, s.Size)
+	}
+	return StoredSizeOK(true, s.Size, disk) || !s.Sealed && disk == s.Size
 }
 
 // Each query pages by (?1,?2), the last row's key, 200 rows at a time; still asks whether the
 // blob ?1 is still named.
 var storedKinds = []struct{ kind, query, still string }{
-	{"file", `SELECT v.file_id,v.revision,w.org_id,COALESCE(o.home_region,''),v.file_id,v.revision,v.revision=f.revision,v.blob,v.created
+	{"file", `SELECT v.file_id,v.revision,w.org_id,COALESCE(o.home_region,''),v.file_id,v.revision,v.revision=f.revision,v.blob,v.created,v.size,v.sealed
 FROM drive_versions v JOIN drive_files f ON f.id=v.file_id JOIN drive_workspaces w ON w.id=f.workspace LEFT JOIN drive_orgs o ON o.id=w.org_id
 WHERE (v.file_id,v.revision)>(?1,?2) ORDER BY v.file_id,v.revision LIMIT 200`,
 		`SELECT EXISTS(SELECT 1 FROM drive_versions WHERE blob=?1)`},
 	{"vault", `SELECT v.blob,1,v.org_id,COALESCE(o.home_region,''),v.file_id,v.revision,
-NOT EXISTS(SELECT 1 FROM drive_vault_versions n WHERE n.org_id=v.org_id AND n.vault_id=v.vault_id AND n.file_id=v.file_id AND n.revision>v.revision),v.blob,''
+NOT EXISTS(SELECT 1 FROM drive_vault_versions n WHERE n.org_id=v.org_id AND n.vault_id=v.vault_id AND n.file_id=v.file_id AND n.revision>v.revision),v.blob,'',v.size,1
 FROM drive_vault_versions v LEFT JOIN drive_orgs o ON o.id=v.org_id WHERE (v.blob,1)>(?1,?2) ORDER BY v.blob LIMIT 200`,
 		`SELECT EXISTS(SELECT 1 FROM drive_vault_versions WHERE blob=?1)`},
-	{"checkpoint", `SELECT x.blob,1,b.org_id,COALESCE(o.home_region,''),b.file_id,0,true,x.checkpoint_object,''
+	{"checkpoint", `SELECT x.blob,1,b.org_id,COALESCE(o.home_region,''),b.file_id,0,true,x.checkpoint_object,'',x.checkpoint_size,1
 FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b ON b.binding_id=x.binding_id LEFT JOIN drive_orgs o ON o.id=b.org_id
 WHERE x.checkpoint_digest IS NOT NULL AND (x.blob,1)>(?1,?2) ORDER BY x.blob LIMIT 200`,
 		`SELECT EXISTS(SELECT 1 FROM drive_vault_editor_blobs WHERE checkpoint_object=?1 AND checkpoint_digest IS NOT NULL)`},
-	{"link", `SELECT l.id,1,l.org_id,COALESCE(o.home_region,''),l.id,0,true,l.blob,l.created
+	{"link", `SELECT l.id,1,l.org_id,COALESCE(o.home_region,''),l.id,0,true,l.blob,l.created,l.size,1
 FROM drive_public_links l LEFT JOIN drive_orgs o ON o.id=l.org_id
 WHERE l.blob<>'' AND l.released=0 AND (l.id,1)>(?1,?2) ORDER BY l.id LIMIT 200`,
 		`SELECT EXISTS(SELECT 1 FROM drive_public_links WHERE blob=?1 AND released=0)`},
@@ -46,10 +60,15 @@ WHERE l.blob<>'' AND l.released=0 AND (l.id,1)>(?1,?2) ORDER BY l.id LIMIT 200`,
 // maxUnchecked stops FindMissing: with this many failed questions the store itself is the problem.
 const maxUnchecked = 20
 
-// FindMissing calls missing for each row of db that names bytes has does not find, and returns
-// how many rows it checked. It asks has at most once per pace, reads the database in short
-// read-only transactions, and changes nothing. has failing is told to failed and skipped.
-func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, has func(context.Context, Stored) (bool, error), missing func(Stored), failed func(Stored, error)) (checked int, err error) {
+// NotStored is the size of what is not there.
+const NotStored = -1
+
+// FindMissing calls bad for each row of db that names bytes which size does not find (NotStored) or
+// finds with another size than the row's, and returns how many rows it checked. It asks size at
+// most once per pace and at most atOnce at a time, reads the database in short read-only
+// transactions, and changes nothing. size failing is told to failed and skipped; for a missing
+// object it returns fs.ErrNotExist.
+func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, atOnce int, size func(context.Context, Stored) (int64, error), bad func(s Stored, disk int64), failed func(Stored, error)) (checked int, err error) {
 	read := func(f func(*sql.Tx) error) error {
 		opts := &sql.TxOptions{ReadOnly: true}
 		if pg {
@@ -88,7 +107,7 @@ func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, h
 				defer rows.Close()
 				for rows.Next() {
 					s := Stored{Kind: k.kind}
-					if err := rows.Scan(&lastKey, &last, &s.Org, &s.Home, &s.ID, &s.Revision, &s.Current, &s.Blob, &s.Saved); err != nil {
+					if err := rows.Scan(&lastKey, &last, &s.Org, &s.Home, &s.ID, &s.Revision, &s.Current, &s.Blob, &s.Saved, &s.Size, &s.Sealed); err != nil {
 						return err
 					}
 					page = append(page, s)
@@ -102,22 +121,52 @@ func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, h
 				break
 			}
 			key, revision = lastKey, last
-			for _, s := range page {
+			type answer struct {
+				disk int64
+				err  error
+			}
+			answers := make([]answer, len(page))
+			slots := make(chan struct{}, atOnce)
+			var asking sync.WaitGroup
+			var errs atomic.Int64
+			asked := 0
+			for i, s := range page {
 				select {
 				case <-ctx.Done():
-					return checked, ctx.Err()
 				case <-tick.C:
 				}
-				ok, err := has(ctx, s)
-				if err != nil {
-					failed(s, err)
+				slots <- struct{}{}
+				if ctx.Err() != nil || int(errs.Load())+unchecked >= maxUnchecked {
+					break
+				}
+				asked++
+				asking.Go(func() {
+					defer func() { <-slots }()
+					disk, err := size(ctx, s)
+					if errors.Is(err, fs.ErrNotExist) {
+						disk, err = NotStored, nil
+					}
+					if err != nil {
+						errs.Add(1)
+					}
+					answers[i] = answer{disk, err}
+				})
+			}
+			asking.Wait()
+			for i, s := range page[:asked] {
+				a := answers[i]
+				if a.err != nil && ctx.Err() != nil {
+					break
+				}
+				if a.err != nil {
+					failed(s, a.err)
 					if unchecked++; unchecked == maxUnchecked {
 						return checked, errors.New("too many could not be checked")
 					}
 					continue
 				}
 				checked++
-				if ok {
+				if a.disk != NotStored && s.SizeOK(a.disk) {
 					continue
 				}
 				// Gone from both means it was removed on purpose since the page was read.
@@ -126,8 +175,11 @@ func FindMissing(ctx context.Context, db *sql.DB, pg bool, pace time.Duration, h
 					return checked, err
 				}
 				if still {
-					missing(s)
+					bad(s, a.disk)
 				}
+			}
+			if ctx.Err() != nil {
+				return checked, ctx.Err()
 			}
 		}
 	}
