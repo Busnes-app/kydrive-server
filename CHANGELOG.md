@@ -146,7 +146,6 @@ Interface and behaviour changes, newest first.
   The page says so to everybody else, and only managers get the list of files until then. On a self-hosted server restored folders can be read meanwhile,
   as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
-  restore**, instead of one command for each.
   restore**, instead of one command for each. It runs only while nobody else is connected to the database.
 - **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
   checked, sealed with a key only the account has, and at the next opening reads only what is new.
@@ -154,7 +153,10 @@ Interface and behaviour changes, newest first.
   signed answer of that moment, and a workspace that is refused is read again from the start. On a
   50 Mbit/s line a workspace of 5,000 files opens again in 2 s and one of 10,000 files in 3 s. The first
   opening in a browser, the first one after the members change, and the first one after some updates
-  read everything. The histories of all workspaces take 64 MB at most. Signing out deletes them.
+  read everything. The histories of all workspaces take 64 MB at most. Signing out in any tab, a wipe
+  and a changed password delete them, and so does a browser that was removed or signed out from
+  elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
+  off is finished when KyDrive is next opened.
 - **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
   takes 0.14 s instead of 0.8 s.
 - **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
@@ -165,10 +167,6 @@ Interface and behaviour changes, newest first.
   more at once, and the others only read until a manager's page has made a new key. Switch it on only
   when every replica runs this release, and don't go back to an older one afterwards
   (`docs/VAULT-INTEGRATION.md`, "People folders").
-  read everything. The histories of all workspaces take 64 MB at most. Signing out in any tab, a wipe
-  and a changed password delete them, and so does a browser that was removed or signed out from
-  elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
-  off is finished when KyDrive is next opened.
 - **KyDrive sets its transaction level itself once it is connected to PostgreSQL,** no longer as a
   startup parameter, so PgBouncer needs no exception for it. PgBouncer must be in session mode. A
   direct connection behaves as before.
