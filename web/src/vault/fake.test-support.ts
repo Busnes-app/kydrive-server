@@ -56,6 +56,7 @@ export class FakeVault {
   // restoreAs makes recoveryRestore yield a key of that account (a recovery copy of someone else).
   restoreAs: string | null = null;
   private foreign = new Map<string, string>();
+  private identity = false; // a kept key is open (keepKey)
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: string }[]>();
   histories: { action: string; recovery: unknown; keys?: unknown; pin?: unknown }[] = [];
@@ -287,7 +288,7 @@ export class FakeVault {
     }
     // As a read-only device: it asks for no cancellation and pins and records nothing.
     const reading = (input.Config as { read_only?: boolean }).read_only === true;
-    if (this.readSeen) await t.seenHeads('null');
+    if (this.readSeen) await t.seenHeads('{"pin":null,"floor":0}');
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
     if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
@@ -317,7 +318,7 @@ export class FakeVault {
 
   private call(action: string, input: Record<string, unknown>): unknown {
     switch (action) {
-      case 'lock': this.locked = true; this.active = undefined; this.kept = null; this.handles.clear(); return null;
+      case 'lock': this.locked = true; this.identity = false; this.active = undefined; this.kept = null; this.handles.clear(); return null;
       case 'sign': if (this.locked) throw new Error('Link this browser first'); return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
       case 'seenSign': return {};
       case 'seenOp': return { signature: 'op', record_key: 'rk' };
@@ -327,7 +328,7 @@ export class FakeVault {
       // As the adapter: a sealed key opens only under the passphrase it was sealed with.
       case 'unlock': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); this.locked = false; return this.foreign.get(String(input.Sealed)) ?? this.user;
       // As the adapter: only between a new link and its key.
-      case 'keepKey': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); return keptFor(String(input.Passphrase));
+      case 'keepKey': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); this.identity = true; return keptFor(String(input.Passphrase));
       // As the adapter: the open history's records past the server's head, which it must extend.
       case 'replay': {
         const head = input as unknown as { log: string; sequence: number; hash: string };
@@ -343,7 +344,9 @@ export class FakeVault {
         const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
         return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
       }
+      // As the adapter: only while it holds no key.
       case 'recoveryRestore': {
+        if (this.identity) throw new Error('Link this browser before restoring its vault key');
         if (this.badRecoveryCopy) throw new Error('Could not open the recovery copy');
         const sealed = sealedFor(String(input.Passphrase));
         if (this.restoreAs) this.foreign.set(sealed, this.restoreAs);

@@ -6,7 +6,8 @@ Added
   1 GiB, saved one at a time. A file that is too large for the browser (3.5 GiB without a folder,
   500 MiB on a phone) is named before the download starts. Each file is checked before it counts
   as saved; damaged or missing ones, and names that had to change for Windows, macOS or a zip,
-  are in a list at the end that can be saved. A stopped download goes on where it was, and one
+  are in a list at the end that can be saved. A stopped download goes on where it was, unless the
+  person signed out in between, and one
   that meets a limit of requests or an outage waits and goes on. When the sign-in ends, the dialog
   says so and offers a new one, and the files that are ready are still offered. The files are saved
   without encryption, and with the date of the download: encrypted files carry no other.

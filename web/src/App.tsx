@@ -25,7 +25,8 @@ import './ky-ui/shell.css';
 import { secureFetch } from './api';
 import { lockVaultSession } from './vault/client';
 import { finishForgetting } from './vault/stored';
-import { clearKeyring, setKeyringScope } from './vault/keyring';
+import { clearKeyring, keyringScope, setKeyringScope } from './vault/keyring';
+import { forgetDone } from './vault/export';
 import { Alert } from './components/Alert';
 import { names, profile } from './brand';
 
@@ -156,7 +157,8 @@ export const App: React.FC = () => {
   const handleLogout = async () => {
     // Lock the browser vault first: signing and decryption end with the session.
     await lockVaultSession();
-    if (typeof settings?.keyring_issuer === 'string') await clearKeyring();
+    if (typeof settings?.keyring_issuer === 'string' || keyringScope()) await clearKeyring();
+    if (user) await forgetDone(user.id);
     const signOut = async () => (await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null))?.ok === true;
     let done = await signOut();
     if (!done) {
