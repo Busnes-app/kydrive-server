@@ -1,10 +1,12 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -302,7 +304,7 @@ func TestPeopleFolderAfterAnErasure(t *testing.T) {
 	c.complete(c.ed, running.ID, 404)
 	c.want("without a manager", c.ed, readable)
 	c.want("without a manager", c.ed, map[string]int{"relay read": 204, "relay write": 409})
-	if f := c.folders(c.ed); len(f) != 1 || !f[0].Due || f[0].Managers != 0 {
+	if f := c.folders(c.ed); len(f) != 1 || !f[0].Due || f[0].Members != 1 || f[0].Managers != 0 {
 		t.Fatalf("%+v", f)
 	}
 	if got := c.states(c.ed); got != "usr_upmgr=manager/gone usr_upzed=editor/active" {
@@ -334,7 +336,7 @@ func TestPeopleFolderAfterAnErasure(t *testing.T) {
 	c = newPeopleVault(t)
 	c.erasureAsked("usr_upmgr")
 	c.want("erasure recorded", c.ed, map[string]int{"version": 200, "relay read": 204, "relay write": 409})
-	if f, got := c.folders(c.ed), c.states(c.ed); len(f) != 1 || !f[0].Due || got != "usr_upmgr=manager/gone usr_upzed=editor/active" {
+	if f, got := c.folders(c.ed), c.states(c.ed); len(f) != 1 || !f[0].Due || f[0].Members != 1 || f[0].Managers != 0 || got != "usr_upmgr=manager/gone usr_upzed=editor/active" {
 		t.Fatalf("%+v %s", f, got)
 	}
 	if got := c.call(c.ed, "POST", peopleFolders+"/"+c.head.Vault+"/leave", nil, 200).Body.String(); !strings.Contains(got, `"deleted":true`) {
@@ -382,9 +384,19 @@ func TestDeletingAPeopleFolder(t *testing.T) {
 	folder := peopleFolders + "/" + c.head.Vault
 	c.call(c.ed, "DELETE", folder, nil, 403)
 	c.call(c.ed, "POST", folder+"/restore", nil, 403)
+	name := vaultJSON(c.folderName(c.head, "Other"))
+	c.call(c.ed, "PUT", folder+"/name", name, 403)
+	preflight := httptest.NewRequest("OPTIONS", folder, nil)
+	preflight.Header.Set("Origin", c.mgrA.origin)
+	if got := serve(c.srv, preflight).Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "DELETE") {
+		t.Fatalf("a page may send %s", got)
+	}
 	for range 2 {
 		c.call(c.mgrA, "DELETE", folder, nil, 204)
 	}
+	c.call(c.ed, "PUT", folder+"/name", name, 404) // not even that it is there
+	c.call(c.ed, "DELETE", folder, nil, 404)
+	c.call(c.ed, "POST", folder+"/restore", nil, 404)
 	c.want("deleted, the editor", c.ed, hidden)
 	c.want("deleted, the manager", c.mgrA, hidden)
 	c.call(c.mgrA, "GET", "/api/vaults/"+c.head.Vault+"/records", nil, 404)
@@ -641,6 +653,9 @@ func TestMakingAPeopleFolder(t *testing.T) {
 	v := newHostedVault(t, vault.People)
 	d, db := v.st.Drive(), testdb.Open(t, v.cfg.Database)
 	at := "/api/vaults/" + v.head.Vault
+	if _, err := d.EnsurePersonalWorkspace(t.Context(), "usr_upmgr"); err != nil {
+		t.Fatal(err)
+	}
 	list, err := d.Workspaces(t.Context(), "usr_upmgr", false)
 	if err != nil || slices.ContainsFunc(list, func(w drive.Workspace) bool { return w.Kind != "personal" }) {
 		t.Fatalf("workspaces: %+v %v", list, err)
@@ -806,4 +821,292 @@ func mustAdd(t *testing.T, v *uploadVault) vault.Record {
 		t.Fatal(err)
 	}
 	return r
+}
+
+// restoredCopy marks the folder as a restore does.
+func (c *closedVault) restoredCopy() {
+	c.t.Helper()
+	mark := strconv.FormatInt(time.Now().UnixMilli()-1, 10)
+	execSQL(c.t, c.uploadVault, `UPDATE drive_vaults SET restored=`+mark+`,feed_restored=`+mark+`,feed_read=0`)
+	time.Sleep(2 * time.Millisecond)
+}
+
+// membersConfirmed has d show that no change to the members is lost.
+func (c *closedVault) membersConfirmed(d *signer) {
+	c.t.Helper()
+	fresh, err := c.witness.Current(c.t.Context(), c.receipts[0].Log)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.cp, c.doc.cp = fresh, fresh
+	c.call(d, "POST", "/api/vaults/"+c.head.Vault+"/replay", vaultJSON(vault.Replay{Checkpoint: fresh}), 200)
+}
+
+// Nobody leaves a restored folder before its list of members is back: who looks like the last one there
+// may not be, and leaving would delete it for people who were added since.
+func TestNobodyLeavesBeforeTheMembersAreBack(t *testing.T) {
+	t.Parallel()
+	for _, last := range []bool{false, true} {
+		c := newPeopleVault(t)
+		leave := peopleFolders + "/" + c.head.Vault + "/leave"
+		if last {
+			c.erased("usr_upmgr")
+		}
+		c.restoredCopy()
+		c.call(c.ed, "POST", leave, nil, 409)
+		if n := c.count(`SELECT COUNT(*) FROM drive_people_folders WHERE deleted_at<>0`) + c.count(`SELECT COUNT(*) FROM drive_people_members WHERE left_at<>0`); n != 0 {
+			t.Fatalf("last=%v: left all the same", last)
+		}
+		c.membersConfirmed(c.ed)
+		if got := c.call(c.ed, "POST", leave, nil, 200).Body.String(); !strings.Contains(got, `"deleted":`+strconv.FormatBool(last)) {
+			t.Fatalf("last=%v: %s", last, got)
+		}
+	}
+}
+
+// A folder that the backup has as deleted can be taken back, which opens the way to its history. Until
+// then it has all its time again.
+func TestDeletedPeopleFolderAfterARestore(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	folder := peopleFolders + "/" + c.head.Vault
+	c.restoredCopy()
+	c.call(c.mgrA, "DELETE", folder, nil, 409)
+	now := time.Now()
+	execSQL(t, c.uploadVault, `UPDATE drive_people_folders SET deleted_at=`+strconv.FormatInt(now.Add(-40*24*time.Hour).Unix(), 10))
+	for _, only := range []string{"restored", "feed_restored"} {
+		execSQL(t, c.uploadVault, `UPDATE drive_vaults SET `+only+`=0`)
+		if blobs, err := c.st.Drive().PurgePeopleFolders(t.Context(), now, 30); err != nil || len(blobs) != 0 || c.count(`SELECT COUNT(*) FROM drive_vaults`) != 1 {
+			t.Fatalf("purged right after the restore: %v %v", blobs, err)
+		}
+		c.restoredCopy()
+	}
+	c.call(c.ed, "POST", folder+"/restore", nil, 404)
+	c.call(c.mgrA, "POST", folder+"/restore", nil, 204)
+	c.expect("taken back", c.ed, true)
+	c.membersConfirmed(c.mgrA)
+	list := c.head.Link()
+	c.call(c.mgrA, "POST", "/api/vaults/"+c.head.Vault+"/feed/confirm", vaultJSON(map[string]any{"members": list.Hash(), "checkpoint": c.forwardFeed(c.mgrA, 0)}), 204)
+	c.want("confirmed", c.ed, readable)
+
+	c.call(c.mgrA, "DELETE", folder, nil, 204)
+	c.restoredCopy()
+	if blobs, err := c.st.Drive().PurgePeopleFolders(t.Context(), now.Add(31*24*time.Hour), 30); err != nil || len(blobs) == 0 {
+		t.Fatalf("not purged after its time: %v %v", blobs, err)
+	}
+}
+
+// Every way to write waits until the restored files, and in a people folder the list of people, are
+// confirmed: also those that add nothing to the files' own history.
+func TestNoWriteBeforeARestoreIsConfirmed(t *testing.T) {
+	for kind, start := range map[string]func(*testing.T) *uploadVault{
+		"people":                 func(t *testing.T) *uploadVault { return newHostedVault(t, vault.People) },
+		"workspace":              func(t *testing.T) *uploadVault { return newHostedVault(t, vault.Workspace) },
+		"self-hosted, workspace": newUploadVault,
+	} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			c := newClosedVault(t, start(t))
+			second := c.doc
+			second.doc.File = uuid.NewString()
+			c.create(vault.FileItem, second.doc.File, "", "second", 204)
+			c.put(c.mgrA, "usr_upmgr", c.mgrKey, second.doc.File, 1, c.seal([]byte("two")))
+			at := "/api/vaults/" + c.head.Vault
+			check := func(edit bool) int {
+				return serve(c.srv, c.ed.request("POST", at+"/check", vaultJSON(map[string]any{"checkpoint": c.cp, "edit": edit}))).Code
+			}
+			writes := map[string]func() int{
+				"a turn":                func() int { return serve(c.srv, c.ed.request("PUT", c.turnPath(uuid.NewString()), nil)).Code },
+				"a check for writing":   func() int { return check(true) },
+				"an editor that writes": func() int { _, code := c.doc.lease(c.ed, true); return code },
+				"an editor's binding": func() int {
+					_, w, err := second.bind(1, []string{"0c000000000000000000000000000000"}, []vault.EditorGrant{
+						{User: "usr_upmgr", Role: vault.Manager, Wrapped: c.wrap(c.mgrAge, "edit capability")},
+						{User: "usr_upzed", Role: vault.Editor, Wrapped: c.wrap(c.edAge, "edit capability")},
+					}, strings.Repeat("cd", 24))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return w.Code
+				},
+			}
+			if c.kind == vault.People {
+				writes["a new name"] = func() int {
+					return serve(c.srv, c.mgrA.request("PUT", peopleFolders+"/"+c.head.Vault+"/name", vaultJSON(c.folderName(c.head, "Other")))).Code
+				}
+			}
+			mark := strconv.FormatInt(time.Now().UnixMilli()-1, 10)
+			execSQL(t, c.uploadVault, `UPDATE drive_vaults SET feed_restored=`+mark+`,feed_read=`+mark) // open for reading
+			if got := check(false); got != 204 {
+				t.Fatalf("reading: %d", got)
+			}
+			for what, write := range writes {
+				if got := write(); got != 409 {
+					t.Errorf("%s before: %d", what, got)
+				}
+			}
+			execSQL(t, c.uploadVault, `UPDATE drive_vaults SET feed_restored=0`)
+			for what, write := range writes {
+				if got := write(); got/100 != 2 {
+					t.Errorf("%s after: %d", what, got)
+				}
+			}
+		})
+	}
+}
+
+// Two managers who leave at the same moment, with others still there: one goes, the other is the last.
+func TestTwoManagersLeaveAtOnce(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	loginAs(t, v.srv, v.st, "upthird", "user")
+	execSQL(t, v, `UPDATE drive_people_members SET role='manager'`,
+		`INSERT INTO drive_people_members(org_id,vault_id,user_id,role) VALUES('`+v.org+`','`+v.head.Vault+`','usr_upthird','reader')`)
+	for range 5 {
+		got := make(chan error, 2)
+		for _, user := range []string{"usr_upmgr", "usr_upzed"} {
+			go func() {
+				_, err := v.st.Drive().LeavePeopleFolder(t.Context(), user, v.head.Vault)
+				got <- err
+			}()
+		}
+		a, b := <-got, <-got
+		if a == nil {
+			a = b
+			b = nil
+		}
+		if b != nil || !errors.Is(a, drive.ErrLastManager) {
+			t.Fatalf("%v %v", a, b)
+		}
+		execSQL(t, v, `UPDATE drive_people_members SET left_at=0`)
+	}
+}
+
+// Leaving and deleting wait for a save that is under way, and a save for them (PostgreSQL; SQLite has
+// one writer at a time).
+func TestLeavingWaitsForASave(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("SQLite has one writer at a time")
+	}
+	c := newPeopleVault(t)
+	d, db := c.st.Drive(), testdb.Open(t, c.cfg.Database)
+	for what, change := range map[string]func() error{
+		"leaving":  func() error { _, err := d.LeavePeopleFolder(t.Context(), "usr_upzed", c.head.Vault); return err },
+		"deleting": func() error { return d.SetPeopleFolderDeleted(t.Context(), "usr_upmgr", c.head.Vault, true) },
+	} {
+		tx, err := db.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var one int
+		if err := tx.QueryRowContext(t.Context(), `SELECT 1 FROM drive_vaults WHERE id=? FOR UPDATE`, c.head.Vault).Scan(&one); err != nil { // as a save does
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- change() }()
+		select {
+		case err := <-done:
+			t.Fatalf("%s beside a save: %v", what, err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+}
+
+// A people folder is charged to the org's storage alone: no member's My files shows it, whoever
+// founded it, and no erasure moves it to somebody else's.
+func TestPeopleFolderCountsInNobodysFiles(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	d := c.st.Drive()
+	for _, user := range []string{"usr_upmgr", "usr_upzed"} {
+		if _, err := d.EnsurePersonalWorkspace(t.Context(), user); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nobody := func(when string, users ...string) {
+		t.Helper()
+		for _, user := range users {
+			list, err := d.Workspaces(t.Context(), user, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(list) == 0 {
+				t.Errorf("%s: %s has no workspace", when, user)
+			}
+			for _, w := range list {
+				if w.Used != 0 {
+					t.Errorf("%s: %d bytes in a workspace of %s", when, w.Used, user)
+				}
+			}
+		}
+		if n := c.count(`SELECT COUNT(*) FROM drive_vaults WHERE workspace IS NOT NULL`); n != 0 {
+			t.Errorf("%s: charged to a workspace", when)
+		}
+		if n := c.count(`SELECT COALESCE(SUM(bytes),0) FROM drive_org_usage_buckets`); n == 0 {
+			t.Errorf("%s: not charged to the org", when)
+		}
+	}
+	nobody("new", "usr_upmgr", "usr_upzed")
+	execSQL(t, c.uploadVault, `UPDATE drive_people_members SET role='manager'`)
+	c.call(c.mgrA, "POST", peopleFolders+"/"+c.head.Vault+"/leave", nil, 200)
+	nobody("the founder left", "usr_upmgr", "usr_upzed")
+	c.erased("usr_upmgr")
+	nobody("the founder is erased", "usr_upzed")
+}
+
+// The purge of one folder that fails holds up no other, and what it frees is reported.
+func TestPurgingPeopleFoldersGoesOn(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	first := v.head.Vault
+	r, err := vault.People.Sign(vault.Record{Org: v.org, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_upmgr",
+		State: vault.State{Generation: 1, Recipient: mustAge(t).Recipient().String(), NameIndex: []byte("i"),
+			Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: []byte("w")}}}}, v.mgrKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.call(v.mgrA, "POST", peopleFolders, vaultJSON(map[string]any{"record": r, "name": v.folderName(r, "Trip")}), 200)
+	execSQL(t, v, `UPDATE drive_people_folders SET deleted_at=CASE vault_id WHEN '`+first+`' THEN 1 ELSE 2 END`, `UPDATE drive_orgs SET report_due=0`,
+		`CREATE TABLE holds_folder(org_id TEXT, vault_id TEXT, FOREIGN KEY(org_id,vault_id) REFERENCES drive_vaults(org_id,id))`,
+		`INSERT INTO holds_folder(org_id,vault_id) VALUES('`+v.org+`','`+first+`')`)
+	if _, err := v.st.Drive().PurgePeopleFolders(t.Context(), time.Now(), 30); err == nil || !strings.Contains(err.Error(), first) {
+		t.Fatalf("the failure: %v", err)
+	}
+	if a, b := v.count(`SELECT COUNT(*) FROM drive_vaults WHERE id=?`, first), v.count(`SELECT COUNT(*) FROM drive_vaults WHERE id=?`, r.Vault); a != 1 || b != 0 {
+		t.Fatalf("left: %d and %d", a, b)
+	}
+	if v.count(`SELECT COUNT(*) FROM drive_orgs WHERE id=? AND report_due=1`, v.org) != 1 {
+		t.Fatal("the storage is not reported")
+	}
+}
+
+// Somebody who may only export confirms nothing: that is a write, though any member may do it.
+func TestExportOnlyMemberConfirmsNoRestore(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	c.restoredCopy()
+	execSQL(t, c.uploadVault, `UPDATE drive_vaults SET restored=0`)
+	files := c.forwardFeed(c.ed, 0)
+	execSQL(t, c.uploadVault, `UPDATE drive_orgs SET status='suspended',enabled=1,revision=5,export_allowed=5 WHERE id='`+c.org+`'`)
+	ctx, d := drive.WithExportReads(drive.WithExport(t.Context())), c.st.Drive()
+	if f, err := d.PeopleFolders(ctx, "usr_upzed"); err != nil || len(f) != 1 {
+		t.Fatalf("a read: %v %v", f, err)
+	}
+	confirm := func(ctx context.Context) error {
+		return d.ConfirmVaultFeed(ctx, "usr_upzed", c.head.Vault, "", files, c.cfg.Vault.Witness, time.Now)
+	}
+	if err := confirm(ctx); err == nil || c.count(`SELECT COUNT(*) FROM drive_vaults WHERE feed_read<>0`) != 0 {
+		t.Fatalf("confirmed: %v", err)
+	}
+	execSQL(t, c.uploadVault, `UPDATE drive_orgs SET status='active'`)
+	if err := confirm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }

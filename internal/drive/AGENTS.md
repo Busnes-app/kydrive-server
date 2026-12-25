@@ -118,11 +118,18 @@ Own drive schema and domain operations over the application's database and blob 
   make the member rows equal to the new head (`followHead`); only `left_at` says more than the head.
   - `keyChangeDue` is worked out from the rows, never stored: a member of the head left or has no
     account, or its erasure is recorded (`notErased`). Until a record without them brings a new key, `vaultAccess` and `checkVaultRelay` refuse
-    every write with `vault.ErrKeyChange`. A new path that writes to a vault goes through one of them.
+    every write with `vault.ErrKeyChange`. A new path that writes to a vault goes through one of them,
+    and one that does not end in `appendVaultFeed` asks `vaultFeedOpen` too, in every kind of vault
+    (`TestNoWriteBeforeARestoreIsConfirmed`).
+  - It is charged to the org's pool alone: `drive_vaults.workspace` is NULL, so it counts in no member's
+    My files and no erasure moves it (`TestPeopleFolderCountsInNobodysFiles`).
   - Leaving ends reading and writing at once, for an open editor too. The only manager with an active
     account must name another first (`ErrLastManager`); the last person deletes the folder by leaving.
+    Leaving, deleting and purging take a save's locks first (`lockVault`).
   - A deleted folder opens for nobody, its managers can take it back, its trash does not age, and
-    `PurgePeopleFolders` removes it after the server's trash age.
+    `PurgePeopleFolders` removes it after the server's trash age. After a restore nobody leaves or
+    deletes a folder before its members are back (`vaultWritable`), a deleted one can be taken back
+    before that, and none is purged until the trash age has passed since the restore.
   - After a restore any member may confirm the file feed, for reading only (`feed_read`), and a restart
     opens no more than that. Writing waits for a manager who names the list of people they looked at
     (`ConfirmVaultFeed` with `members`), as somebody who left after the backup is in it again

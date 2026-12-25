@@ -115,7 +115,7 @@ func newRestored(t *testing.T) *restored {
 		if _, err := witness.Advance(ctx, log, receipts); err != nil {
 			t.Fatal(err)
 		}
-		r.exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,?)`, fenceOrg, name, log, log)
+		r.exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,feed_read) VALUES(?,?,?,1,?,7)`, fenceOrg, name, log, log)
 		r.exec(`INSERT INTO drive_vault_records(org_id,vault_id,sequence,body) VALUES(?,?,1,'{}')`, fenceOrg, name)
 	}
 	return r
@@ -283,7 +283,7 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	}
 	for what, q := range map[string]string{
 		"sessions": `SELECT COUNT(*) FROM sessions`, "devices": `SELECT COUNT(*) FROM drive_devices WHERE revoked_at=0 OR platform='vault-browser'`,
-		"open folders": `SELECT COUNT(*) FROM drive_vaults WHERE restored=0 OR feed_restored=0`,
+		"open folders": `SELECT COUNT(*) FROM drive_vaults WHERE restored=0 OR feed_restored=0 OR feed_read<>0`,
 		"list cursors": `SELECT COUNT(*) FROM server_settings WHERE key IN ('orgs_since','erased_since','orgs_fresh_until')`,
 		"old reports":  `SELECT COUNT(*) FROM drive_orgs WHERE seeded=0 AND (report_stale<>0 OR report_due=0)`,
 	} {

@@ -5,7 +5,8 @@ checkpoint those records. Linked devices can store immutable ciphertext versions
 bind a CryptPad editing session to a signed vault head.
 
 Every record is signed for one kind of vault, for good. The server takes records of the kind
-`workspace` only. Clients can read the other kind, `people`, which is not in use yet.
+`workspace` only. Clients can read the other kind, `people`, which is not in use yet. A client says
+which kind it opens (`HistoryInput.Kind`), and a vault signed for the other one is refused.
 
 ## Start a fixture
 
@@ -430,15 +431,17 @@ it, all encrypted before anything leaves the browser.
 - **Without a manager** (the account was erased): the folder stays open for reading. Somebody has to copy
   the files into a new folder. Name a second manager in time.
 - **Deleting:** a manager deletes a folder and can take it back until the server's trash age is over.
+  After a restore that time starts again.
+- **Storage:** the folder counts towards the organization's storage and in nobody's My files.
 - **Limits:** an account can be in 256 encrypted folders and workspaces together. The first try to open a
   folder on a new device asks whether to go on, as for a workspace.
-- **After a restore:** any member can open it again for reading, if nothing that a member signed is
-  missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
-  backup may be in it again, and the server can't know. The confirmation names the list by the hash of
-  its signed head (`feed/confirm` with `members`) and is refused if that list has changed meanwhile.
-  A manager's page shows the list, with **Remove** beside each person, and **These people are right**.
-  Accepting lost files doesn't replace it. Without a manager the folder stays readable, and nobody can
-  save in it.
+- **After a restore:** nobody can leave or delete the folder before its list of members is back. Any
+  member can open it again for reading, if nothing that a member signed is missing. Saving waits until
+  a manager has confirmed who is in it: whoever left or was removed after the backup may be in it
+  again, and the server can't know. The confirmation names the list by the hash of its signed head
+  (`feed/confirm` with `members`) and is refused if that list has changed meanwhile. A manager's page
+  shows the list, with **Remove** beside each person, and **These people are right**. Accepting lost
+  files doesn't replace it. Without a manager the folder stays readable, and nobody can save in it.
 
 ### Record caps
 

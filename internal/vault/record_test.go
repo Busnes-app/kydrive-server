@@ -43,14 +43,21 @@ func TestRecordsOfOneKind(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := KindOf(r, key.Public()); got != kind {
-			t.Errorf("a %s record is of kind %q", kind, got)
-		}
-		if err := kind.Verify(nil, r, key.Public()); err != nil {
+		if err := kind.Verify(nil, r, key.Public()); err != nil || !kind.Valid() {
 			t.Errorf("%s: %v", kind, err)
 		}
 		if other.Verify(nil, r, key.Public()) == nil {
 			t.Errorf("a %s record passed as %s", kind, other)
+		}
+	}
+	// The domains are part of what is stored for good: every workspace's records so far carry this one.
+	for kind, domain := range map[Kind]string{Workspace: "kydrive-vault-member-v1", People: "kydrive-vault-people-v1"} {
+		r := founding
+		if r.Signature, err = key.Sign(domain, r.message()); err != nil {
+			t.Fatal(err)
+		}
+		if err := kind.Verify(nil, r, key.Public()); err != nil {
+			t.Errorf("a %s record under %s: %v", kind, domain, err)
 		}
 	}
 	// A kind nobody knows signs nothing, and nothing verifies as one.
@@ -62,7 +69,7 @@ func TestRecordsOfOneKind(t *testing.T) {
 		if r.Signature, err = key.Sign(string(kind)+"x", r.message()); err != nil {
 			t.Fatal(err)
 		}
-		if KindOf(r, key.Public()) != "" || kind.Verify(nil, r, key.Public()) == nil {
+		if kind.Valid() || kind.Verify(nil, r, key.Public()) == nil {
 			t.Errorf("a record of the kind %q verified", kind)
 		}
 	}

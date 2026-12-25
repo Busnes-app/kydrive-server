@@ -148,8 +148,8 @@ type PeopleFolder struct {
 	ID       string `json:"id"`
 	Name     string `json:"-"`
 	Role     string `json:"role"`
-	Members  int    `json:"members"`
-	Managers int    `json:"managers"`             // with an active account: one is worth a warning, none a sentence
+	Members  int    `json:"members"`              // with a place in it and an account that was not erased
+	Managers int    `json:"managers"`             // of those, with an active account: one is worth a warning, none a sentence
 	Due      bool   `json:"key_change,omitempty"` // keyChangeDue: nobody writes
 	Created  int64  `json:"created"`
 	Deleted  int64  `json:"deleted,omitempty"` // seen by managers only, who can take it back
@@ -164,9 +164,9 @@ func (s *Store) PeopleFolders(ctx context.Context, user string) ([]PeopleFolder,
 		if err != nil {
 			return err
 		}
+		staying := `FROM drive_people_members c JOIN users u ON u.id=c.user_id AND u.org_id=c.org_id WHERE c.org_id=f.org_id AND c.vault_id=f.vault_id AND c.left_at=0 AND ` + notErased("u")
 		rows, err := tx.QueryContext(ctx, `SELECT f.vault_id,f.name,m.role,f.created,f.deleted_at,`+keyChangeDue("f")+`,
- (SELECT COUNT(*) FROM drive_people_members c WHERE c.org_id=f.org_id AND c.vault_id=f.vault_id AND c.left_at=0),
- (SELECT COUNT(*) FROM drive_people_members c JOIN users u ON u.id=c.user_id AND u.org_id=c.org_id AND u.status='active' WHERE c.org_id=f.org_id AND c.vault_id=f.vault_id AND c.left_at=0 AND c.role='manager')
+ (SELECT COUNT(*) `+staying+`),(SELECT COUNT(*) `+staying+` AND c.role='manager' AND u.status='active')
  FROM drive_people_members m JOIN drive_people_folders f ON f.org_id=m.org_id AND f.vault_id=m.vault_id
  WHERE m.org_id=? AND m.user_id=? AND m.left_at=0 AND (f.deleted_at=0 OR m.role='manager') ORDER BY f.vault_id`, org, user)
 		if err != nil {
@@ -247,7 +247,7 @@ func nameFolder(ctx context.Context, tx *sql.Tx, user string, name vault.FolderN
 }
 
 // RenamePeopleFolder replaces the folder's name. A manager only, and like every write not while a
-// key change is due.
+// key change is due or, after a restore, before a manager has confirmed the list of people.
 func (s *Store) RenamePeopleFolder(ctx context.Context, user string, name vault.FolderName) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		record, head, err := vaultAccess(ctx, tx, user, name.Vault, roleRank[vault.Manager])
@@ -256,6 +256,9 @@ func (s *Store) RenamePeopleFolder(ctx context.Context, user string, name vault.
 		}
 		if kind, err := vaultKind(ctx, tx, record.Org, name.Vault); err != nil || kind != vault.People {
 			return cmp.Or(err, vault.ErrMissing)
+		}
+		if err := vaultFeedOpen(ctx, tx, record.Org, name.Vault); err != nil {
+			return err
 		}
 		key, err := vaultUserKey(ctx, tx, record.Org, user)
 		if err != nil {
@@ -278,12 +281,16 @@ func (s *Store) RenamePeopleFolder(ctx context.Context, user string, name vault.
 // LeavePeopleFolder ends the caller's access at once; the key they still hold makes a key change
 // due (keyChangeDue). The only active manager must name another first. The last person with a
 // place in the folder deletes it by leaving; deleted says so.
-// Leaving again changes nothing.
+// Leaving again changes nothing. A restored vault must first have its list of members back: whoever is
+// the last in the restored one may not be.
 func (s *Store) LeavePeopleFolder(ctx context.Context, user, id string) (deleted bool, err error) {
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		deleted = false
 		org, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {
+			return err
+		}
+		if err := s.lockVault(ctx, tx, org, id); err != nil {
 			return err
 		}
 		var role string
@@ -293,6 +300,9 @@ func (s *Store) LeavePeopleFolder(ctx context.Context, user, id string) (deleted
 			return vault.ErrMissing
 		}
 		if err != nil || left != 0 {
+			return err
+		}
+		if err := vaultWritable(ctx, tx, org, id); err != nil {
 			return err
 		}
 		// Of the others: who still has a place, and which of them can manage the folder today.
@@ -332,11 +342,15 @@ func deletePeopleFolder(ctx context.Context, tx *sql.Tx, user, org, id string) e
 
 // SetPeopleFolderDeleted deletes a people folder, or takes that back. A manager only, also while a
 // key change is due. A deleted folder opens for nobody and is purged after the trash age
-// (PurgePeopleFolders). A restored vault must first have its list of members back.
+// (PurgePeopleFolders). A restored vault is not deleted before it has its list of members back. It can
+// be taken back before: nobody gives the list back to a deleted folder.
 func (s *Store) SetPeopleFolderDeleted(ctx context.Context, user, id string, deleted bool) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		org, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {
+			return err
+		}
+		if err := s.lockVault(ctx, tx, org, id); err != nil {
 			return err
 		}
 		var role string
@@ -347,14 +361,18 @@ func (s *Store) SetPeopleFolderDeleted(ctx context.Context, user, id string, del
 			return vault.ErrMissing
 		case err != nil:
 			return err
+		case role != vault.Manager && at != 0:
+			return vault.ErrMissing // it is not in their list either
 		case role != vault.Manager:
 			return vault.ErrDenied
-		}
-		if err := vaultWritable(ctx, tx, org, id); err != nil || (at != 0) == deleted {
-			return err
+		case (at != 0) == deleted:
+			return nil
 		}
 		ctx := WithOrg(ctx, org)
 		if deleted {
+			if err := vaultWritable(ctx, tx, org, id); err != nil {
+				return err
+			}
 			return deletePeopleFolder(ctx, tx, user, org, id)
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_people_folders SET deleted_at=0 WHERE org_id=? AND vault_id=?`, org, id); err != nil {
@@ -365,14 +383,18 @@ func (s *Store) SetPeopleFolderDeleted(ctx context.Context, user, id string, del
 }
 
 // PurgePeopleFolders removes people folders deleted more than days ago (0 = never), and returns the
-// blobs to remove after commit. Those of a suspended org wait (orgRetains).
+// blobs to remove after commit. Those of a suspended org wait (orgRetains), and after a restore each
+// has all its time again, as a workspace has (PurgeDeletedWorkspaces). A folder that fails is left for
+// the next run, and its error returned once the others are done.
 func (s *Store) PurgePeopleFolders(ctx context.Context, at time.Time, days int) ([]OrgBlob, error) {
 	if days <= 0 {
 		return nil, nil
 	}
-	expired := `FROM drive_people_folders f WHERE f.deleted_at<>0 AND f.deleted_at<? AND ` + orgRetains("f")
-	before := at.Add(-time.Duration(days) * 24 * time.Hour).Unix()
-	rows, err := s.db.QueryContext(ctx, `SELECT f.org_id,f.vault_id `+expired+` ORDER BY f.deleted_at`, before)
+	expired := `FROM drive_people_folders f JOIN drive_vaults v ON v.org_id=f.org_id AND v.id=f.vault_id
+WHERE f.deleted_at<>0 AND f.deleted_at<? AND v.restored<=? AND v.feed_restored<=? AND ` + orgRetains("f")
+	before := at.Add(-time.Duration(days) * 24 * time.Hour)
+	args := []any{before.Unix(), before.UnixMilli(), before.UnixMilli()}
+	rows, err := s.db.QueryContext(ctx, `SELECT f.org_id,f.vault_id `+expired+` ORDER BY f.deleted_at`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -390,13 +412,17 @@ func (s *Store) PurgePeopleFolders(ctx context.Context, at time.Time, days int) 
 	}
 	rows.Close()
 	var blobs []OrgBlob
+	var errs []error
 	for _, f := range due {
 		org, id := f[0], f[1]
 		var b []string
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			b = nil
+			if err := s.lockVault(ctx, tx, org, id); err != nil {
+				return err
+			}
 			var one int
-			err := tx.QueryRowContext(ctx, `SELECT 1 `+expired+` AND f.org_id=? AND f.vault_id=?`, before, org, id).Scan(&one)
+			err := tx.QueryRowContext(ctx, `SELECT 1 `+expired+` AND f.org_id=? AND f.vault_id=?`, append(args, org, id)...).Scan(&one)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil // taken back meanwhile
 			}
@@ -406,14 +432,21 @@ func (s *Store) PurgePeopleFolders(ctx context.Context, at time.Time, days int) 
 			if b, err = dropVault(ctx, tx, org, id); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET report_due=1 WHERE id=?`, org); err != nil {
+				return err
+			}
 			return event(WithOrg(ctx, org), tx, "system", "folder.purged", id)
 		})
 		if err != nil {
-			return blobs, err
+			errs = append(errs, fmt.Errorf("folder %s: %w", id, err))
+			if ctx.Err() != nil {
+				break
+			}
+			continue // a rolled-back purge still references b
 		}
 		blobs = append(blobs, inOrg(org, b)...)
 	}
-	return blobs, nil
+	return blobs, errors.Join(errs...)
 }
 
 // peopleRecord applies what only a people folder asks of a record. Nobody takes themself out or

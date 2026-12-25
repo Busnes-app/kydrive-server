@@ -2397,10 +2397,62 @@ describe('vault client', () => {
     const { s, vault } = await readyVault();
     fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
     fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }];
-    fake.kind = 'people';
     const before = fake.records.get(vault)!.length;
+    fake.kinds.set(vault, 'people');
     await expect(s.reconcile()).rejects.toThrow('only changed by hand');
     expect(fake.records.get(vault)!.length).toBe(before);
+    // Somebody who manages nothing is told the same, before anything is asked.
+    vi.spyOn(s, 'role').mockReturnValue('editor');
+    const asked = fake.requests.length;
+    await expect(s.reconcile()).rejects.toThrow('only changed by hand');
+    expect(fake.requests.length).toBe(asked);
+  });
+
+  // A server names a folder that people share, which this account is in, in a workspace's place.
+  const swapped = async (role: string) => {
+    const { s, vault } = await readyVault();
+    const folder = crypto.randomUUID(), me = fake.records.get(vault)![0].state.members[0];
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    const members = [{ ...me, role }, { user: 'u2', fingerprint: await fingerprint({ recipient: 'age1pqu2', signing: 'dTI=' }), role: 'manager' }];
+    fake.records.set(folder, fake.records.get(vault)!.map(r => ({ ...r, vault: folder, signer: role === 'manager' ? r.signer : 'u2', state: { ...r.state, members } })));
+    fake.feed.set(folder, []);
+    fake.kinds.set(folder, 'people');
+    const kept = () => JSON.stringify(Object.entries(localStorage).filter(([k]) => !k.includes(vault)).sort());
+    return { s, vault, folder, kept };
+  };
+  const trace = (folder: string) => fake.requests.filter(r => r.url.includes(folder) && r.method !== 'GET').map(r => r.method + ' ' + r.url);
+
+  it.each(['manager', 'editor'])('opens a folder that people share as no workspace, also for its %s, and keeps nothing of it', async role => {
+    const { s, folder, kept } = await swapped(role), before = kept(), runs = fake.runs.length;
+    await expect(s.open(folder)).rejects.toThrow('did not verify');
+    expect(() => s.list('')).toThrow();
+    expect(kept()).toBe(before);
+    expect(before).not.toContain(folder);
+    expect(trace(folder)).toEqual([]);
+    expect(fake.runs.length).toBe(runs); // the account's record was not touched either
+  });
+
+  it.each([['My files', 'personal', 'manager'], ['Team', 'shared', 'editor']] as const)('shows no files of such a folder in %s', async (name, kind, role) => {
+    const { folder, kept } = await swapped(role), before = kept();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ id: 'w5', name, kind, role, vault: folder })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(/did not verify/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
+    expect(kept()).toBe(before);
+    expect(trace(folder)).toEqual([]);
+  });
+
+  it('downloads no files of such a folder', async () => {
+    const { s, vault, folder, kept } = await swapped('editor');
+    await s.upload(vault, '', new File(['mine'], 'a.txt'), 'a.txt', () => {});
+    const out = await plan(s, [{ workspace: 'w1', vault, name: 'My files' }, { workspace: 'w5', vault: folder, name: 'Team' }], Infinity, { stopped: () => false, waiting: () => {}, wait: async () => {} });
+    expect(out.closed.map(p => p.path)).toEqual(['Team']);
+    expect(out.files).toHaveLength(1);
+    expect(kept()).not.toContain(folder);
+    expect(kept()).not.toContain('u2');
+    expect(trace(folder)).toEqual([]);
   });
 
   it('takes erased people out before any other change, although the server gives each one a new key', async () => {

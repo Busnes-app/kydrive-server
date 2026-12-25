@@ -22,8 +22,10 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - Revision bytes go through `kyDriveVaultBytes` with `js.CopyBytesToGo`/`CopyBytesToJS`, never
   base64. Handles are small integers, at most `maxStreams`; an error, `End`, `closeVault` or
   `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
-- `createVault` takes `{ Kind }` and signs nothing without it; `vaultKind` answers the open
-  vault's kind as its founder signed it, for the page's rules about members.
+- `createVault` takes `{ Kind }` and signs nothing without it. `verifyHistory` and `openVault` take
+  the `Kind` the page opens the vault as, the async actions the same in `Config.kind`; a vault signed
+  for the other kind is refused. `vaultKind` answers the open vault's kind, for the page's rules
+  about members.
 - `createPeopleFolder` (`Name`) answers `{ record, name }` to send together, `renamePeopleFolder` a new
   signed name for the open one, and `folderName` (`openVault`'s input and `Name`) the name of a folder
   that isn't open, which stays closed. `changeMembership` passes `Clicked` on (`TestPeopleFolderActions`).

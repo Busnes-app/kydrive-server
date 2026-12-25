@@ -28,6 +28,10 @@ type Invitation struct {
 }
 
 type HistoryInput struct {
+	// Kind is what the caller opens the vault as: vault.Workspace for a workspace's, vault.People for
+	// a folder that people share. It is never the server's word, and a history of another kind is
+	// refused before anything of it is used. There is no default.
+	Kind       vault.Kind
 	Invite     Invitation
 	Records    []vault.Record
 	Keys       map[string]MemberKey
@@ -82,7 +86,7 @@ func (in HistoryInput) replacement(user, from, to string) []RecoveryRecord {
 }
 
 type verifiedHistory struct {
-	kind     vault.Kind // by the founder's signature
+	kind     vault.Kind // as asked for and signed
 	head     vault.Head
 	records  []vault.Record
 	keys     map[string]MemberKey       // by fingerprint, each pinned by a verified record
@@ -108,6 +112,9 @@ type openVault struct {
 // come from the signed manager transitions and are compared to the directory before use.
 func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 	refusal := errors.New("The vault membership records did not verify")
+	if !in.Kind.Valid() {
+		return verifiedHistory{}, errors.New("Pass the kind of vault this is")
+	}
 	if b.member == nil || len(in.Records) == 0 || !vault.ID(in.Invite.Vault) {
 		return verifiedHistory{}, refusal
 	}
@@ -123,7 +130,6 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 	proofs := make(map[int64][]RecoveryRecord)
 	var before *vault.Record
 	recipients := make(map[string]bool)
-	var kind vault.Kind
 	known := make(map[string]bool)
 	pinned := make(map[string]MemberKey) // only keys matching a signed fingerprint, by fingerprint
 	for i := range in.Records {
@@ -138,10 +144,7 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 		if err != nil || record.Org != b.org || record.Vault != in.Invite.Vault {
 			return verifiedHistory{}, refusal
 		}
-		if before == nil {
-			kind = vault.KindOf(*record, signer)
-		}
-		if kind.Verify(before, *record, signer) != nil {
+		if in.Kind.Verify(before, *record, signer) != nil {
 			return verifiedHistory{}, refusal
 		}
 		if record.Change == "rekey" {
@@ -176,7 +179,7 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 	}
 	current := in.Records[len(in.Records)-1]
 	head := vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}
-	verified := verifiedHistory{kind, head, in.Records, pinned, proofs}
+	verified := verifiedHistory{in.Kind, head, in.Records, pinned, proofs}
 	if in.Pin == nil && len(in.Pins) == 0 && !in.FirstOpen {
 		return verifiedHistory{}, errors.New("Pass the vault head this device saw last, or FirstOpen if it never opened the vault")
 	}
