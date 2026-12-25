@@ -179,6 +179,11 @@ to one replica (with `maxSurge: 0` the one old pod stops before the new one star
 strategy to `Recreate`; restore the replica count and strategy once every pod runs the new
 release. Later releases roll as usual. See [VAULT-INTEGRATION.md](VAULT-INTEGRATION.md).
 
+**Deploy the release that keeps an erased member's public key without overlapping versions.** An
+older replica still deletes that key, and the encrypted workspaces the member was in then open for
+nobody. Stop every older replica before the first new one starts (scale to one with
+`maxSurge: 0`, or `Recreate`, as above).
+
 **Upgrade hosted fixtures to drive schema 45 offline.** Drain and stop every Drive replica
 before starting the new build, and bring all replicas back on the new version. A running
 older replica does not count the new upload reservations and must not share this database.
@@ -271,6 +276,26 @@ hidden, its dates are withdrawn and given again later, and the server logs
 provider are assumed within five minutes of each other. Erasures recorded before this release
 stay undated. Provider-managed backups need their own retention policy and become
 unreadable when the org key is destroyed.
+
+**What stays of an erased member.** Four things name them, and none of them opens a file:
+
+- their account ID in the signed records of every encrypted workspace of others that they were in or
+  changed: its members, and who made which change;
+- while such a workspace exists, their public encryption key and the public record of its replacements.
+  The other members need both to check that history and open the workspace. The `member.erased` audit
+  entry then ends with `vault_key=kept`. An hourly job deletes them once no workspace names the member
+  any more. After a restore it waits until every encrypted workspace of the organisation has its history
+  back or is deleted;
+- the erasure list: KyIdentity's ID for the account, the organisation and the times;
+- the activity log, with the account ID.
+
+The encrypted copy of their keys for the recovery key goes as soon as KyIdentity reports the erasure,
+before the rest of their data.
+
+The erased member gets no new key of an encrypted workspace: the next manager who opens it takes them
+out, and until then the server takes no other change that gives out a new key. One exception: a manager
+who has replaced their own key puts the new one in first, if no other manager can take anybody out.
+Otherwise nobody could change that workspace any more.
 
 Provider durability/read-after-write, cold-fetch costs,
 restore against object storage, real desktop clients and hosted Office remain unqualified.

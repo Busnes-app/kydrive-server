@@ -1135,8 +1135,10 @@ export class VaultSession {
     return this.active?.vault === vault ? this.refresh() : this.reopen(vault);
   }
 
-  // reconcile, run by a manager, makes the vault's members match the workspace's: it adds
-  // entitled people with enrolled keys, changes roles and removes (rotating the key) the rest.
+  // reconcile, run by a manager, makes the vault's members match the workspace's: it removes
+  // whoever is not entitled, changes roles (both rotate the key) and adds entitled people with
+  // enrolled keys. Erased accounts come out first, one record each: until then the server takes no
+  // other new key, since it would be wrapped for them too.
   // It returns the people still waiting to set up encryption. After a restore the workspace's list is
   // that of the backup: it gives nobody back what a record that the restore lost (replayed) took away.
   // Those are undecided until a manager confirms one (again), or the workspace's list no longer says so.
@@ -1161,6 +1163,9 @@ export class VaultSession {
       return true;
     };
     const change = async (input: Record<string, unknown>) => { await this.commit(vault, this.b.call('changeMembership', input)); await this.open(vault); };
+    const keep = new Set(entitled.map(m => m.user_id)), gone = new Set(Array.isArray(v.gone) ? v.gone : []);
+    const out = this.need().state.members.filter(m => m.user !== this.user && !keep.has(m.user));
+    for (const m of [...out.filter(m => gone.has(m.user)), ...out.filter(m => !gone.has(m.user))]) await change({ Action: 'remove', Target: { user: m.user, fingerprint: m.fingerprint } });
     for (const m of entitled) {
       if (m.user_id === this.user) continue;
       const current = this.need().state.members.find(x => x.user === m.user_id);
@@ -1177,8 +1182,6 @@ export class VaultSession {
       this.pinKey(m.user_id, fp);
       await change({ Action: 'add', Target: { user: m.user_id, fingerprint: fp }, Key: key, Role: m.role });
     }
-    const keep = new Set(entitled.map(m => m.user_id));
-    for (const m of [...this.need().state.members]) if (m.user !== this.user && !keep.has(m.user)) await change({ Action: 'remove', Target: { user: m.user, fingerprint: m.fingerprint } });
     return { waiting, undecided };
   }
 

@@ -339,6 +339,7 @@ var noChange = map[string]string{
 	"Lookup":                     "read",
 	"People":                     "read",
 	"PruneChanges":               "the change log itself",
+	"DropGoneKeys":               "account keys nobody needs any more; no workspace's files change",
 	"PruneDevices":               "device credential bookkeeping",
 	"PurgeFile":                  "trashed items only (Decision 4)",
 	"PurgeFolder":                "trashed items only (Decision 4)",
