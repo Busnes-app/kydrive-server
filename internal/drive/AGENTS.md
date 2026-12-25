@@ -276,8 +276,8 @@ Own drive schema and domain operations over the application's database and blob 
   (`ErrEncrypted`, wraps `ErrConflict`); `vaultFits` calls `quotaFits` directly. A bound
   workspace counts as holding items for `DeleteWorkspace`; `PurgeDeletedWorkspaces` and
   `leaveVaults` (a vault bound to the erased member's My files) drop the vault with `dropVault`.
-  `noKeyForTheGone` (there too) answers 409 to a new vault key wrapped for a member whose account was
-  erased (no row, or one in `drive_erasures`), unless the record takes one of the erased out (each takes
+  `noKeyForTheGone` (there too) answers 409 to a new vault key wrapped for a member whose account is
+  gone (no row, as after a deletion on a self-hosted server, or one in `drive_erasures`), unless the record takes one of the erased out (each takes
   out one, and several can be gone) or is a manager's own rekey while no manager can sign (`managed`).
   `dropVault` and a finished `ReplayVault` only ask for the clean-up of public keys nothing names
   (`noteGoneKeys`, a `server_settings` row); `DropGoneKeys`, hourly on the elected worker, reads the

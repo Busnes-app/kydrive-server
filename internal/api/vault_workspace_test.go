@@ -481,6 +481,31 @@ func TestErasedMemberComesOutFirst(t *testing.T) {
 	}
 }
 
+// TestDeletedMemberComesOutFirst: the same on a self-hosted server, where a deleted account has no row
+// left. Their removal is taken with no word of gone, so a client that doesn't know the field goes on too.
+func TestDeletedMemberComesOutFirst(t *testing.T) {
+	t.Parallel()
+	w := newWorkspaceVault(t, "manager", "editor")
+	if w.cfg.Database.Tenancy == "multi" {
+		t.Fatal("not a self-hosted server")
+	}
+	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
+	if err := w.st.Users().DeleteUser(t.Context(), "usr_upzed"); err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Gone []string }
+	if err := json.Unmarshal(w.call(w.mgrA, "GET", "/api/vaults/"+w.head.Vault+"/workspace-members", nil, 200).Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Gone, []string{"usr_upzed"}) {
+		t.Fatalf("gone: %v", got.Gone)
+	}
+	rotate, _ := w.reroling("usr_upzed", vault.Editor, map[string]*age.HybridIdentity{"usr_upmgr": w.mgrAge, "usr_upzed": w.edAge})
+	rotate.Change, rotate.Target = "rotate", ""
+	w.try(rotate, 409)
+	w.remove()
+}
+
 // TestBoundWorkspaceRefusesPlaintext: every plaintext way into a bound workspace answers 409
 // "This workspace is end-to-end encrypted"; the vault's ciphertext still goes in.
 func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
