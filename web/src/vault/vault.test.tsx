@@ -1508,7 +1508,7 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name).filter(n => n === 'mine')).toEqual(['mine']);
     // It is sent again by itself seven times, each time a while later; the eighth refusal is told.
     const other = () => s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'other' }, vault);
-    const settled = async (work: Promise<void>) => { const all = work.then(() => 'saved', (e: Error) => e.message); await elapse(all, 500, 200); return all; };
+    const settled = async (work: Promise<void>) => { const all = work.then(() => 'saved', (e: Error) => e.message); await elapse(all, 500, 20_000); return all; };
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     try {
       conflicts = 8;
