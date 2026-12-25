@@ -8,12 +8,6 @@ Interface and behaviour changes, newest first.
   that it is empty and what to do if you expected files, and opens with **Start**. Every other first
   opening still asks, in plainer words.
 - **A page refuses another encrypted workspace** in place of the one it has just created.
-- **A browser remembers which encrypted folder belongs to a workspace** once it has shown its files. If the
-  server later shows another one, none, or a workspace that isn't encrypted, the page opens and creates nothing and
-  says so. The same holds for items of such a workspace in **Shared with me**, and it is no longer offered for
-  copying or moving a readable file. A manager can go on with another or a new one after typing the
-  workspace's name, for example when a restore lost the folder; not when the workspace is shown as not
-  encrypted.
 - **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
   a fraction of a second behind the witness's was refused, and the page said that the workspace did not
   verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
