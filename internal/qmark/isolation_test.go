@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -45,6 +46,29 @@ func TestSessionsAreSerializable(t *testing.T) {
 		if err := tx.Rollback(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// One after the other, too: behind a pool (scripts/test-pgbouncer.sh) one gets the session of
+	// another before it, reset. Which one it gets is up to the pool.
+	tries, reused, seen := 3, false, map[int]bool{}
+	if os.Getenv("KY_TEST_POOLED") != "" {
+		tries = 100
+	}
+	for i := 0; i < tries && !reused; i++ {
+		one, err := qmark.Open(testdb.Config(t).DSN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var level string
+		var pid int
+		err = one.QueryRowContext(ctx, `SELECT current_setting('transaction_isolation'),pg_backend_pid()`).Scan(&level, &pid)
+		one.Close()
+		if err != nil || level != "serializable" {
+			t.Fatalf("connection %d in a row: %q %v", i, level, err)
+		}
+		reused, seen[pid] = seen[pid], true
+	}
+	if tries > 3 && !reused {
+		t.Fatalf("the pool gave no session out twice in %d connections", tries)
 	}
 	// Nothing else goes with the start of a connection that a pooler might not pass on.
 	var others int
