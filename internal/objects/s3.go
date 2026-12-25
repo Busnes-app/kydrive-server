@@ -544,19 +544,34 @@ func (b *Bucket) list(ctx context.Context, prefix string, flat bool, fn func(str
 	if flat {
 		in.Delimiter = aws.String("/")
 	}
+	return b.eachObject(ctx, in, func(o types.Object) error { return fn(aws.ToString(o.Key), aws.ToTime(o.LastModified)) })
+}
+
+func (b *Bucket) eachObject(ctx context.Context, in *s3.ListObjectsV2Input, fn func(types.Object) error) error {
 	pages := s3.NewListObjectsV2Paginator(b.c, in)
 	for pages.HasMorePages() {
 		page, err := pages.NextPage(ctx)
 		if err != nil {
-			return wrap("list", prefix, err)
+			return wrap("list", aws.ToString(in.Prefix), err)
 		}
 		for _, o := range page.Contents {
-			if err := fn(aws.ToString(o.Key), aws.ToTime(o.LastModified)); err != nil {
+			if err := fn(o); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// Sizes calls fn for each current object under prefix, with its key; both are relative to the app
+// prefix.
+func (b *Bucket) Sizes(ctx context.Context, prefix string, fn func(key string, size int64, modified time.Time) error) error {
+	if prefix == "" || !strings.HasSuffix(prefix, "/") {
+		return fs.ErrInvalid
+	}
+	return b.eachObject(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(b.bucket), Prefix: aws.String(b.app + prefix)}, func(o types.Object) error {
+		return fn(strings.TrimPrefix(aws.ToString(o.Key), b.app), aws.ToInt64(o.Size), aws.ToTime(o.LastModified))
+	})
 }
 
 type s3Tree struct {
@@ -688,12 +703,22 @@ func (b *Bucket) HidePrefix(ctx context.Context, prefix string) error {
 
 // Has reports whether key (relative to the app prefix) is a current object, with one HEAD.
 func (b *Bucket) Has(ctx context.Context, key string) (bool, error) {
-	full := b.app + key
-	_, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)})
-	if err = wrap("head", full, err); errors.Is(err, fs.ErrNotExist) {
+	_, err := b.Size(ctx, key)
+	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// Size is the size of the current object key (relative to the app prefix), with one HEAD; a
+// missing one is fs.ErrNotExist.
+func (b *Bucket) Size(ctx context.Context, key string) (int64, error) {
+	full := b.app + key
+	out, err := b.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(full)})
+	if err != nil {
+		return 0, wrap("head", full, err)
+	}
+	return aws.ToInt64(out.ContentLength), nil
 }
 
 // HideKey hides one key (relative to the app prefix) with a plain delete, and reports whether

@@ -152,13 +152,20 @@ describe('vault client', () => {
     expect(fake.runs.length - runs).toBe(7);
   });
 
-  it('counts the answers of a server with too much to do, for the download that waits for it', async () => {
+  it('counts the answers of a server that is away or has too much to do, for the download that waits for it', async () => {
     const { s } = await readyVault(), before = s.busy;
-    for (const status of [200, 429, 404, 503, 500]) {
+    for (const status of [200, 429, 404, 503, 500, 502]) {
       vi.stubGlobal('fetch', async () => Response.json({ error: 'x' }, { status }));
       await s.request('GET', '/api/vault-keys/u1').catch(() => {});
     }
-    expect(s.busy - before).toBe(2);
+    vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch'); });
+    await s.request('GET', '/api/vault-keys/u1').catch(() => {});
+    expect(s.busy - before).toBe(5);
+    // Also where a check makes something else of the answer, as of one 502 at the person's record.
+    fake.readSeen = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('/api/vault-seen-heads?') ? new Response('bad gateway', { status: 502 }) : fake.fetch(input, init));
+    await s.loadTree().catch(() => {});
+    expect(s.busy - before).toBeGreaterThan(5);
   });
 
   it('sends the record pin without holding up the write, its counter saved under the record lock first', async () => {
@@ -1090,6 +1097,7 @@ describe('vault client', () => {
       put: async (u, v, h) => { if (!wiped.has(u)) kept.set(`${u}:${v}`, structuredClone(h)); },
       allow: async u => { wiped.delete(u); },
       forget: async u => { wiped.add(u); for (const k of kept.keys()) if (k.startsWith(u + ':')) kept.delete(k); },
+      drop: async (u, vaults) => { for (const v of vaults) kept.delete(`${u}:${v}`); },
     };
     return { kept, store };
   };
@@ -1330,7 +1338,7 @@ describe('vault client', () => {
 
   it('opens a workspace when the browser cannot save its history', async () => {
     const { vault } = await readyVault();
-    const broken: Histories = { get: async () => { throw new Error('blocked'); }, put: async () => { throw new Error('blocked'); }, forget: async () => { throw new Error('blocked'); }, allow: async () => { throw new Error('blocked'); } };
+    const broken: Histories = { get: async () => { throw new Error('blocked'); }, put: async () => { throw new Error('blocked'); }, forget: async () => { throw new Error('blocked'); }, allow: async () => { throw new Error('blocked'); }, drop: async () => { throw new Error('blocked'); } };
     await new VaultSession('u1', config, fake.bridge, location.origin, broken).open(vault);
   });
 

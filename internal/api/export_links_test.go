@@ -87,7 +87,7 @@ func TestExportOnlyBrowserLinks(t *testing.T) {
 // export-only browser, a manager's too: nothing of it can be opened again there.
 func TestExportOnlyRestoredFolder(t *testing.T) {
 	v := newExportVault(t)
-	feed := "/api/vaults/" + v.head.Vault + "/feed"
+	feed, records := "/api/vaults/"+v.head.Vault+"/feed", "/api/vaults/"+v.head.Vault+"/records"
 	for _, only := range []string{"restored", "feed_restored"} {
 		if _, err := v.m.db.Exec(`UPDATE drive_vaults SET restored=0,feed_restored=0`); err != nil {
 			t.Fatal(err)
@@ -97,8 +97,10 @@ func TestExportOnlyRestoredFolder(t *testing.T) {
 		}
 		v.stop("active", false)
 		v.call(v.mgrA, "GET", feed, nil, 200) // it can repair the folder
+		v.call(v.mgrA, "GET", records, nil, 200)
 		v.stop("suspended", true)
 		b := v.browser(v.exporter("upmgr", 900))
+		v.call(b, "GET", records, nil, 409, "Origin", b.origin)
 		v.call(b, "GET", feed, nil, 409, "Origin", b.origin)
 		v.call(b, "GET", v.version(), nil, 409, "Origin", b.origin)
 	}

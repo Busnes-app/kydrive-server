@@ -136,6 +136,11 @@ func main() {
 				log.Fatal("fence-restored-database: ", err)
 			}
 			return
+		case "release-file-clean-up":
+			if err := releaseFiles(context.Background(), os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				log.Fatal("release-file-clean-up: ", err)
+			}
+			return
 		case "rename-local-admin":
 			fs := flag.NewFlagSet("rename-local-admin", flag.ExitOnError)
 			from := fs.String("from", "", "existing local administrator username")

@@ -113,6 +113,20 @@ describe('the page of an export-only sign-in', () => {
     expect(await download()).toEqual({ 'My files/a.txt': 'content of a.txt' });
   });
 
+  it('uses the server\'s copy when the account\'s key was replaced since this browser had it', async () => {
+    await used();
+    // This browser is linked again, and its saved key opens, but it is not the one the account has now.
+    refusing();
+    const real = fake.bridge.call.bind(fake.bridge), old = { recipient: 'age1pqold', signing: 'b2xk' };
+    let kept = false;
+    vi.spyOn(fake.bridge, 'call').mockImplementation(<T,>(action: string, input?: unknown): T => {
+      if (action === 'keepKey') kept = true; else if (action === 'lock') kept = false;
+      return action === 'publicKey' && kept ? old as T : real<T>(action, input);
+    });
+    page();
+    expect(await download()).toEqual({ 'My files/a.txt': 'content of a.txt' });
+  });
+
   it.each([[404, /^Your account has no encryption key on the server/], [500, /^Drive request failed/]] as const)('links nothing when the server answers %i for the account\'s key', async (status, want) => {
     await used();
     const kept = localStorage.getItem(KEY);
@@ -123,9 +137,9 @@ describe('the page of an export-only sign-in', () => {
     expect(localStorage.getItem(KEY)).toBe(kept);
   });
 
-  it('says that a folder is closed after a restore, before any of its files is asked for', async () => {
+  it.each(['feed', 'records'])('says that a folder is closed after a restore, before any of its files is asked for: %s', async what => {
     const vault = await used(), asked: string[] = [];
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => { asked.push(String(input)); return String(input).includes(`/vaults/${vault}/feed`) ? Response.json({ error: 'Vault restored from a backup; replay its log' }, { status: 409 }) : server(input, init); });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => { asked.push(String(input)); return String(input).includes(`/vaults/${vault}/${what}`) ? Response.json({ error: 'Vault restored from a backup; replay its log' }, { status: 409 }) : server(input, init); });
     page();
     await click('Download all my files');
     await click('Continue');

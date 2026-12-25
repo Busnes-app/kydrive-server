@@ -81,13 +81,13 @@ func FenceStands(ctx context.Context, q queryer, f RestoredFence) error {
 	return err
 }
 
-// RecordRestoredFence stores f and its mark, and writes f, with report, to the platform log.
+// RecordRestoredFence stores f and its mark, holds the clean-up of files that no row names, and writes f, with report, to the platform log.
 func RecordRestoredFence(ctx context.Context, tx *sql.Tx, f RestoredFence, report string) error {
 	v, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
-	for key, value := range map[string]string{RestoredFenceSetting: string(v), restoredFenceMark: f.Restore} {
+	for key, value := range map[string]string{RestoredFenceSetting: string(v), restoredFenceMark: f.Restore, filesHeldSetting: f.Restore} {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, key, value, f.At.UTC()); err != nil {
 			return err
 		}
