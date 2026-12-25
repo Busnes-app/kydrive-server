@@ -4,58 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **Download all my files.** The files view has a button that saves the newest version of every
-  file, with its real name and folders, from every encrypted workspace that is ticked. Chrome and
-  Edge on a computer save straight into a chosen folder; other browsers make zip files of about
-  1 GiB, saved one at a time. A file that is too large for the browser (3.5 GiB without a folder,
-  500 MiB on a phone) is named before the download starts. Each file is checked before it counts
-  as saved; damaged or missing ones, and names that had to change for Windows, macOS or a zip,
-  are in a list at the end that can be saved. A stopped download goes on where it was, and one
-  that meets a limit of requests or an outage waits and goes on. The files are saved without
-  encryption, and with the date of the download: encrypted files carry no other.
-- **People can download their encrypted files after their organization stops.** On the shared
-  service, a sign-in while a deletion is scheduled opened a zip file of My files; encrypted files
-  could not be taken out. It now opens a page with **Download all my files**, which opens the
-  encrypted workspaces the person may open and saves their files as above; a My files that is not
-  encrypted keeps its zip file. The same page opens for a suspended organization while KyIdentity's
-  list says its people may export (`export` in `/api/suite/orgs`; 30 days after a plan ends or is
-  refunded, and while a payment is late). Nothing can be changed there: the browser is linked for
-  reading only, and only until the sign-in ends, after one hour. The page still checks the files
-  against the person's other devices. Database schema 63; needs KyIdentity's export sign-in for
-  suspended organizations.
-- **Download all my files asks about a workspace it can't vouch for.** One this browser has
-  nothing to compare with, or one restored without some changes, was left out with a note to open it
-  first; the dialog now asks, and includes it after a yes.
 - **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
   that it is empty and what to do if you expected files, and opens with **Start**. Every other first
   opening still asks, in plainer words.
 - **A page refuses another encrypted workspace** in place of the one it has just created.
-- **A browser remembers which encrypted folder belongs to a workspace** once it has shown its files. If the
-  server later shows another one, none, or a workspace that isn't encrypted, the page opens and creates nothing and
-  says so. The same holds for items of such a workspace in **Shared with me**, and it is no longer offered for
-  copying or moving a readable file. A manager can go on with another or a new one after typing the
-  workspace's name, for example when a restore lost the folder; not when the workspace is shown as not
-  encrypted.
-- **A two-step reset in KyIdentity, or a changed or reset local KyDrive password, only asks the person to sign in
-  again.** Their guest and public links and
-  the links' contents stay; before, all were revoked. Linked computers and phones get the plain refusal of an
-  expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
-  before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
-  serve nothing until it is active again. Disabling or deleting an account still ends all of them.
-- **`GET /api/drive/files/{id}` also answers `digest` and `modified`,** as the lists do, so an app can check a
-  file that was shared by itself.
-- **On a hosted (multi-tenant) KyDrive, being in a group gives no access.** Such a server doesn't follow
-  KyIdentity's groups, so it no longer counts memberships an older version left. Self-hosted servers don't
-  change.
-- **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
-  the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
-  account or organization leaves. The number of questions to the database no longer grows with the files.
-- **Saving an encrypted file no longer fails for a moment while the organization's storage is being counted.**
-  The server waits for the answer, up to 11 seconds, as it already did for other files.
-- **A deleted account's files are handed on and deleted in steps.** Each shared item goes to its new
-  owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
-  a line for each item and for each 1,000 deleted files. If the new owner shares or moves the folder with
-  the first items meanwhile, the next ones go into a new folder that only they see.
 - **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
   a fraction of a second behind the witness's was refused, and the page said that the workspace did not
   verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
