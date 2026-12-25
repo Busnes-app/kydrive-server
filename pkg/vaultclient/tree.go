@@ -51,6 +51,7 @@ type Tree struct {
 	restarts    map[string]int64           // each verified restart's link hash: the epoch it starts
 	records     map[string]bool            // the record digest of every verified feed entry
 	restartList []vault.FeedRestart        // the verified restarts, oldest first
+	placed      bool                       // an entry named its place (vault.FeedEntry.After): from then on each must
 	confirmed   bool                       // CheckFeed accepted the feed as it stands
 	last        string                     // the record digest of the entry at cursor
 	members     vault.Head                 // the membership head the first entry was verified at
@@ -121,6 +122,15 @@ func (t *Tree) Cursor() int64        { return t.cursor }
 func (t *Tree) Item(id string) (vault.TreeItem, bool) {
 	it, ok := t.items[id]
 	if !ok || it.State == "purged" {
+		return vault.TreeItem{}, false
+	}
+	return *it, true
+}
+
+// Known returns an item the tree was ever told of, purged ones too: what it was is still signed.
+func (t *Tree) Known(id string) (vault.TreeItem, bool) {
+	it, ok := t.items[id]
+	if !ok {
 		return vault.TreeItem{}, false
 	}
 	return *it, true
@@ -320,6 +330,12 @@ func (b *Session) addFeed(t *Tree, entries []storedEntry, stored bool) error {
 		if e.Seq <= t.cursor || !e.Valid() {
 			return errors.New("The vault feed is out of order")
 		}
+		if after := e.After(); e.Restart == nil && (after != "" || t.placed) {
+			if after != t.feed.Hash {
+				return errors.New("The vault feed holds a change at another place than it was made for")
+			}
+			t.placed = true
+		}
 		if err := b.verifyEntry(t, e.FeedEntry, stored); err != nil {
 			return err
 		}
@@ -460,24 +476,28 @@ func (b *Session) verifyEntry(t *Tree, e vault.FeedEntry, stored bool) error {
 		if err != nil {
 			return err
 		}
-		// A version of an unplaced file only counts; a placed one must be a live file.
-		it, bad := t.items[r.File]
-		if bad {
-			live, _, ok := t.pathLive(it.Parent, r.File)
-			bad = !ok || !live || it.Kind != vault.FileItem || it.State != "live"
-		}
-		if bad || !stored && r.Verify(key) != nil || r.Number != t.latest[r.File]+1 {
+		if !t.takesVersion(r.File) || !stored && r.Verify(key) != nil || r.Number != t.latest[r.File]+1 {
 			return errors.New("The vault version did not verify or is out of sequence")
 		}
 		t.latest[r.File] = r.Number
 		r.Signature = nil
 		t.versions[r.File] = append(t.versions[r.File], r)
-		if it != nil {
+		if it := t.items[r.File]; it != nil {
 			it.Latest = r.Number
 		}
 		t.membership = r.Head.Sequence
 	}
 	return nil
+}
+
+// takesVersion: a version of an unplaced file only counts; a placed one must be a live file.
+func (t *Tree) takesVersion(file string) bool {
+	it, placed := t.items[file]
+	if !placed {
+		return true
+	}
+	live, _, ok := t.pathLive(it.Parent, file)
+	return ok && live && it.Kind == vault.FileItem && it.State == "live"
 }
 
 // CheckSnapshot compares a whole snapshot (every page, at one tree head) with the verified
@@ -516,16 +536,20 @@ type TreeChange struct {
 	Revision                         int64
 }
 
-// SignTreeChange builds and signs the statement for in on top of the verified tree head,
-// after checking it against the tree's rules. Post it with the current checkpoint; on a
+// SignTreeChange builds and signs the statement for in on top of the verified tree and feed
+// heads, after checking it against the tree's rules. Post it with the current checkpoint; on a
 // conflict, read the feed and build it again.
 func (b *Session) SignTreeChange(t *Tree, in TreeChange) (vault.Deletion, error) {
-	return b.signTreeChange(t, in, t.head)
+	feed, err := b.FeedHead(t)
+	if err != nil {
+		return vault.Deletion{}, err
+	}
+	return b.signTreeChange(t, in, t.head, feed)
 }
 
-// signTreeChange signs in on top of head, the tree head or a statement this client signed
-// on it but has not posted yet.
-func (b *Session) signTreeChange(t *Tree, in TreeChange, head vault.TreeHead) (vault.Deletion, error) {
+// signTreeChange signs in on top of head and feed, the tree's heads or those after a statement
+// this client signed on them but has not posted yet.
+func (b *Session) signTreeChange(t *Tree, in TreeChange, head vault.TreeHead, feed vault.Head) (vault.Deletion, error) {
 	doc, err := b.currentDocument(in.Item, true)
 	if err != nil {
 		return vault.Deletion{}, err
@@ -541,7 +565,7 @@ func (b *Session) signTreeChange(t *Tree, in TreeChange, head vault.TreeHead) (v
 		return vault.Deletion{}, err
 	}
 	op := vault.Deletion{Document: doc, Action: in.Action, Revision: in.Revision, Nonce: hex.EncodeToString(nonce),
-		Kind: in.Kind, Sequence: head.Sequence + 1, Previous: head.Hash}
+		Kind: in.Kind, Sequence: head.Sequence + 1, Previous: head.Hash, After: feed.Hash}
 	if in.Action == vault.Create || in.Action == vault.Move {
 		op.Parent = in.Parent
 		if op.Name, op.Tag, err = b.sealName(doc, in.Parent, in.Name); err != nil {

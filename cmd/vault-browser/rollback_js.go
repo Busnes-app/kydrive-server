@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall/js"
@@ -287,36 +286,8 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	return nil, errors.New("Invalid vault browser operation")
 }
 
-// errResent: a cancelled entry is refused in every feed, for good, so one more try needs a new one.
-var errResent = errors.New("This change was cancelled before, so it can't be sent again. Try again with a new one.")
-
-// neverCancelled refuses an entry on this device's cancelled list: sent again and saved, it would
-// close the workspace for the account (ErrFeedCancelledSaved).
-func neverCancelled(storage browserStorage, user, vaultID, record string) error {
-	key := func(kind string) string { return "kydrive-vault-" + kind + ":" + user + ":" + vaultID }
-	recorded := 0
-	count, ok, err := storage.Get(key("cancelled-recorded"))
-	if err == nil && ok {
-		recorded, err = strconv.Atoi(string(count))
-	}
-	list, _, listErr := storage.Get(key("cancelled"))
-	if err := errors.Join(err, listErr); err != nil {
-		return err
-	}
-	cancelled, err := vaultclient.DecodeCancelled(vaultID, list, recorded)
-	if err != nil {
-		return err
-	}
-	for _, w := range cancelled.Writes {
-		if slices.Contains(w.Records, record) {
-			return errResent
-		}
-	}
-	return nil
-}
-
-// intentCreate makes the write intent for one feed entry on the confirmed tree (§4.4 step 2):
-// its ID, the base head B, the entry's record and the head H it produces. The page stores the
+// intentCreate makes the write intent for one feed entry signed for the confirmed tree's head (§4.4
+// step 2): its ID, its item, the base head B, the entry's record and the head H it produces. The page stores the
 // intent under key before it sends the write with header; nothing is made while any intent
 // of the vault is still stored (the hold).
 func (b *browser) intentCreate(input json.RawMessage) (any, error) {
@@ -344,19 +315,25 @@ func (b *browser) intentCreate(input json.RawMessage) (any, error) {
 	if held, err := storage.Keys(prefix); err != nil || len(held) != 0 {
 		return nil, errors.Join(errors.New("An earlier change is still being checked. Try again shortly."), err)
 	}
-	if err := neverCancelled(storage, b.account.User, in.Vault, e.Record()); err != nil {
-		return nil, err
-	}
 	base, err := b.vault.FeedHead(b.tree)
 	if err != nil {
 		return nil, err
+	}
+	if e.After() != base.Hash {
+		return nil, errors.New("The change was signed for another place in the vault feed")
+	}
+	item := ""
+	if e.Op != nil {
+		item = e.Op.File
+	} else {
+		item = e.Revision.File
 	}
 	link, epoch := vault.FeedLink(membership.Log, b.tree.Epoch(), base, e)
 	id, err := vaultclient.NewIntentID(time.Now())
 	if err != nil {
 		return nil, err
 	}
-	intent := vaultclient.WriteIntent{ID: id, Vault: in.Vault, Base: base, Records: []string{e.Record()},
+	intent := vaultclient.WriteIntent{ID: id, Vault: in.Vault, Item: item, Base: base, Records: []string{e.Record()},
 		Head: vault.Head{Log: vault.FeedLog(membership.Log, epoch), Sequence: link.Sequence, Hash: link.Hash()}}
 	header, _ := json.Marshal(map[string]any{"id": id, "base": base})
 	return map[string]any{"id": id, "key": prefix + id, "intent": string(intent.Encode()),

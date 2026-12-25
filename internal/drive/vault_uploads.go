@@ -18,8 +18,9 @@ import (
 	"github.com/google/uuid"
 )
 
-// VaultUpload is a resumable upload of one signed ciphertext revision (decision 11A). It is
-// bound to the org, vault, file, revision, account and linked device that opened it, and its
+// VaultUpload is a resumable upload of one ciphertext revision (decision 11A). It is bound to the
+// org, vault, file, revision, size, digest, account and linked device that opened it; the revision
+// is signed for its place in the feed when it completes, as often as that place is taken. Its
 // size is reserved against the vault's quota until it commits, is cancelled or expires.
 type VaultUpload struct {
 	ID       string `json:"id,omitempty"`
@@ -29,23 +30,57 @@ type VaultUpload struct {
 	Size     int64  `json:"size"`
 	Received int64  `json:"received"`
 	Expires  int64  `json:"expires,omitempty"`
-	// Committed answers a retry of a stored revision; no session is opened.
-	Committed bool `json:"committed,omitempty"`
 }
 
-// StartVaultUpload checks the signed revision as a single-request write would, against the
-// file size limit max, and opens a session for it.
-func (s *Store) StartVaultUpload(ctx context.Context, user, device string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64) (VaultUpload, error) {
+// StartVaultUpload opens a session for the version draft names: its Vault, File, Number, Size and
+// Digest, unsigned. It checks what CompleteVaultUpload needs of the caller and the file, the file
+// size limit max, and reserves the bytes.
+func (s *Store) StartVaultUpload(ctx context.Context, user, device string, draft vault.Revision, max int64) (VaultUpload, error) {
+	r := vault.Revision{Document: vault.Document{Vault: draft.Vault, File: draft.File}, Number: draft.Number, Size: draft.Size, Digest: draft.Digest}
 	u := VaultUpload{ID: uuid.NewString(), Vault: r.Vault, File: r.File, Revision: r.Number, Size: r.Size, Expires: time.Now().Add(uploadTTL).Unix()}
-	if device == "" {
+	switch {
+	case device == "":
 		return u, vault.ErrDenied
+	case !vault.ID(r.Vault) || !vault.ID(r.File) || r.Number < 1 || r.Size < 1 || !vault.ValidDigest(r.Digest):
+		return u, vault.ErrInvalid
+	case r.Size > min(max, vault.MaxRevisionBytes):
+		return u, ErrQuota
 	}
-	manifest, _ := json.Marshal(r)
-	stored, _, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, max, true, func(tx *sql.Tx) error {
+	err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+		r := r
+		ready := func() error {
+			record, _, err := vaultDocumentScope(ctx, tx, user, r.Vault, true)
+			if err != nil {
+				return err
+			}
+			r.Org = record.Org
+			clause, args := s.deviceLiveClause(s.nowTime().UTC())
+			var one int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM drive_devices WHERE org_id=? AND id=? AND user_id=? AND export_only=0 AND `+clause, append([]any{r.Org, device, user}, args...)...).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+				return vault.ErrDenied
+			} else if err != nil {
+				return err
+			}
+			if err := vaultFeedOpen(ctx, tx, r.Org, r.Vault); err != nil {
+				return err
+			}
+			return vaultNumberReady(ctx, tx, r)
+		}
+		if err := ready(); err != nil {
+			return err
+		}
+		if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, true); err != nil {
+			return err
+		}
+		manifest, _ := json.Marshal(r)
 		if s.pg {
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('kydrive vault uploads '||?,0))`, user); err != nil {
 				return err
 			}
+		}
+		// The locks can take a while to come, and access may have ended meanwhile.
+		if err := ready(); err != nil {
+			return err
 		}
 		var open int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_vault_uploads WHERE owner=? AND expires>?`, user, time.Now().Unix()).Scan(&open); err != nil {
@@ -62,9 +97,6 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, r vau
 	})
 	if err != nil {
 		return VaultUpload{}, err
-	}
-	if stored {
-		return VaultUpload{Vault: r.Vault, File: r.File, Revision: r.Number, Size: r.Size, Received: r.Size, Committed: true}, nil
 	}
 	return u, nil
 }
@@ -128,19 +160,22 @@ func (s *Store) AppendVaultUpload(ctx context.Context, staging objects.Tree, use
 }
 
 // CompleteVaultUpload streams the staged ciphertext through sealVaultVersion and publishVaultVersion, which commits
-// it only if its SHA-256 and size match the signed revision and the caller, their edit role and
-// the head named by a fresh checkpoint cp all still hold. The session is consumed in that
-// commit. Bytes that cannot match, a quota refusal and a cancelled intent
-// drop the session and its reservation; any other refusal keeps it for a retry with a fresh
-// checkpoint. With a write intent the version commits only on the intent's base feed head
-// (vault_intents.go). Like CompleteUpload it waits for a completion lease, then ignores
-// cancellation until its budget ends.
-func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, device, id string, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
+// it only if r, signed for the feed's head, is the version the session was opened for, its SHA-256 and
+// size match the ciphertext, and the caller, their edit role and the vault's head named by a fresh
+// checkpoint cp all still hold. The session is consumed in that commit. Bytes that cannot match and a
+// quota refusal drop the session and its reservation; any other refusal keeps it, so the caller signs
+// the same ciphertext for the feed's new head and completes again. With a write intent the version
+// commits only on the intent's base feed head (vault_intents.go). Like CompleteUpload it waits for a
+// completion lease, then ignores cancellation until its budget ends.
+func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, blobs objects.Store, user, device, id string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
 	lookup, stopLookup := s.admissionLookup(ctx)
 	defer stopLookup()
-	u, r, err := vaultUpload(lookup, s.db, user, device, id, true)
+	u, draft, err := vaultUpload(lookup, s.db, user, device, id, true)
 	if err != nil {
 		return admissionLookupErr(lookup, err)
+	}
+	if r.Org != draft.Org || r.Vault != draft.Vault || r.File != draft.File || r.Number != draft.Number || r.Size != draft.Size || r.Digest != draft.Digest {
+		return vault.ErrInvalid
 	}
 	if u.Received != u.Size {
 		return fmt.Errorf("%w: upload incomplete", vault.ErrConflict)
@@ -160,28 +195,9 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 		done = true
 		return s.dropIn(ctx, vaultUploads, staging, id, nil)
 	}
-	// Refuse a stale checkpoint before re-sealing the whole file; a stored revision ends the session.
-	var stored bool
-	var verified verifiedVaultRevision
-	if err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		stored = false
-		verified = verifiedVaultRevision{}
-		var err error
-		if verified, err = verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, nil); err != nil {
-			return err
-		}
-		if err := vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock()); err != nil {
-			return err
-		}
-		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
-			return err
-		}
-		// A file trashed since the upload started would refuse the commit after a full blob write.
-		return vaultRevisionReady(ctx, tx, r)
-	}); err != nil {
-		if errors.Is(err, ErrIntentCancelled) {
-			return errors.Join(err, drop())
-		}
+	// Refuse what the commit would before re-sealing the whole file; a stored revision ends the session.
+	stored, verified, err := s.preflightVaultRevision(ctx, user, r, in, cp, witness, clock, func(*sql.Tx) error { return nil })
+	if err != nil {
 		return err
 	}
 	if stored {
@@ -218,7 +234,7 @@ func (s *Store) CompleteVaultUpload(ctx context.Context, staging objects.Tree, b
 	case ctx.Err() != nil:
 		// A timeout must leave the staged ciphertext retryable, not consume it.
 		return ctx.Err()
-	case errors.Is(err, ErrQuota), errors.Is(err, vault.ErrInvalid), errors.Is(err, ErrIntentCancelled):
+	case errors.Is(err, ErrQuota), errors.Is(err, vault.ErrInvalid):
 		return errors.Join(err, drop())
 	default:
 		return err

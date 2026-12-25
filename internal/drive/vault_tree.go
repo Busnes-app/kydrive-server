@@ -131,12 +131,12 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id IN `+sub+` AND x.checkpoint_ob
 // ApplyVaultOp applies one member-signed tree statement: create or move an item, or trash,
 // restore or purge it. The signer must be the caller, an editor at the exact current membership
 // head under a fresh witness checkpoint; the statement must extend the tree head and its nonce
-// must be new to the vault. A retry of the statement at the tree head changes nothing. With a
+// must be new to the vault, and it must name the feed head it is added after. A retry of the statement at the tree head changes nothing. With a
 // write intent the statement commits only on the intent's base feed head, never after the
 // intent was cancelled (vault_intents.go). It returns the blobs to remove after commit.
 func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) ([]string, error) {
-	if d.Kind == "" {
-		return nil, vault.ErrInvalid // S1's unchained statements are no longer accepted
+	if d.Kind == "" || d.After == "" {
+		return nil, vault.ErrInvalid // neither S1's unchained statements nor any without a place are accepted any more
 	}
 	statement, _ := json.Marshal(d)
 	hash := d.Hash()

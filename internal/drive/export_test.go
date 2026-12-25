@@ -612,6 +612,12 @@ const (
 	HistoryPoolWait    = historyPoolWait
 )
 
+// FeedAfter is the hash of a vault's feed head: the place its next change is signed for.
+func FeedAfter(ctx context.Context, s *Store, org, id string) (string, error) {
+	head, _, _, err := vaultFeedHead(ctx, s.db, org, id)
+	return head.Hash, err
+}
+
 // SetUnplacedPage makes PurgeUnplaced read its files n at a time, until the test ends.
 func SetUnplacedPage(t interface{ Cleanup(func()) }, n int) {
 	old := unplacedPage

@@ -51,7 +51,7 @@ func TestEncryptedSaveWaitsForTheStorageReport(t *testing.T) {
 					u := v.open(v.mgrA, rev, 201)
 					v.chunk(v.mgrA, u.ID, 0, body, size, 204)
 					req = v.mgrA.request("POST", "/api/vault-uploads/"+u.ID+"/complete", nil,
-						"KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(in))
+						"KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(v.cp), "KyDrive-Vault-Intent", header(in))
 				}
 				blobs := blobFiles(t, dir)
 				v.freeze(size)

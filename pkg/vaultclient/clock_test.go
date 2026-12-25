@@ -307,6 +307,7 @@ func TestReadAndEditorNameTheClockLast(t *testing.T) {
 	s := newClockScene(t)
 	file := uuid.NewString()
 	sealed := must(s.mgr.SealRevision(RevisionInput{File: file, Number: 1, Body: []byte("contents")}))
+	sealed.Manifest = must(sealed.Manifest.Sign(s.mgr.signing))
 	binding := must(s.mgr.BindEditor(EditorInput{File: file, Source: 1, Rooms: []string{strings.Repeat("ab", 16)}, EditCapability: "edit", ViewCapability: "view"}))
 	read := RevisionRead{File: file, Number: 1, Manifest: sealed.Manifest, Body: sealed.Body}
 	number, signer, signature := read, read, read

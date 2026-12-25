@@ -182,7 +182,8 @@ Own drive schema and domain operations over the application's database and blob 
   the org pool by `org_id` and reads no workspace (`TestHostedVaultFitsTheOrgPool`). `usedBytes`
   includes vault versions, live checkpoints and open vault upload sessions. Hosted
   organizations use the org pool. `vault_uploads.go` adds resumable ciphertext sessions bound
-  to the account, org, device and signed revision. They share staging, the completion claim
+  to the account, org, device and the version's file, number, size and digest; the signed revision comes with
+  the completion, so a taken place (409) keeps the session and only the signature is made anew. They share staging, the completion claim
   and expiry with file uploads (`uploadTables`). Completion consumes the session in the same
   transaction that rechecks the signer, edit role, head and fresh checkpoint and inserts the
   version. A digest or size mismatch or a quota refusal drops the session.
@@ -354,7 +355,8 @@ Own drive schema and domain operations over the application's database and blob 
   a cancelled intent earlier too, before a write's idempotent-retry answer. `CancelVaultIntent`
   (any member; only the account that settled it reads it back, else `ErrMissing`) takes the same
   row lock, then answers the outcome or records `cancelled`, idempotently. A zero intent commits
-  as before. Without a recorded outcome, an ID older than `VaultIntentWriteWindow` (24 h) is
+  as before. A cancelled intent keeps an upload session, as every refusal but a wrong digest or size and a
+  full quota does. Without a recorded outcome, an ID older than `VaultIntentWriteWindow` (24 h) is
   refused as cancelled and one dated over 5 min ahead is `vault.ErrInvalid`, at preflight and
   under the lock. Retention runs from the ID's time (`intent_ms`), not the commit:
   `PruneVaultIntents(now)` (from `RunRetention`) deletes outcomes whose ID time is more than
@@ -365,6 +367,10 @@ Own drive schema and domain operations over the application's database and blob 
   `TestVaultWriteIntentFutureIDAtTheRetentionBoundary`,
   `TestVaultIntentsOnSchema54Upgrade`,
   `TestPostgresVaultIntentsOnSchema54Upgrade`, `internal/api` `TestVaultWriteIntentDelayedCommit`.
+- `appendVaultFeed` adds a statement or version only directly after the feed head it names
+  (`vault.FeedEntry.After`, `atPlace`), under the feed row's lock: another head is `ErrConflict`, none
+  `ErrInvalid`. `vaultPlaceOpen` asks the same before any work. Restarts name `From` instead. Entries stored
+  before that name none and stay valid. No older server can serve a vault with such an entry.
 - The schema entry after the feed log (`vault_notice.go`, rollback protection spec §5; schema 55): `drive_vault_notices` holds operator restore notices and
   `drive_vault_restart_reports` one report per restart (`(org, vault, epoch)`, with
   `delivered_ms`); both cascade with their vault. A batch load first drops the vault's expired

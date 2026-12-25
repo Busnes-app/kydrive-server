@@ -95,6 +95,9 @@ const (
 	IntentPublished = "published"
 	// IntentCancelled: H and its records joined the cancelled list and the intent was deleted.
 	IntentCancelled = "cancelled"
+	// IntentDead: the write named its place in the feed and isn't there (vaultclient.IntentDead). The
+	// intent was deleted; it is kept aside while the server's word alone says so (State.Refused).
+	IntentDead = "dead"
 )
 
 // Step actions.
@@ -198,6 +201,9 @@ type State struct {
 	// Intents are stored write intents by ID (vaultclient.WriteIntent.Encode), each under its
 	// own key.
 	Intents map[string]string `json:"intents,omitempty"`
+	// Refused are the encoded intents of writes this device was told were not saved, while the
+	// feed's head is still their base, oldest first: one of them could still come.
+	Refused []string `json:"refused,omitempty"`
 	// Acks are the restart link hashes this device's user chose to open (§5.2), sorted.
 	Acks []string `json:"acks,omitempty"`
 }
@@ -303,6 +309,9 @@ type Want struct {
 	Held bool `json:"held,omitempty"`
 	// Intents are each stored intent's outcome on an open.
 	Intents map[string]string `json:"intents,omitempty"`
+	// Late is the item of a write in State.Refused that the feed holds after all. It is shown, and
+	// the user is told.
+	Late string `json:"late,omitempty"`
 	// Ack is the link hash of the restart the device asks its user to acknowledge.
 	Ack string `json:"ack,omitempty"`
 	// Restart is the restart a restore step signs; its signature must verify as the next entry

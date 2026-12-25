@@ -33,8 +33,9 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
   restart into the given epoch. `treeHolds` takes a manifest and tells
   whether the tree has exactly that version, placed or not; `treeHoldsOp` takes a statement
-  `treeChange` signed and tells whether the feed holds exactly that one. `treeVersions` lists a
-  file's versions that are not purged, newest first. All of these, `treeList`, `treeChange` and
+  `treeChange` signed and tells whether the feed holds exactly that one. `signRevision` takes the unsigned manifest `sealEnd` returned and signs it for the
+  confirmed head, or answers `rekeyed` (seal again). `treeVersions` lists a
+  file's versions that are not purged, newest first. All of these, `treeList`, `treeChange`, `signRevision` and
   `openBegin` refuse a tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.
@@ -58,7 +59,7 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   held `too_many_cancelled`, `account_too_many_cancelled` or `record_full`) installs its session and
   confirmed tree as the open vault; anything else leaves an unconfirmed tree. The feed it verified
   stays (`browser.kept`) for the next `rollbackOpen` to continue (`feedFrom`; `Whole` reads all of
-  it): `treeKept` says from where, or null, before that run. `closeVault`, `lock`, `unlock`,
+  it): `treeKept` says from where, or null, before that run. `closeVault` (unless its `Keep` names that vault, opened again at once), `lock`, `unlock`,
   `rollbackRestore` and every refusal but `behind` drop it. A feed read whole comes in parts: `feed`
   gives the first and `moreFeed` the others, an empty one the end (`vaulttest.FeedParts`). `jsTransport.PutSeen`
   passes `full` (KyIdentity's `409 seen_heads_full`) and `refused` (`403 record_key_refused`)

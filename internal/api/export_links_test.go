@@ -199,7 +199,7 @@ func TestExportOnlyCallerWritesNoVault(t *testing.T) {
 			return err
 		},
 		"StartVaultUpload": func() error {
-			_, err := d.StartVaultUpload(ctx, "usr_upmgr", "device", r, v.cp, witness, now, 1<<20)
+			_, err := d.StartVaultUpload(ctx, "usr_upmgr", "device", r, 1<<20)
 			return err
 		},
 		"ConfirmVaultFeed": func() error { return d.ConfirmVaultFeed(ctx, "usr_upmgr", v.head.Vault, v.cp, witness, now) },

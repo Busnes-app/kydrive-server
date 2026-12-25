@@ -71,6 +71,15 @@ func (s *Server) vaultRoutes() {
 	}
 }
 
+// Every vault request names the format its page writes, so that one opened before an update neither
+// writes what the others refuse nor reads what it doesn't know. Format 2: changes name their place in
+// the feed (vault.FeedEntry.After).
+const (
+	vaultFormatHeader = "KyDrive-Vault-Format"
+	vaultFormat       = "2"
+	vaultPageTooOld   = "The server was updated after this page was opened. Reload the page to open encrypted files."
+)
+
 type vaultDeviceContextKey struct{}
 type vaultOrgContextKey struct{}
 
@@ -166,6 +175,10 @@ func (s *Server) vaultRequest(handle func(http.ResponseWriter, *http.Request, st
 		if !s.allowLeased("vault-device:"+p.OrgID+":"+p.UserID+":"+p.DeviceID, s.vaultBudget.Device, time.Minute) ||
 			!s.allowLeased("vault-org:"+p.OrgID, s.vaultBudget.Org, time.Minute) {
 			s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
+			return
+		}
+		if r.Header.Get(vaultFormatHeader) != vaultFormat { // after the sign-in, whose own answers an old page has to hear
+			s.writeError(w, http.StatusBadRequest, vaultPageTooOld)
 			return
 		}
 		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)

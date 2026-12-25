@@ -85,7 +85,7 @@ type treeVersion struct {
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
-		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "localSeal", "localOpen":
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeName", "treeChange", "signRevision", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "localSeal", "localOpen":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -242,11 +242,19 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		return b.vault.Replay(server)
 	case "closeVault":
+		// Keep names a vault that is opened again at once: the feed kept of it is continued, if its
+		// members are the same then (Session.Continues), and not read again from the start.
+		var in struct{ Keep string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
 		if b.vault != nil {
 			b.vault.Close()
 		}
 		b.closeStreams()
-		b.tree, b.treeVault, b.kept = nil, "", nil
+		if b.tree = nil; in.Keep == "" || in.Keep != b.treeVault {
+			b.treeVault, b.kept = "", nil
+		}
 		b.generation++
 		return nil, nil
 	case "lock":
@@ -293,12 +301,12 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, nil
 		}
 		return feedFrom{b.kept.Resume(), b.kept.Lengths()}, nil
-	case "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
+	case "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeName", "treeChange", "signRevision", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
 		}
 		// Nothing is shown from, or signed on, a tree whose feed CheckFeed has not accepted.
-		if (action == "treeList" || action == "treeVersions" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeChange") && !b.tree.Confirmed() {
+		if (action == "treeList" || action == "treeVersions" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeName" || action == "treeChange" || action == "signRevision") && !b.tree.Confirmed() {
 			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
@@ -468,7 +476,28 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 			return nil, err
 		}
 		held, ok := b.tree.Version(in.File, in.Number)
-		return ok && bytes.Equal(held.Unsigned(), in.Unsigned()), nil
+		return ok && held.Digest == in.Digest, nil // the same encrypted file, however often it was signed
+	case "signRevision":
+		var in vault.Revision
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		signed, err := b.vault.SignRevision(b.tree, in)
+		if errors.Is(err, vaultclient.ErrRekeyed) {
+			return map[string]bool{"rekeyed": true}, nil // the page seals the file again
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"manifest": signed}, nil
+	case "treeName": // an item deleted for good has its last one still; "" when none opens
+		var in struct{ Item string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		it, _ := b.tree.Known(in.Item)
+		name, _ := b.vault.OpenName(it)
+		return name, nil
 	case "treeHoldsOp":
 		var in vault.Deletion
 		if err := json.Unmarshal(input, &in); err != nil {

@@ -59,6 +59,9 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
 - A `vault.Deletion` with a `kind` is a tree statement (S2): it also signs `create` and
   `move` with a parent, sealed name and tag, and chains by `sequence` and `previous`
   (`Hash`). Its tree fields are `omitempty`, so S1 statements keep their signed bytes.
+- `After` in a tree statement and in a `Revision` is the hash of the feed head it was signed for
+  (`FeedEntry.After`): the entry is valid directly after that head and nowhere else, so a refused one
+  can never be added later. Entries from before it was signed name none and keep their bytes.
 
 - The feed log (`feed.go`): one witness log per restart epoch, anchored by
   `FeedAnchor(membership log, epoch)`; an entry's `Record` is SHA-256 of its JSON without the
