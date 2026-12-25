@@ -81,7 +81,7 @@ Default section order:
 KyDrive is the suite's general drive backend. KyIdentity owns people/groups; KyDrive owns workspace permissions. Private deployment hosts and credentials stay out of public docs. Preserve existing suite data/services and verify production gates before rollout.
 
 ## Ownership
-Root owns product identity, CLI lifecycle, Compose/Docker packaging, shared verification, operator documentation and `CHANGELOG.md` (interface and behaviour changes, newest under `Unreleased`). Domain packages own contracts in the Child DOX Index.
+Root owns product identity, CLI lifecycle, Compose/Docker packaging, shared verification, operator documentation and `CHANGELOG.md` (interface and behaviour changes). A pull request never edits `CHANGELOG.md`: it adds its entry as `changelog.d/<name>.md` (`changelog.d/README.md`). Domain packages own contracts in the Child DOX Index.
 
 ## Child DOX Index
 - `docs/` — operator restore runbook, deployment/client/recovery guides, mdBook manual, release verification and the assurance case.
