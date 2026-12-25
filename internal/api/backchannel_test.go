@@ -29,6 +29,7 @@ type fakeKySignOn struct {
 	exportOnly bool             // export_only in the next ID token
 	roles      any              // roles in the next ID token, when set
 	org        string           // org_id in the next ID and logout tokens, as a multi-tenant KyIdentity sends
+	username   string           // preferred_username in the next ID token, else the subject
 	orgs       string           // the /api/suite/orgs answer
 	polls      int              // /api/suite/orgs calls
 	orgFeed    http.HandlerFunc // answers /api/suite/orgs instead of orgs, when set
@@ -42,10 +43,11 @@ type fakeKySignOn struct {
 	stored     int                             // reports in /api/suite/storage calls, each answered ok
 	storage    http.HandlerFunc
 
-	tokens []map[string]any // fields the next /token answers add, in turn; else only access token "a"
-	grants []string         // each /token call's grant_type and refresh_token
-	seen   http.HandlerFunc // the /api/v1/drive/seen-heads routes
-	token  func()           // run as a /token call arrives, before its answer
+	tokens    []map[string]any // fields the next /token answers add, in turn; else only access token "a"
+	grants    []string         // each /token call's grant_type and refresh_token
+	seen      http.HandlerFunc // the /api/v1/drive/seen-heads routes
+	token     func()           // run as a /token call arrives, before its answer
+	authorize http.HandlerFunc // answers /authorize, where a browser is sent, else 404
 	// refresh, when set, answers every refresh_token grant instead (and grants does not record it).
 	refresh http.HandlerFunc
 }
@@ -67,6 +69,13 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			return
 		}
 		switch r.URL.Path {
+		case "/authorize":
+			if f.authorize == nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Del("Content-Type")
+			f.authorize(w, r)
 		case "/.well-known/openid-configuration":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"issuer": f.issuer, "authorization_endpoint": f.issuer + "/authorize",
@@ -198,6 +207,9 @@ func ssoLoginAt(t *testing.T, srv *api.Server, f *fakeKySignOn, sub, sid string,
 	}
 	q := loc.Query()
 	claims := map[string]any{"sub": sub, "sid": sid, "nonce": q.Get("nonce"), "preferred_username": sub, "iat": iat.Unix()}
+	if f.username != "" {
+		claims["preferred_username"] = f.username
+	}
 	if f.org != "" {
 		claims["org_id"] = f.org
 	}

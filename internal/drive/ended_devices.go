@@ -29,7 +29,13 @@ func (s *Store) endGoneOrg(ctx context.Context, tx *sql.Tx, org string) error {
 	now := s.nowTime()
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE org_id=? AND `+phoneOf("drive_devices")+` AND NOT `+revokedOut,
 		wipeNow, now.Unix(), org, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix())
-	return err
+	if err != nil {
+		return err
+	}
+	if err := s.revokeExpired(ctx, tx, `org_id=?`, org); err != nil {
+		return err
+	}
+	return settleGoneOrgs(ctx, tx, `id=?`, org)
 }
 
 // endOlderGoneOrgs is endGoneOrg for orgs that a release before schema 59 read as deleted, before the
@@ -39,7 +45,13 @@ func (s *Store) endOlderGoneOrgs(ctx context.Context, tx *sql.Tx) error {
 	now := s.nowTime()
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=?,revoked_at=? WHERE wipe<>? AND org_id IN (SELECT id FROM drive_orgs WHERE status='deleted' AND seeded=0) AND `+phoneOf("drive_devices")+` AND NOT `+revokedOut,
 		wipeNow, now.Unix(), wipeNow, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix())
-	return err
+	if err != nil {
+		return err
+	}
+	if err := s.revokeExpired(ctx, tx, `org_id IN (SELECT id FROM drive_orgs WHERE status='deleted' AND seeded=0)`); err != nil {
+		return err
+	}
+	return settleGoneOrgs(ctx, tx, `status='deleted' AND seeded=0`)
 }
 
 // DeviceWipeDefaultSetting and DeviceWipeLockedSetting are the administrator's wipe policy
@@ -60,9 +72,10 @@ func accessEnded(user string) string {
 // EndUserAccess is RevokeUserCredentials for a person whose own access ended. Their computers and
 // phones wipe when they next ask, unless the access is back by then. Links that ended in the last
 // 30 days count too: a disabled account's logout can arrive before the news that it is disabled.
-// So do those that an earlier end of access told to wipe, for as long as they are told. All are dated anew, so that they are told to wipe for all of deviceEndedKeep, but not if this end
-// of access told them so already (first is false): KyIdentity repeats itself. A wipe the person had
-// asked for stays asked for, should the access come back.
+// So do those that an earlier end of access told to wipe, or that somebody confirmed, for as long as
+// they are told. All are dated anew, so that they are told to wipe for all of deviceEndedKeep, but not
+// if this end of access told them so already (first is false): KyIdentity repeats itself. A wipe the
+// person had asked for stays asked for, should the access come back.
 func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, first bool) error {
 	if s == nil {
 		return nil
@@ -70,14 +83,41 @@ func (s *Store) EndUserAccess(ctx context.Context, tx *sql.Tx, user string, firs
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
 		return err
 	}
+	if err := s.revokeExpired(ctx, tx, `user_id=?`, user); err != nil {
+		return err
+	}
 	said := ``
 	if !first {
-		said = ` AND wipe NOT IN (3,4)`
+		said = ` AND wipe NOT IN (1,3,4)`
 	}
 	month, year := s.nowTime().Add(-deviceRevokedKeep).Unix(), s.nowTime().Add(-deviceEndedKeep).Unix()
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
-WHERE user_id=? AND platform<>? AND wipe<>? AND (revoked_at>? OR wipe IN (3,4,5) AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
-		s.nowTime().Unix(), user, VaultBrowserPlatform, wipeNow, month, year)
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=1 THEN 1 WHEN wipe IN (2,4,5) THEN 4 ELSE 3 END,revoked_at=?
+WHERE user_id=? AND platform<>? AND (revoked_at>? OR wipe IN (1,3,4,5) AND revoked_at>?) AND NOT (`+wipeForbidden+`)`+said,
+		s.nowTime().Unix(), user, VaultBrowserPlatform, month, year)
+	return err
+}
+
+// revokeExpired makes the links matching where that expired or that a restore ended, as long as they are
+// kept, revoked ones from now on.
+func (s *Store) revokeExpired(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
+	now := s.nowTime()
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE wipe IN (?,?) AND revoked_at>? AND (`+where+`)`,
+		append([]any{now.Unix(), wipeNone, linkRestored, linkExpired, now.Add(-deviceEndedKeep).Unix()}, args...)...)
+	return err
+}
+
+// FenceDevices ends the links of a restored multi-tenant database and keeps what was said about ended
+// ones. What depends on the account waits until KyIdentity has sent it (FenceAccounts): guessing it erases
+// files wrongly or loses the wipe. One that somebody confirmed holds whatever the account is now, as that
+// link never comes back. A link that an earlier restore ended becomes linkExpired and keeps its date, so
+// that no row outlives its year however often the database is restored; until its account is read it still
+// answers "try again".
+func FenceDevices(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE platform=?`, VaultBrowserPlatform); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=CASE WHEN revoked_at=0 THEN CAST(? AS BIGINT) ELSE revoked_at END,
+wipe=CASE WHEN revoked_at=0 THEN 6 ELSE 7 END WHERE revoked_at=0 OR wipe=6`, now.Unix())
 	return err
 }
 
@@ -92,7 +132,8 @@ var (
 // DropOldWipes, in the transaction that ends user's access and before it changes the account, takes
 // back which of what an earlier disabling said about their devices. That was lifted when the account
 // became active again. A wipe the person had asked for is kept, as they can confirm it once their
-// access is back (wipeQueuedKept). What an account that is still disabled was told stays. A mark that
+// access is back (wipeQueuedKept). What an account that is still disabled was told stays, but not after a
+// restore, when only the backup says that it was disabled all along (AccessConfirmed says so). A mark that
 // stays is needed: it is all that tells a device whose link ended more than deviceRevokedKeep ago.
 // The row lock keeps another replica from changing the account meanwhile.
 func (s *Store) DropOldWipes(ctx context.Context, tx *sql.Tx, user, which string) error {
@@ -102,8 +143,8 @@ func (s *Store) DropOldWipes(ctx context.Context, tx *sql.Tx, user, which string
 	if _, err := tx.ExecContext(ctx, `UPDATE users SET status=status WHERE id=?`, user); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE wipe WHEN 3 THEN 0 ELSE 5 END
-WHERE user_id=? AND (wipe IN (3,4) OR wipe=2 AND revoked_at>?) AND `+which+` AND NOT (`+accessEnded("drive_devices.user_id")+`)`, user, s.nowTime().Add(-deviceRevokedKeep).Unix())
+	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET wipe=CASE WHEN wipe=3 THEN 0 ELSE 5 END
+WHERE user_id=? AND (wipe IN (3,4) OR wipe=2 AND revoked_at>?) AND `+which+` AND NOT (`+accessEnded("drive_devices.user_id")+` AND NOT `+unread("drive_devices.user_id")+`)`, user, s.nowTime().Add(-deviceRevokedKeep).Unix())
 	return err
 }
 
@@ -118,6 +159,9 @@ func (s *Store) EraseUserAccess(ctx context.Context, tx *sql.Tx, user string, fi
 		return nil
 	}
 	if err := s.RevokeUserCredentials(ctx, tx, user); err != nil {
+		return err
+	}
+	if err := s.revokeExpired(ctx, tx, `user_id=?`, user); err != nil {
 		return err
 	}
 	repeated := -1 // no wipe state

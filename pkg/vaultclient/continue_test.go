@@ -4,6 +4,7 @@ package vaultclient
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -79,7 +80,14 @@ func TestContinueFeedGivesTheWholeFeedsTree(t *testing.T) {
 // and one left out that nothing refers to is missing from the head the witness signed.
 func TestContinueFeedRefusesTampering(t *testing.T) {
 	t.Parallel()
+	for _, old := range []bool{true, false} {
+		t.Run(fmt.Sprint("changes that name no place ", old), func(t *testing.T) { t.Parallel(); continueTampering(t, old) })
+	}
+}
+
+func continueTampering(t *testing.T, old bool) {
 	v := newTreeVault(t)
+	v.old = old
 	f := newFeedWitness(t, v)
 	files := []string{uuid.NewString(), uuid.NewString()}
 	for i, id := range files {
@@ -102,7 +110,7 @@ func TestContinueFeedRefusesTampering(t *testing.T) {
 	for name, c := range map[string]struct {
 		answer    []vault.FeedEntry
 		continued bool // starts with the last verified entry, so it is not simply asked for again
-		verifies  bool // only the witness shows what is wrong
+		verifies  bool // only the witness shows what is wrong; a change that names its place shows it itself
 	}{
 		"no answer":                          {nil, false, false},
 		"the last verified entry left out":   {e[3:], false, false},
@@ -112,10 +120,10 @@ func TestContinueFeedRefusesTampering(t *testing.T) {
 		"an entry before it":                 {e[1:], false, false},
 		"it repeated":                        {[]vault.FeedEntry{e[2], at(e[2], 4), at(e[3], 5)}, true, false},
 		"it repeated at its position":        {[]vault.FeedEntry{e[2], e[2], e[3]}, true, false},
-		"two entries swapped":                {[]vault.FeedEntry{e[2], at(e[4], 4), at(e[3], 5), e[5], e[6]}, true, true},
+		"two entries swapped":                {[]vault.FeedEntry{e[2], at(e[4], 4), at(e[3], 5), e[5], e[6]}, true, old},
 		"a changed entry":                    {[]vault.FeedEntry{e[2], {Seq: 4, Revision: &changed}}, true, false},
 		"another workspace's entry after it": {[]vault.FeedEntry{e[2], at(other.entries[0], 4)}, true, false},
-		"a version left out":                 {[]vault.FeedEntry{e[2], e[3], at(e[5], 5), at(e[6], 6)}, true, true},
+		"a version left out":                 {[]vault.FeedEntry{e[2], e[3], at(e[5], 5), at(e[6], 6)}, true, old},
 		"the end left out":                   {e[2:5], true, true},
 		"everything new left out":            {e[2:3], true, true},
 	} {

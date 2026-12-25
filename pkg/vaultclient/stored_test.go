@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 func storedVault(t *testing.T) (*treeVault, *feedWitness, string) {
 	t.Helper()
 	v := newTreeVault(t)
+	v.old = true
 	f := newFeedWitness(t, v)
 	folder, file, gone := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FolderItem, Item: folder, Name: "Reports"})
@@ -46,6 +48,17 @@ func storedVault(t *testing.T) (*treeVault, *feedWitness, string) {
 	}
 	v.version(file, 2)
 	v.change(v.mgr, v.tree, TreeChange{Action: Purge, Kind: FileItem, Item: file, Revision: 1})
+	// The next version was purged before the tree existed: its S1 statement stands in its place.
+	doc := must(v.mgr.currentDocument(file, true))
+	s1 := must((vault.Deletion{Document: doc, Action: Purge, Revision: 3, Nonce: vault.Digest([]byte("s1"))}).Sign(v.mgr.signing))
+	v.push(vault.FeedEntry{Op: &s1})
+	if err := v.mgr.VerifyFeed(v.tree, v.entries[len(v.entries)-1:]); err != nil {
+		t.Fatal(err)
+	}
+	v.old = false // changes name their place from here on
+	v.version(file, 4)
+	v.change(v.mgr, v.tree, TreeChange{Action: Trash, Kind: FileItem, Item: file})
+	v.change(v.mgr, v.tree, TreeChange{Action: Restore, Kind: FileItem, Item: file})
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: gone, Name: "old.txt"})
 	v.version(gone, 1)
 	v.change(v.mgr, v.tree, TreeChange{Action: Trash, Kind: FileItem, Item: gone})
@@ -63,6 +76,16 @@ func bare(t *Tree) *Tree {
 	return t
 }
 
+// liveItems are copies of t's live items, as a snapshot serves them.
+func liveItems(t *Tree) (out []vault.TreeItem) {
+	for _, it := range t.items {
+		if it.State == "live" {
+			out = append(out, *it)
+		}
+	}
+	return out
+}
+
 const thisDevice = "11111111-1111-4111-8111-111111111111"
 
 func TestStoredFeedGivesTheWholeFeedsTree(t *testing.T) {
@@ -70,17 +93,35 @@ func TestStoredFeedGivesTheWholeFeedsTree(t *testing.T) {
 	v, f, file := storedVault(t)
 	for k := 1; k <= len(v.entries); k++ {
 		tree := must(v.verify(v.entries[:k]))
-		if _, err := v.ed.SealFeed(tree, thisDevice); err == nil {
+		plain := NewTree(v.records[0].Vault)
+		if err := v.ed.VerifyFeed(plain, v.entries[:k]); err != nil {
+			t.Fatal(err)
+		}
+		if plain.confirmed = true; plain.log != nil || plain.Storable().keep {
+			t.Fatal("a tree nobody asked to store keeps its entries")
+		}
+		if _, err := v.ed.SealFeed(v.records[0].Vault, thisDevice, plain); !errors.Is(err, ErrStoredFeed) {
+			t.Fatalf("a tree without its entries is sealed: %v", err)
+		}
+		if _, err := v.ed.SealFeed(v.records[0].Vault, thisDevice, tree); err == nil {
 			t.Fatal("an unconfirmed tree is sealed")
 		}
 		tree.confirmed = true
-		sealed := must(v.ed.SealFeed(tree, thisDevice))
+		sealed := must(v.ed.SealFeed(v.records[0].Vault, thisDevice, tree))
 		opened, err := v.ed.OpenFeed(v.records[0].Vault, thisDevice, sealed)
 		if err != nil {
 			t.Fatalf("after %d entries: %v", k, err)
 		}
 		if opened.Confirmed() {
 			t.Fatal("a stored feed opens confirmed")
+		}
+		for i, e := range v.entries {
+			if e.Op != nil && opened.HoldsOp(*e.Op) != (i < k) {
+				t.Fatalf("after %d entries it says otherwise of statement %d", k, i+1)
+			}
+		}
+		if live := liveItems(tree); len(live) > 0 && (tree.CheckSnapshot(live, tree.Head()) != nil || opened.CheckSnapshot(live, opened.Head()) == nil) {
+			t.Fatal("a stored tree, which holds no signatures, matches a snapshot")
 		}
 		if !reflect.DeepEqual(opened, bare(tree)) {
 			t.Fatalf("after %d entries the stored tree differs", k)
@@ -103,7 +144,7 @@ func TestStoredFeedGivesTheWholeFeedsTree(t *testing.T) {
 		if _, err := v.ed.SignTreeChange(opened, TreeChange{Action: Trash, Kind: FileItem, Item: file}); err != nil {
 			t.Fatal(err)
 		}
-		again, err := v.ed.OpenFeed(v.records[0].Vault, thisDevice, must(v.ed.SealFeed(opened, thisDevice)))
+		again, err := v.ed.OpenFeed(v.records[0].Vault, thisDevice, must(v.ed.SealFeed(v.records[0].Vault, thisDevice, opened)))
 		if err != nil || !reflect.DeepEqual(again, bare(opened)) {
 			t.Fatalf("sealed again: %v", err)
 		}
@@ -118,7 +159,7 @@ func TestStoredFeedPutBack(t *testing.T) {
 	const old = 5
 	tree := must(v.verify(v.entries[:old]))
 	tree.confirmed = true
-	sealed := must(v.ed.SealFeed(tree, thisDevice))
+	sealed := must(v.ed.SealFeed(v.records[0].Vault, thisDevice, tree))
 	pin := must(v.ed.FeedHead(tree))
 	if _, _, err := f.open(t, v.ed, v.entries, nil); err != nil {
 		t.Fatal(err)
@@ -148,7 +189,7 @@ func TestStoredFeedRefused(t *testing.T) {
 	id := v.records[0].Vault
 	tree := must(v.verify(v.entries))
 	tree.confirmed = true
-	sealed := must(v.ed.SealFeed(tree, thisDevice))
+	sealed := must(v.ed.SealFeed(v.records[0].Vault, thisDevice, tree))
 	refused := func(name string, b *Session, vaultID, device string, data []byte) {
 		t.Helper()
 		if got, err := b.OpenFeed(vaultID, device, data); got != nil || !errors.Is(err, ErrStoredFeed) {
@@ -185,9 +226,15 @@ func TestStoredFeedRefused(t *testing.T) {
 		"an entry missing":       func(in *storedFeed) { in.Entries = slices.Delete(in.Entries, 4, 5) },
 		"another entry's record": func(in *storedFeed) { in.Entries[2].Record = in.Entries[1].Record },
 		"another last position":  func(in *storedFeed) { in.Feed.Sequence++ },
-		"another epoch":          func(in *storedFeed) { in.Epoch++ },
-		"another tree position":  func(in *storedFeed) { in.Tree.Sequence++ },
-		"other members":          func(in *storedFeed) { in.Members.Hash = strings.Repeat("0", 64) },
+		"no entries at all": func(in *storedFeed) {
+			*in = storedFeed{Members: in.Members, Feed: vault.FeedGenesis(in.Members.Log, 0)}
+		},
+		"no tree head":                   func(in *storedFeed) { in.Tree.Hash = "" },
+		"no record":                      func(in *storedFeed) { in.Entries[len(in.Entries)-1].Record = "" },
+		"a restart's record not its own": func(in *storedFeed) { in.Entries[3].Record = in.Entries[2].Record },
+		"another epoch":                  func(in *storedFeed) { in.Epoch++ },
+		"another tree position":          func(in *storedFeed) { in.Tree.Sequence++ },
+		"other members":                  func(in *storedFeed) { in.Members.Hash = strings.Repeat("0", 64) },
 		"a restart not signed so": func(in *storedFeed) {
 			r := *in.Entries[3].Restart
 			r.Signature = bytes.Clone(r.Signature)
@@ -196,6 +243,10 @@ func TestStoredFeedRefused(t *testing.T) {
 		},
 	} {
 		refused(name, v.ed, id, thisDevice, seal(change))
+	}
+
+	if _, err := v.ed.SealFeed(uuid.NewString(), thisDevice, tree); !errors.Is(err, ErrStoredFeed) {
+		t.Errorf("sealed as another vault's: %v", err)
 	}
 
 	if auth := v.ed.storedAuth(id, thisDevice); !bytes.HasSuffix(auth, []byte("\x00"+strconv.Itoa(StoredRules))) {
@@ -210,50 +261,124 @@ func TestStoredFeedRefused(t *testing.T) {
 	// The members changed since: nothing is continued, and nothing of the old members is sealed.
 	v.commit(must(v.mgr.ChangeMembership(MembershipChange{Action: "remove", Target: MemberPin{User: "usr_ed", Fingerprint: v.keys["usr_ed"].Fingerprint()}})))
 	refused("other members now", v.ed, id, thisDevice, sealed)
-	if _, err := v.ed.SealFeed(tree, thisDevice); !errors.Is(err, ErrStoredFeed) {
+	if _, err := v.ed.SealFeed(v.records[0].Vault, thisDevice, tree); !errors.Is(err, ErrStoredFeed) {
 		t.Errorf("sealed with the members before: %v", err)
 	}
 }
 
-// rulesSources are the files whose code decides what VerifyFeed accepts and what a stored feed
-// holds, and signatureChecks the packages that check a signature: hybridsig and, in Go itself,
-// its two algorithms.
-var (
-	rulesSources    = []string{"tree.go", "stored.go", "../../internal/vault/document.go", "../../internal/vault/feed.go", "../../internal/vault/record.go"}
-	signatureChecks = []string{"github.com/Busnes-app/ky-primitives/hybridsig", "crypto/ed25519", "crypto/mldsa",
-		"crypto/internal/fips140/ed25519", "crypto/internal/fips140/edwards25519", "crypto/internal/fips140/edwards25519/field", "crypto/internal/fips140/mldsa"}
-)
-
-// A stored feed is not verified again, so one stored under older rules must not be opened. When
-// this fails, also after an update of Go or ky-primitives, raise StoredRules and put the new
-// digest beside it: every device then reads its workspaces whole once. Comments and layout do
-// not count.
-func TestStoredRulesVersion(t *testing.T) {
-	const want = "1 ed864d4f4b4ea6a4056aaddbee4a26e4f32af37ce6bff3d33db0637ed6f2f65f"
-	out, err := exec.Command("go", append([]string{"list", "-f", "{{.Dir}}"}, signatureChecks...)...).Output()
-	if err != nil {
+func TestStoredFeedTooLarge(t *testing.T) {
+	v, _, _ := storedVault(t)
+	id := v.records[0].Vault
+	tree := must(v.verify(v.entries))
+	tree.confirmed = true
+	size := len(must(v.ed.SealFeed(id, thisDevice, tree)))
+	defer func() { maxStoredFeed = MaxStoredFeed }()
+	maxStoredFeed = size
+	if _, err := v.ed.OpenFeed(id, thisDevice, must(v.ed.SealFeed(id, thisDevice, tree))); err != nil {
 		t.Fatal(err)
 	}
-	dirs := strings.Fields(string(out))
-	if len(dirs) != len(signatureChecks) {
-		t.Fatalf("found %d packages that check signatures, want %d", len(dirs), len(signatureChecks))
+	maxStoredFeed = size - 1
+	if _, err := v.ed.SealFeed(id, thisDevice, tree); !errors.Is(err, ErrStoredFeedSize) {
+		t.Fatalf("a feed over the limit: %v", err)
 	}
-	paths := slices.Clone(rulesSources)
-	for _, dir := range dirs {
-		paths = append(paths, must(filepath.Glob(filepath.Join(dir, "*.go")))...)
+}
+
+// rulesSources are the files of this package whose code decides what VerifyFeed accepts and what a
+// stored feed holds. rulesDocuments is the package of the feed's documents and digests, of which only
+// the witness service (witness*.go) is left out. rulesPackages, with everything they are built from,
+// are what those use: they check a signature, compute a hash or read a document.
+var (
+	rulesSources   = []string{"tree.go", "stored.go"}
+	rulesDocuments = "github.com/Busnes-app/kydrive-server/internal/vault"
+	rulesPackages  = []string{"github.com/Busnes-app/ky-primitives/hybridsig", "github.com/google/uuid", "crypto/sha256", "encoding/hex", "encoding/json"}
+)
+
+// ruled reports whether a package that rulesPackages are built from counts: other modules, and of
+// Go itself what computes or decodes. The rest of Go (runtime, files, network, time) decides
+// nothing about an entry.
+func ruled(path string, standard bool) bool {
+	if !standard {
+		return true
 	}
+	for _, p := range []string{"crypto", "encoding", "hash", "math/big", "math/bits"} {
+		if path == p || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// A stored feed is not verified again, so one stored under older rules must not be opened. When
+// this fails, also after an update of Go or a module, raise StoredRules and put the new digest
+// beside it: every device then reads its workspaces whole once. It covers the files the web app's
+// module is built from, assembly included; comments and layout do not count, compiler directives do. The
+// digest is that of the Go release in go.mod, which builds the module: another one here says nothing.
+func TestStoredRulesVersion(t *testing.T) {
+	const want = "2 c5327c4d8cff7429b7c6288a1870be5c02024758a40e342a9455be42bbccbc6e"
+	list := func(args ...string) *json.Decoder {
+		cmd := exec.Command("go", append([]string{"list", "-json=ImportPath,Standard,Dir,GoFiles,SFiles,CgoFiles"}, args...)...)
+		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0", "GOFLAGS=")
+		return json.NewDecoder(bytes.NewReader(must(cmd.Output())))
+	}
+	type source struct{ name, path string } // name is the same on every machine
+	var sources []source
+	for _, f := range rulesSources {
+		sources = append(sources, source{f, f})
+	}
+	packages := map[string]bool{}
+	type listed struct {
+		ImportPath, Dir           string
+		Standard                  bool
+		GoFiles, SFiles, CgoFiles []string
+	}
+	var documents listed
+	if err := list(rulesDocuments).Decode(&documents); err != nil || len(documents.GoFiles) == 0 {
+		t.Fatal("no documents", err)
+	}
+	for _, f := range documents.GoFiles {
+		if !strings.HasPrefix(f, "witness") {
+			sources = append(sources, source{rulesDocuments + "/" + f, filepath.Join(documents.Dir, f)})
+		}
+	}
+	for d := list(append([]string{"-deps"}, rulesPackages...)...); d.More(); {
+		var p listed
+		if err := d.Decode(&p); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.CgoFiles) > 0 {
+			t.Fatalf("%s is built with cgo", p.ImportPath)
+		}
+		if ruled(p.ImportPath, p.Standard) {
+			packages[p.ImportPath] = true
+			for _, f := range append(p.GoFiles, p.SFiles...) {
+				sources = append(sources, source{p.ImportPath + "/" + f, filepath.Join(p.Dir, f)})
+			}
+		}
+	}
+	for _, p := range append(slices.Clone(rulesPackages), "crypto/internal/fips140/ed25519", "crypto/internal/fips140/edwards25519/field", "crypto/internal/fips140/mldsa",
+		"crypto/internal/fips140/sha3", "crypto/internal/fips140/sha256", "crypto/internal/fips140/sha512", "crypto/internal/constanttime", "encoding/json") {
+		if !packages[p] {
+			t.Errorf("%s is not covered", p)
+		}
+	}
+	slices.SortFunc(sources, func(a, b source) int { return strings.Compare(a.name, b.name) })
 	h := sha256.New()
-	for _, path := range paths {
-		if strings.HasSuffix(path, "_test.go") {
+	for _, f := range sources {
+		fmt.Fprintf(h, "file %q\n", f.name)
+		data := must(os.ReadFile(f.path))
+		if filepath.Ext(f.path) != ".go" {
+			fmt.Fprintf(h, "%q\n", data)
 			continue
 		}
-		source := must(os.ReadFile(path))
 		var s scanner.Scanner
-		s.Init(token.NewFileSet().AddFile(path, -1, len(source)), source, nil, 0)
+		s.Init(token.NewFileSet().AddFile(f.path, -1, len(data)), data, nil, scanner.ScanComments)
 		for {
 			_, tok, text := s.Scan()
 			if tok == token.EOF {
 				break
+			}
+			if tok == token.COMMENT && !strings.HasPrefix(text, "//go:") {
+				continue
 			}
 			if tok == token.SEMICOLON {
 				text = ""
@@ -262,6 +387,6 @@ func TestStoredRulesVersion(t *testing.T) {
 		}
 	}
 	if got := strconv.Itoa(StoredRules) + " " + hex.EncodeToString(h.Sum(nil)); got != want {
-		t.Fatalf("the rules for stored feeds are %s, want %s: raise StoredRules with every change to them", got, want)
+		t.Fatalf("the rules for stored feeds are %s, want %s: raise StoredRules with every change to them (read with %s)", got, want, runtime.Version())
 	}
 }

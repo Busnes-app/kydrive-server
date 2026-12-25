@@ -222,19 +222,8 @@ func open(ctx context.Context, db *sql.DB, key []byte, version int, t Tenancy) (
 		return nil, err
 	}
 	if t.Mode == TenancyMulti {
-		// A database a bulk restore superseded is never served again (restorefence.go). A fence
-		// that cannot be read or parsed may be one that says so, so it refuses too.
-		f, err := ReadRestoreFence(ctx, db)
-		if errors.Is(err, ErrMalformedRestoreFence) {
-			return nil, fmt.Errorf("drive: the restore fence (server_settings key %q) is malformed. "+
-				"If a bulk restore of this cell was imported, this database is superseded: serve the restored one. "+
-				"If none was imported and none is running, delete that server_settings row and start again", RestoreFenceSetting)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("drive: cannot read the restore fence (server_settings key %q): %w; try again, and check the database", RestoreFenceSetting, err)
-		}
-		if f.Imported {
-			return nil, errors.New("drive: a bulk restore superseded this database; serve the restored one")
+		if err := refuseSuperseded(ctx, db); err != nil {
+			return nil, err
 		}
 	}
 	return s, nil
@@ -337,10 +326,14 @@ func (s *Store) confirmed(ctx context.Context) error {
 	return nil
 }
 
+// eventValues is a row of drive_events: ID, user, action, resource, time, and the org (blank for the
+// user's own) with the user again.
+var eventValues = `(?,?,?,?,?,COALESCE(NULLIF(?,''),` + userOrg("?") + `))`
+
 // event records an action in the actor's org, or in the org staff act in (WithOrg).
 func event(ctx context.Context, tx *sql.Tx, user, action, resource string) error {
 	org, _ := ctx.Value(orgKey{}).(string)
-	_, err := tx.ExecContext(ctx, `INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES(?,?,?,?,?,COALESCE(NULLIF(?,''),`+userOrg("?")+`))`, uuid.NewString(), user, action, resource, time.Now().UTC().Format(time.RFC3339Nano), org, user)
+	_, err := tx.ExecContext(ctx, `INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES `+eventValues, uuid.NewString(), user, action, resource, time.Now().UTC().Format(time.RFC3339Nano), org, user)
 	return err
 }
 
@@ -349,6 +342,16 @@ func event(ctx context.Context, tx *sql.Tx, user, action, resource string) error
 // serialization failure or deadlock, which f must allow: it only reads and writes the database.
 func (s *Store) transaction(ctx context.Context, f func(*sql.Tx) error) error {
 	return qmark.Retry(ctx, func() error { return s.transactionOnce(ctx, f) })
+}
+
+// patience is how long one pass of background work keeps trying what PostgreSQL refuses.
+const patience = time.Minute
+
+// patientTransaction is transaction for background work, which can wait out a long transaction
+// of somebody else (qmark.RetryUntil). One until serves a whole pass, so many refused steps
+// hold up the next pass no longer than one.
+func (s *Store) patientTransaction(ctx context.Context, until time.Time, f func(*sql.Tx) error) error {
+	return qmark.RetryUntil(ctx, until, func() error { return s.transactionOnce(ctx, f) })
 }
 
 // attempt runs f, a step tx goes on from if it fails (to try another name). PostgreSQL ends a
@@ -449,7 +452,7 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 				return err
 			}
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,`+workspaceUsed+`,COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
+		rows, err := tx.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,`+workspaceUsed+`,COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankAs(memberSQL(ctx, "q.u"), "q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+memberSQL(ctx, "q.u")+` ORDER BY w.name`, user, org)
 		if err != nil {
 			return err
 		}

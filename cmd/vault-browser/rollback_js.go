@@ -208,7 +208,10 @@ func (b *browser) reference(input json.RawMessage) (*vaulttest.Reference, rollba
 	if err != nil {
 		return nil, in, err
 	}
-	return vaulttest.NewReference(*c, storage), in, nil
+	d := vaulttest.NewReference(*c, storage)
+	d.Store = true // stored_js.go
+	d.Witnessed = b.vault.Witnessed()
+	return d, in, nil
 }
 
 // invokeAsync runs an action that waits on the page's requests.
@@ -226,6 +229,13 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	if err != nil {
 		return nil, err
 	}
+	// Whatever the outcome, and also in the Session an open puts in b.vault, the newest date
+	// accepted never goes down.
+	defer func() {
+		if b.generation == generation && b.vault != nil {
+			b.vault.RaiseWitnessed(d.Witnessed)
+		}
+	}()
 	switch action {
 	case "rollbackOpen":
 		if d.Kept, b.kept = b.kept, nil; in.Whole {
@@ -276,8 +286,8 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	return nil, errors.New("Invalid vault browser operation")
 }
 
-// intentCreate makes the write intent for one feed entry on the confirmed tree (§4.4 step 2):
-// its ID, the base head B, the entry's record and the head H it produces. The page stores the
+// intentCreate makes the write intent for one feed entry signed for the confirmed tree's head (§4.4
+// step 2): its ID, its item, the base head B, the entry's record and the head H it produces. The page stores the
 // intent under key before it sends the write with header; nothing is made while any intent
 // of the vault is still stored (the hold).
 func (b *browser) intentCreate(input json.RawMessage) (any, error) {
@@ -309,12 +319,21 @@ func (b *browser) intentCreate(input json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if e.After() != base.Hash {
+		return nil, errors.New("The change was signed for another place in the vault feed")
+	}
+	item := ""
+	if e.Op != nil {
+		item = e.Op.File
+	} else {
+		item = e.Revision.File
+	}
 	link, epoch := vault.FeedLink(membership.Log, b.tree.Epoch(), base, e)
 	id, err := vaultclient.NewIntentID(time.Now())
 	if err != nil {
 		return nil, err
 	}
-	intent := vaultclient.WriteIntent{ID: id, Vault: in.Vault, Base: base, Records: []string{e.Record()},
+	intent := vaultclient.WriteIntent{ID: id, Vault: in.Vault, Item: item, Base: base, Records: []string{e.Record()},
 		Head: vault.Head{Log: vault.FeedLog(membership.Log, epoch), Sequence: link.Sequence, Hash: link.Hash()}}
 	header, _ := json.Marshal(map[string]any{"id": id, "base": base})
 	return map[string]any{"id": id, "key": prefix + id, "intent": string(intent.Encode()),

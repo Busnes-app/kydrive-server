@@ -37,6 +37,13 @@ type RevisionInput struct {
 	Auto    bool // an automatic export (the editor's timer); manual saves are never thinned
 }
 
+var (
+	// ErrRekeyed: the vault has another key since the revision was sealed. Seal the file again.
+	ErrRekeyed = errors.New("The workspace's key changed while this was prepared. Try again.")
+	// ErrRevisionTaken: the file has another version by now, or is no longer where it was.
+	ErrRevisionTaken = errors.New("This file was changed, moved to the trash or deleted while it was being saved. Look at it before you save it again.")
+)
+
 type RevisionRead struct {
 	File     string
 	Number   int64
@@ -44,20 +51,44 @@ type RevisionRead struct {
 	Body     []byte
 }
 
+// SealedRevision is an encrypted revision. Its manifest is unsigned: SignRevision signs it for its
+// place in the feed when it is sent, again for each new place, and Body stays the same.
 type SealedRevision struct {
 	Manifest vault.Revision `json:"manifest"`
 	Body     []byte         `json:"body"`
 }
 
 func (b *Session) currentDocument(file string, edit bool) (vault.Document, error) {
+	doc, err := b.undatedDocument(file, edit)
+	if err == nil {
+		err = b.checkpointAge()
+	}
+	if err != nil {
+		return vault.Document{}, err
+	}
+	return doc, nil
+}
+
+// checkpointAge is ErrClock when the clock was set back since the open vault's checkpoint was
+// accepted, and asks for a newer one when it is too old.
+func (b *Session) checkpointAge() error {
+	now, cp := time.Now(), b.active.checkpoint
+	switch {
+	case cp.CheckAge(now) == nil:
+		return nil
+	case now.UnixMilli() < cp.IssuedMS:
+		return ErrClock
+	}
+	return errors.New("Refresh the vault checkpoint")
+}
+
+// undatedDocument is currentDocument for a caller that calls checkpointAge itself, after its own
+// refusals.
+func (b *Session) undatedDocument(file string, edit bool) (vault.Document, error) {
 	if b.active == nil || !vault.ID(file) {
 		return vault.Document{}, errors.New("Open a verified vault and choose a file")
 	}
 	active := b.active
-	age := time.Since(time.UnixMilli(active.checkpoint.IssuedMS))
-	if age < 0 || age >= vault.MaxCheckpointAge {
-		return vault.Document{}, errors.New("Refresh the vault checkpoint")
-	}
 	last := active.records[len(active.records)-1]
 	member, ok := last.State.Member(b.user)
 	if !ok || edit && member.Role == vault.Reader {
@@ -81,12 +112,36 @@ func (b *Session) SealRevision(in RevisionInput) (SealedRevision, error) {
 	if len(encrypted) > vault.MaxDocumentBytes {
 		return SealedRevision{}, errors.New("Encrypted vault revision exceeds the size limit")
 	}
-	manifest := vault.Revision{Document: document, Number: in.Number, Digest: vault.Digest(encrypted), Size: int64(len(encrypted)), Binding: in.Binding}
-	if in.Auto {
-		manifest.Auto, manifest.TimeMS = true, time.Now().UnixMilli()
+	return SealedRevision{vault.Revision{Document: document, Number: in.Number, Digest: vault.Digest(encrypted), Size: int64(len(encrypted)), Binding: in.Binding, Auto: in.Auto}, encrypted}, nil
+}
+
+// SignRevision signs r, a sealed revision's manifest, as the next entry of the verified feed. After
+// a conflict read the feed and sign it again: the encrypted file stays the same unless the vault's
+// key changed (ErrRekeyed).
+func (b *Session) SignRevision(t *Tree, r vault.Revision) (vault.Revision, error) {
+	doc, err := b.currentDocument(r.File, true)
+	if err != nil {
+		return vault.Revision{}, err
 	}
-	manifest, err = manifest.Sign(b.signing)
-	return SealedRevision{manifest, encrypted}, err
+	feed, err := b.FeedHead(t)
+	if err != nil {
+		return vault.Revision{}, err
+	}
+	if doc.Vault != t.vault || r.Vault != doc.Vault || r.Org != doc.Org {
+		return vault.Revision{}, errors.New("The tree belongs to another vault")
+	}
+	// An editor's rooms belong to one member list (vault.Binding).
+	if r.Generation != doc.Generation || r.Binding != "" && r.Head != doc.Head {
+		return vault.Revision{}, ErrRekeyed
+	}
+	if r.Number != t.latest[r.File]+1 || !t.takesVersion(r.File) {
+		return vault.Revision{}, ErrRevisionTaken
+	}
+	r.Document, r.After, r.TimeMS = doc, feed.Hash, 0
+	if r.Auto {
+		r.TimeMS = time.Now().UnixMilli()
+	}
+	return r.Sign(b.signing)
 }
 
 func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
@@ -98,9 +153,10 @@ func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
 }
 
 // revisionKey verifies a manifest's scope, signer, head and generation, and with whole its
-// size and digest against in.Body, and returns the generation's vault key.
+// size and digest against in.Body, and returns the generation's vault key. The date comes last: a
+// manifest that is wrong is told as that, whatever the clock shows.
 func (b *Session) revisionKey(in RevisionRead, whole bool) (*age.HybridIdentity, error) {
-	doc, err := b.currentDocument(in.File, false)
+	doc, err := b.undatedDocument(in.File, false)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +173,14 @@ func (b *Session) revisionKey(in RevisionRead, whole bool) (*age.HybridIdentity,
 		err != nil || revision.Verify(public) != nil {
 		return nil, errors.New("The vault revision signer or head did not verify")
 	}
-	return b.generationIdentity(revision.Generation)
+	key, err := b.generationIdentity(revision.Generation)
+	if err == nil {
+		err = b.checkpointAge()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return key, nil
 }
 
 // generationIdentity returns the vault key of a verified generation, walking previous back
@@ -203,8 +266,9 @@ func (b *Session) BindEditor(in EditorInput) (vault.Binding, error) {
 	return signed, nil
 }
 
+// OpenEditor looks at the date last, as revisionKey does.
 func (b *Session) OpenEditor(in EditorOpen) (EditorSession, error) {
-	doc, err := b.currentDocument(in.File, false)
+	doc, err := b.undatedDocument(in.File, false)
 	if err != nil {
 		return EditorSession{}, err
 	}
@@ -231,6 +295,9 @@ func (b *Session) OpenEditor(in EditorOpen) (EditorSession, error) {
 	capability, err := decrypt(grant.Wrapped, b.member, 4096)
 	if err != nil || len(capability) == 0 {
 		return EditorSession{}, errors.New("The editor capability did not open")
+	}
+	if err := b.checkpointAge(); err != nil {
+		return EditorSession{}, err
 	}
 	return EditorSession{binding.ID(), string(capability), binding.Rooms, grant.Role != vault.Reader, b.active.checkpoint}, nil
 }

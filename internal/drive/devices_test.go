@@ -305,7 +305,7 @@ func TestDeviceToken(t *testing.T) {
 		t.Fatalf("device.revoked events: %d", n)
 	}
 
-	// Pruning removes revoked rows after 30 days, idle-dead rows and spent or expired codes.
+	// Pruning removes revoked rows after 30 days and spent or expired codes, and keeps an idle-dead one as expired.
 	live := link(t, d, "worker")
 	recent := link(t, d, "worker")
 	if err := d.RevokeDevice(ctx, "worker", mustDevices(t, d, "worker")[len(mustDevices(t, d, "worker"))-1].ID, true, false); err != nil {
@@ -317,7 +317,7 @@ func TestDeviceToken(t *testing.T) {
 	if err := d.PruneDevices(ctx, time.Now().Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_devices`); n != 2 {
+	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_devices WHERE wipe<>7`); n != 2 {
 		t.Fatalf("devices after prune: %d", n)
 	}
 	if n, _ := drive.QueryInt(ctx, d, `SELECT COUNT(*) FROM drive_device_codes`); n != 0 {

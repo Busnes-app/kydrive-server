@@ -39,7 +39,7 @@ func hedgeBucket(t testing.TB, handle func(http.ResponseWriter, *http.Request, i
 }
 
 func publishTestBlob(ctx context.Context, st Store, key, payload string) error {
-	d, err := st.Create(ctx)
+	d, err := st.Create(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -47,7 +47,7 @@ func publishTestBlob(ctx context.Context, st Store, key, payload string) error {
 	if _, err := io.WriteString(d, payload); err != nil {
 		return err
 	}
-	return d.Publish(key)
+	return d.Publish()
 }
 
 func receive[T any](t *testing.T, ch <-chan T) T {

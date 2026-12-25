@@ -148,12 +148,12 @@ func TestEachModeRefusesTheOtherStanza(t *testing.T) {
 	if err := readBlob(st, single, write(org)); err == nil {
 		t.Error("the deployment key opened a kydrive-org stanza")
 	}
-	plain, err := st.Create(o.ctx)
+	plain, err := st.Create(o.ctx, "00000000-0000-4000-8000-00000000beef")
 	if err != nil {
 		t.Fatal(err)
 	}
 	plain.Write([]byte("bytes"))
-	if err = plain.Publish("00000000-0000-4000-8000-00000000beef"); err != nil {
+	if err = plain.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := drive.OpenBlob(st, "00000000-0000-4000-8000-00000000beef", org, false, 5); err == nil {

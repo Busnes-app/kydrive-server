@@ -7,8 +7,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func tokenHash(token string) string {
@@ -129,22 +133,26 @@ const (
 	browsersOfSIDSQL     = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND sso_sid<>'' AND sso_sid=? AND (?='' OR org_id=?)`
 	browsersOfSubjectSQL = `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE platform=? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND ((login_at>0 AND login_at<?) OR (login_at=0 AND julianday(created)<julianday(?)))`
 
-	// By login_at, KyIdentity's time of the proof behind the approval, never by created, this
-	// server's. A link from before login_at was kept for these has 0 and counts as older than any.
-	linkedDevicesOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
-	otherOrgDevicesSQL        = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
+	otherOrgDevicesSQL = `SELECT COUNT(*) FROM drive_devices WHERE platform<>? AND revoked_at=0 AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 )
+
+// endLinkedDevicesSQL ends the linked devices of a subject, however many, in one statement. It goes by
+// login_at, KyIdentity's time of the proof behind the approval, never by created, this server's. A link
+// from before login_at was kept for these has 0 and counts as older than any. Of the two arguments after
+// the platform, the first adds the links that expired or that a restore ended, the second all that are
+// not yet told to wipe.
+const endLinkedDevicesSQL = `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE platform<>? AND (revoked_at=0 OR (? AND wipe IN (6,7) OR ? AND wipe<>1) AND ` + stillTold + `) AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<? RETURNING id,user_id`
 
 // linkCodesOfSubjectSQL deletes the waiting codes of computers and phones approved through a
 // sign-in last proved before a time in whole seconds.
 var linkCodesOfSubjectSQL = `DELETE FROM drive_device_codes WHERE platform<>? AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND login_at<?`
 
-// serviceTokensOfSubjectSQL finds the service tokens made or renewed before a time in whole
+// endServiceTokensSQL ends the service tokens made or renewed before a time in whole
 // seconds, expired ones too, so none is left to renew. The time a token counts from is its expiry
 // less ServiceTokenMaxTTL (ServiceTokenExpiry). One of an older release is dated by this server's
 // clock, which says nothing about the order, so it counts as older than any (provedToken). It
 // scans the table, which holds a few rows per workspace and has no index by user.
-var serviceTokensOfSubjectSQL = `SELECT id,user_id,org_id FROM drive_service_tokens WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (id NOT LIKE '` + provedToken + `%' OR expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?)`
+var endServiceTokensSQL = `UPDATE drive_service_tokens SET revoked=true WHERE revoked=false AND user_id IN (` + subjectUsersSQL + `) AND (?='' OR org_id=?) AND (id NOT LIKE '` + provedToken + `%' OR expires-` + codeLifeSQL(ServiceTokenMaxTTL) + `<?) RETURNING id,user_id`
 
 const otherOrgServiceTokensSQL = `SELECT COUNT(*) FROM drive_service_tokens WHERE revoked=false AND expires>? AND user_id IN (` + subjectUsersSQL + `) AND org_id<>?`
 
@@ -191,16 +199,28 @@ func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider
 	return err
 }
 
+// LinksEnd is what a sign-out everywhere tells the computers and phones it ends (RevokeLinkedDevices).
+type LinksEnd int
+
+const (
+	LinksRevoked LinksEnd = iota // they are unlinked, and keep their files
+	LinksExpired                 // as if their time were up: a plain 401, which asks to link again (linkExpired)
+	LinksWiped                   // they erase their files, as when the account is disabled
+)
+
 // RevokeLinkedDevices ends, in the caller's transaction, the computers and phones whose link
-// provider's subject approved before cutoff, without a wipe, and its codes approved before then
+// provider's subject approved before cutoff, as end says, and its codes approved before then
 // and still waiting: the account signed out everywhere. Vault browsers follow their own sign-in
 // instead. The service tokens the account made or renewed before cutoff are revoked too. A
 // non-empty org limits it to that org, and other counts the live devices and service tokens it
 // left because they belong elsewhere. Its fence refuses what is issued from here on for a time
-// before cutoff (signedOutEverywhere). With expire the devices end as if their time were up
-// instead: their rows go, so each is told a plain 401 and asks to be linked again, never that it
-// was revoked, which a phone answers by erasing its copy.
-func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time, expire bool) (other int, err error) {
+// before cutoff (signedOutEverywhere).
+//
+// LinksRevoked and LinksWiped also reach the links that expired, or that a restore ended, before.
+// LinksWiped is somebody's own decision about devices they may have lost, so it holds for every computer
+// and phone that is still told something about its link, like the end of an account for phones
+// (EraseUserAccess). A policy locked to no wipe makes it LinksRevoked.
+func (s *Store) RevokeLinkedDevices(ctx context.Context, tx *sql.Tx, provider, subject, org string, cutoff time.Time, end LinksEnd) (other int, err error) {
 	if s == nil || subject == "" {
 		return 0, nil
 	}
@@ -226,44 +246,39 @@ ON CONFLICT(provider,subject) DO UPDATE SET cutoff=excluded.cutoff,expires_at=ex
 	if _, err = tx.ExecContext(ctx, linkCodesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit); err != nil {
 		return 0, err
 	}
-	devices, err := issuedRows(ctx, tx, linkedDevicesOfSubjectSQL, VaultBrowserPlatform, subject, provider, provider, org, org, limit)
+	if end == LinksWiped {
+		var forbidden bool
+		if err = tx.QueryRowContext(ctx, `SELECT `+wipeForbidden).Scan(&forbidden); err != nil {
+			return 0, err
+		}
+		if forbidden {
+			end = LinksRevoked
+		}
+	}
+	now := s.nowTime()
+	state := map[LinksEnd]int{LinksRevoked: wipeNone, LinksExpired: linkExpired, LinksWiped: wipeNow}[end]
+	devices, err := issuedRows(ctx, tx, endLinkedDevicesSQL, now.Unix(), state, VaultBrowserPlatform,
+		end != LinksExpired, end == LinksWiped, now.Add(-deviceRevokedKeep).Unix(), now.Add(-deviceEndedKeep).Unix(),
+		subject, provider, provider, org, org, limit)
 	if err != nil {
 		return 0, err
 	}
-	for _, d := range devices {
-		if expire {
-			if _, err = tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=? AND org_id=? AND revoked_at=0`, d.id, d.org); err != nil {
-				return 0, err
-			}
-			if err = event(ctx, tx, d.user, "device.expired", d.id); err != nil {
-				return 0, err
-			}
-			continue
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=? AND org_id=? AND revoked_at=0`, s.nowTime().Unix(), wipeNone, d.id, d.org); err != nil {
-			return 0, err
-		}
-		if err = event(ctx, tx, d.user, "device.revoked", d.id+" wipe=false"); err != nil {
-			return 0, err
-		}
+	action, detail := "device.revoked", " wipe="+strconv.FormatBool(state == wipeNow)
+	if end == LinksExpired {
+		action, detail = "device.expired", ""
 	}
-	tokens, err := issuedRows(ctx, tx, serviceTokensOfSubjectSQL, subject, provider, provider, org, org, limit)
+	if err = issuedEvents(ctx, tx, action, detail, devices); err != nil {
+		return 0, err
+	}
+	tokens, err := issuedRows(ctx, tx, endServiceTokensSQL, subject, provider, provider, org, org, limit)
 	if err != nil {
 		return 0, err
 	}
-	for _, t := range tokens {
-		if _, err = tx.ExecContext(ctx, `UPDATE drive_service_tokens SET revoked=true WHERE id=? AND org_id=? AND revoked=false`, t.id, t.org); err != nil {
-			return 0, err
-		}
-		if err = event(ctx, tx, t.user, "service.token_revoked", t.id); err != nil {
-			return 0, err
-		}
-	}
-	return other, nil
+	return other, issuedEvents(ctx, tx, "service.token_revoked", "", tokens)
 }
 
-// issued is a device or service token with the user who issued it and its org.
-type issued struct{ id, user, org string }
+// issued is a device or service token with the user who issued it.
+type issued struct{ id, user string }
 
 func issuedRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (out []issued, err error) {
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -272,12 +287,30 @@ func issuedRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (out
 	}
 	for rows.Next() {
 		var i issued
-		if err = rows.Scan(&i.id, &i.user, &i.org); err != nil {
+		if err = rows.Scan(&i.id, &i.user); err != nil {
 			break
 		}
 		out = append(out, i)
 	}
 	return out, errors.Join(err, rows.Err(), rows.Close())
+}
+
+// issuedEvents records action for each of list, eventBatch rows to a statement; detail follows the ID.
+func issuedEvents(ctx context.Context, tx *sql.Tx, action, detail string, list []issued) error {
+	const eventBatch = 500 // times 7 values, far below what either database takes
+	org, _ := ctx.Value(orgKey{}).(string)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for part := range slices.Chunk(list, eventBatch) {
+		args := make([]any, 0, 7*len(part))
+		for _, i := range part {
+			args = append(args, uuid.NewString(), i.user, action, i.id+detail, now, org, i.user)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES `+
+			strings.TrimSuffix(strings.Repeat(eventValues+",", len(part)), ","), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // fenceBatch bounds the fences of each kind one prune transaction reconciles.
@@ -364,8 +397,8 @@ func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.T
 	return len(hashes) == fenceBatch || len(sids) == fenceBatch || len(subjects) == fenceBatch, nil
 }
 
-// RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that
-// outlive a password: pending computer links are deleted,
+// RevokeUserCredentials ends, in the caller's transaction, everything that a user whose access ends
+// had given out: pending computer links are deleted,
 // linked computers revoked (no wipe), and service tokens, guest links and public links revoked. Nil (no
 // drive store) is a no-op.
 func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user string) error {
@@ -391,4 +424,34 @@ func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user stri
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE user_id=? AND revoked_at=0`, s.nowTime().Unix(), user)
 	return err
+}
+
+// RequireSignInAgain ends, in the caller's transaction, what user must set up anew after signing in
+// again, and deletes nothing: a changed or reset local password, a two-step reset, or KyIdentity's
+// word that an account only has to sign in again. Computers and phones end as expired and waiting codes and service tokens go, as when a
+// password changes in KyIdentity (RevokeLinkedDevices). Guest and public links stay: they end with the
+// account (EndUserAccess), and serve nothing while it isn't active. Nil (no drive store) is a no-op.
+func (s *Store) RequireSignInAgain(ctx context.Context, tx *sql.Tx, user string) error {
+	if s == nil {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE user_id=?`, user); err != nil {
+		return err
+	}
+	now := s.nowTime().Unix()
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE user_id=? AND platform=? AND revoked_at=0`, now, wipeNone, user, VaultBrowserPlatform); err != nil {
+		return err
+	}
+	devices, err := issuedRows(ctx, tx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE user_id=? AND revoked_at=0 RETURNING id,user_id`, now, linkExpired, user)
+	if err != nil {
+		return err
+	}
+	if err = issuedEvents(ctx, tx, "device.expired", "", devices); err != nil {
+		return err
+	}
+	tokens, err := issuedRows(ctx, tx, `UPDATE drive_service_tokens SET revoked=true WHERE user_id=? AND revoked=false RETURNING id,user_id`, user)
+	if err != nil {
+		return err
+	}
+	return issuedEvents(ctx, tx, "service.token_revoked", "", tokens)
 }

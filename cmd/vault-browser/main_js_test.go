@@ -195,7 +195,23 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "sealEnd", map[string]int{"Handle": handle}, nil); e == "" {
 		t.Fatal("ended a freed handle")
 	}
+	if e := call(t, "signRevision", sealed.Manifest, nil); e == "" {
+		t.Fatal("signed a version on an unconfirmed tree")
+	}
+	confirm()
+	draft, signed := sealed.Manifest, struct{ Manifest vault.Revision }{}
+	must(t, "signRevision", draft, &signed)
+	rekeyed := struct{ Rekeyed bool }{}
+	otherKey := draft
+	otherKey.Generation++
+	if must(t, "signRevision", otherKey, &rekeyed); !rekeyed.Rekeyed || draft.Signature != nil || signed.Manifest.After != feedPin.Hash {
+		t.Fatalf("signed %+v for the head %+v; another key: %v", signed.Manifest, feedPin, rekeyed)
+	}
+	sealed.Manifest = signed.Manifest
 	must(t, "treeVerify", map[string]any{"Entries": []vault.FeedEntry{{Seq: 2, Revision: &sealed.Manifest}}}, &verified)
+	if e := call(t, "signRevision", draft, nil); e == "" {
+		t.Fatal("signed a number that is taken")
+	}
 
 	var items []treeEntry
 	if e := call(t, "treeList", map[string]string{"Parent": ""}, &items); e == "" {
@@ -204,19 +220,28 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "treeHolds", sealed.Manifest, nil); e == "" {
 		t.Fatal("told a version of an unconfirmed tree")
 	}
+	if e := call(t, "treeVersions", map[string]string{"File": file}, nil); e == "" {
+		t.Fatal("listed the versions of an unconfirmed tree")
+	}
 	if e := call(t, "treeHoldsOp", op, nil); e == "" {
 		t.Fatal("told a statement of an unconfirmed tree")
 	}
 	confirm()
-	// The version itself, not another one with its number.
+	// The version itself, however often it was signed, not another one with its number.
 	var held, other1, next bool
 	changed, later := sealed.Manifest, sealed.Manifest
 	changed.Digest, later.Number = vault.Digest([]byte("other")), 2
-	must(t, "treeHolds", sealed.Manifest, &held)
+	must(t, "treeHolds", draft, &held)
 	must(t, "treeHolds", changed, &other1)
 	must(t, "treeHolds", later, &next)
 	if !held || other1 || next {
 		t.Fatalf("treeHolds answered %v, %v, %v", held, other1, next)
+	}
+	var listed, none []treeVersion
+	must(t, "treeVersions", map[string]string{"File": file}, &listed)
+	must(t, "treeVersions", map[string]string{"File": uuid.NewString()}, &none)
+	if len(listed) != 1 || listed[0] != (treeVersion{1, int64(len(body))}) || none == nil || len(none) != 0 {
+		t.Fatalf("treeVersions answered %+v and %+v", listed, none)
 	}
 	// The statement itself, not another one that says the same.
 	var said, unsaid bool
@@ -245,6 +270,20 @@ func TestBrowserVaultActions(t *testing.T) {
 	if len(items) != 1 || items[0].Size == nil || *items[0].Size != int64(len(body)) {
 		t.Fatalf("treeList sized a file of %d bytes as %+v", len(body), items)
 	}
+	// An intent is made for the head the change was signed for, and names what it changes.
+	ls, _ := fakeStorage("")
+	page := js.Global().Get("localStorage")
+	js.Global().Set("localStorage", ls)
+	defer js.Global().Set("localStorage", page)
+	var made struct{ ID, Intent string }
+	must(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": twin}, &made)
+	if intent, err := vaultclient.DecodeIntent(create.Vault, made.ID, []byte(made.Intent)); err != nil || intent.Item != file || intent.Base != *feedPin {
+		t.Fatalf("intent %+v, %v", intent, err)
+	}
+	if e := call(t, "intentCreate", map[string]any{"Vault": create.Vault, "Op": op}, nil); e == "" {
+		t.Fatal("made an intent for a change signed for another head")
+	}
+
 	items[0].Size = nil
 	if items[0] != (treeEntry{ID: file, Kind: vault.FileItem, State: "live", Latest: 1, Name: "notes.txt"}) {
 		t.Fatalf("treeList returned %+v", items)

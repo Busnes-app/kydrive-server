@@ -184,6 +184,9 @@ func PollOrgsForTest(s *Server, ctx context.Context) error { return s.pollOrgs(c
 // OrgsPassForTest runs the first pass of a server's worker that polls the orgs.
 func OrgsPassForTest(s *Server, ctx context.Context) { s.orgsPass(ctx, time.Now(), new(time.Time)) }
 
+// AlertUnreadForTest is what follows each org poll; last is when it last said anything.
+func AlertUnreadForTest(s *Server, ctx context.Context, last *time.Time) { s.alertUnread(ctx, last) }
+
 // PurgeLifecycleForTest runs the org purge and erasures that follow each org poll.
 func PurgeLifecycleForTest(s *Server, ctx context.Context) { s.purgeLifecycle(ctx) }
 
@@ -239,3 +242,6 @@ func SetVaultSelfCheckDeadlineForTest(d time.Duration) (undo func()) {
 	vaultSelfCheckDeadline = d
 	return func() { vaultSelfCheckDeadline = old }
 }
+
+// SetStatementLimitForTest ends each database statement of s's requests after d.
+func SetStatementLimitForTest(s *Server, d time.Duration) { s.statementLimit = d }

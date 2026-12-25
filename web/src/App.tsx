@@ -8,6 +8,7 @@ import { SharedView } from './pages/drive/SharedView';
 import { SHARED_WITH_ME, change, ownFilesRefused, list, workspace } from './pages/drive/client';
 import { Login } from './pages/Login';
 import { HostedSignIn, SignInNotice } from './pages/HostedSignIn';
+import { ExportOnly } from './pages/ExportOnly';
 import { ChangePassword } from './pages/ChangePassword';
 import { Backup } from './pages/Backup';
 
@@ -23,6 +24,7 @@ import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
 import { lockVaultSession } from './vault/client';
+import { finishForgetting } from './vault/stored';
 import { clearKeyring, setKeyringScope } from './vault/keyring';
 import { Alert } from './components/Alert';
 import { names, profile } from './brand';
@@ -49,6 +51,8 @@ export const App: React.FC = () => {
   // The server could not check the session (503 or another failure): not a sign-out.
   const [unavailable, setUnavailable] = useState(false);
   const [paused, setPaused] = useState(false);
+  // The organization stopped and this sign-in may only take the person's files out.
+  const [exportOnly, setExportOnly] = useState(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
@@ -88,6 +92,7 @@ export const App: React.FC = () => {
       if (isRecord(a) && a.authenticated && isDriveUser(a.user)) {
         const scope = a.keyring_scope;
         setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
+        setExportOnly(a.export_only === true);
         setUser(a.user);
         if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
         if (typeof a.version === 'string') setVersion(a.version);
@@ -104,21 +109,21 @@ export const App: React.FC = () => {
     }
   };
 
-  useEffect(() => { void loadSession(); }, []);
+  useEffect(() => { void finishForgetting(); void loadSession(); }, []);
 
   // The app rail: once per signed-in account. Any failure leaves it hidden.
   useEffect(() => {
-    if (!user || user.must_change_password) return;
+    if (!user || user.must_change_password || exportOnly) return;
     let live = true;
     void fetch('/api/suite/apps').then(r => r.ok ? r.json() : null).then((body: unknown) => {
       if (live && isRecord(body) && Array.isArray(body.apps)) setApps(body.apps.filter(isSuiteApp));
     }).catch(() => {});
     return () => { live = false; setApps([]); };
-  }, [user?.id, user?.must_change_password]);
+  }, [user?.id, user?.must_change_password, exportOnly]);
 
   // The sidebar's workspaces come from the drive's own load. A page opened by its address
   // (Settings, an admin page) loads them here, so My files and the storage meter still show.
-  const listFor = user && !user.must_change_password && !linking && (chosenTab ?? 'drive') !== 'drive' ? user.role : null;
+  const listFor = user && !exportOnly && !user.must_change_password && !linking && (chosenTab ?? 'drive') !== 'drive' ? user.role : null;
   useEffect(() => {
     if (!listFor || workspaces.length) return;
     let live = true;
@@ -189,7 +194,7 @@ export const App: React.FC = () => {
 
   if (!user && paused) return <SignInNotice title={`${names.drive} isn’t active for your organization`}>
     {notice && <p role="alert">{notice}</p>}
-    <p>You stay signed in, and it works again once your organization is active. If your organization is being deleted, sign out and sign in again to export your files.</p>
+    <p>You stay signed in, and it works again once your organization is active. If its plan ended or it is being deleted, sign out and sign in again to download your files.</p>
     <button type="button" onClick={() => location.reload()}>Try again</button>
     <button type="button" onClick={() => void handleLogout()}>Sign out</button>
   </SignInNotice>;
@@ -228,6 +233,8 @@ export const App: React.FC = () => {
     }} /></>;
   }
 
+  if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} onLogout={() => void handleLogout()} /></>;
+
   if (linking) return <LinkDevice onClose={() => setLinking(false)} />;
 
   const admin = user.role === 'admin';
@@ -254,7 +261,7 @@ export const App: React.FC = () => {
       apps={apps}
     >
       {notice && <div className="app-notice"><Alert>{notice}</Alert></div>}
-      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView openInNewTab={openInNewTab} hosted={hosted} /> : <Drive hosted={hosted} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} userId={user.id} />)}
+      {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView user={user.id} openInNewTab={openInNewTab} hosted={hosted} /> : <Drive hosted={hosted} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} userId={user.id} />)}
 
       {activeTab === 'workspaces' && <AdminWorkspaces workspaces={workspaces} onWorkspacesChange={setWorkspaces} onOpen={openWorkspace} />}
       {activeTab === 'activity' && <AdminActivity />}

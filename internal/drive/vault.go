@@ -71,7 +71,7 @@ func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey
 func vaultPrincipal(ctx context.Context, q queryer, user string) (string, error) {
 	var org sql.NullString
 	var bar Bar
-	err := q.QueryRowContext(ctx, `SELECT (SELECT u.org_id FROM users u WHERE u.id=q.u AND `+activePrincipal("u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&org, &bar)
+	err := q.QueryRowContext(ctx, `SELECT (SELECT u.org_id FROM users u WHERE u.id=q.u AND `+memberSQL(ctx, "u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&org, &bar)
 	switch {
 	case err != nil:
 		return "", err
@@ -260,6 +260,15 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		} else if err != nil {
 			return err
 		}
+		// A restored list of members may still name someone removed since: only those with access to
+		// the workspace now get what it takes to repair it.
+		err = s.vaultReadable(ctx, tx, org, id)
+		if errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
+			_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
+		}
+		if err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT ?`, org, id, since, head.Sequence, vault.MaxReceipts)
 		if err != nil {
 			return err
@@ -292,6 +301,9 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.Checkpoint, key *hybridsig.PublicKey, edit bool, clock func() time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		record, head, err := vaultDocumentScope(ctx, tx, user, id, edit)
+		if err == nil {
+			err = s.vaultReadable(ctx, tx, record.Org, id)
+		}
 		if err != nil {
 			return err
 		}

@@ -23,6 +23,7 @@ type Result struct {
 	NotRecorded bool               `json:"not_recorded,omitempty"`
 	Held        bool               `json:"held,omitempty"`
 	Intents     map[string]string  `json:"intents,omitempty"`
+	Late        string             `json:"late,omitempty"`
 	Ack         string             `json:"ack,omitempty"`
 	Restart     *vault.FeedRestart `json:"restart,omitempty"`
 	IntentID    string             `json:"intent_id,omitempty"`
@@ -101,7 +102,7 @@ func (m *MemoryStorage) Update(set map[string][]byte, remove []string) error {
 }
 
 // Reference is the pkg/vaultclient client over a Storage, with the browser's key names:
-// kydrive-vault-head, -feed, -cancelled and -intent (spec §4.4); the cancelled count, the
+// kydrive-vault-head, -feed, -cancelled, -intent (spec §4.4) and -refused (State.Refused); the cancelled count, the
 // record pin, the generation floor and acknowledgements under kydrive-vault-cancelled-recorded,
 // kydrive-vault-seen, kydrive-vault-seen-generation and kydrive-vault-ack.
 type Reference struct {
@@ -114,8 +115,14 @@ type Reference struct {
 	// device just wrote): a caller asks again, and believes that only without Kept.
 	// What a continued open shows is what this device verified. A server that changed an entry
 	// before the last one kept is refused by the next open that reads the whole feed.
-	Kept      *vaultclient.Tree
+	Kept *vaultclient.Tree
+	// Store: Kept can be sealed (vaultclient.Tree.Storable).
+	Store     bool
 	continued bool // the last open continued Kept
+	// Witnessed is the newest checkpoint date the caller accepted since it started
+	// (vaultclient.Session.Witnessed): an older one is refused as an old answer, not told as a
+	// wrong clock. An open or restore raises it, from every witness, also when it is refused.
+	Witnessed int64
 	// Mutations for the suite's own sensitivity test: each drops one check.
 	skipCancelled, skipRecord, skipPin, skipPublish, skipAck, skipCancelRecheck bool
 	skipEvidence, skipEvidencePublish, openOnEqualPin, skipCapFallback          bool
@@ -159,7 +166,7 @@ func (r *Reference) Seed(s State) error {
 		}
 		remove = append(remove, old...)
 	}
-	remove = append(remove, r.key("head"), r.key("feed"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey(), r.generationKey())
+	remove = append(remove, r.key("head"), r.key("feed"), r.key("refused"), r.key("cancelled"), r.key("cancelled-recorded"), r.seenKey(), r.generationKey())
 	set := map[string][]byte{r.key("cancelled-recorded"): []byte(strconv.Itoa(s.CancelledRecorded))}
 	put := func(k string, v any) {
 		data, _ := json.Marshal(v)
@@ -182,6 +189,9 @@ func (r *Reference) Seed(s State) error {
 	}
 	for id, text := range s.Intents {
 		set[r.intentPrefix()+id] = []byte(text)
+	}
+	if len(s.Refused) > 0 {
+		put(r.key("refused"), s.Refused)
 	}
 	for _, a := range s.Acks {
 		set[r.ackPrefix()+a] = []byte("1")
@@ -244,6 +254,11 @@ func (r *Reference) Snapshot() (State, error) {
 		}
 		s.Intents[strings.TrimPrefix(k, r.intentPrefix())] = string(data)
 	}
+	if data, ok, err := r.storage.Get(r.key("refused")); err != nil {
+		return State{}, err
+	} else if ok && json.Unmarshal(data, &s.Refused) != nil {
+		s.Refused = nil // they protect nothing, so a damaged list closes nothing
+	}
 	acks, err := r.storage.Keys(r.ackPrefix())
 	if err != nil {
 		return State{}, err
@@ -270,6 +285,7 @@ var codes = []struct {
 	{vaultclient.ErrIntentDamaged, IntentDamaged},
 	{vaultclient.ErrSeenRefused, SeenRefused},
 	{vaultclient.ErrSeenBehind, SeenBehind},
+	{vaultclient.ErrClock, Clock},
 	{errRecordFull, RecordFull},
 	{errReserveMissing, ReserveMissing},
 	{errUnrecorded, Unrecorded},
@@ -365,6 +381,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 		return nil, nil, err
 	}
 	o := &opened{state: st, floorAtOpen: st.SeenGeneration}
+	defer r.keepDates(o)
 	var data []byte
 	if st.Cancelled != nil {
 		data = []byte(*st.Cancelled)
@@ -396,6 +413,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if o.session, err = vaultclient.NewSession(r.cfg.User, r.cfg.Org, o.identity); err != nil {
 		return nil, nil, err
 	}
+	o.session.RaiseWitnessed(r.Witnessed)
 	records, cp, err := t.Membership()
 	if err != nil {
 		return nil, nil, err
@@ -437,7 +455,9 @@ func (r *Reference) readFeed(s *vaultclient.Session, t Transport) (tree *vaultcl
 			return nil, nil, err
 		}
 	}
-	tree = vaultclient.NewTree(r.vault())
+	if tree = vaultclient.NewTree(r.vault()); r.Store {
+		tree.Storable()
+	}
 	parts, more := t.(FeedParts)
 	for {
 		// A part that fails takes the ones before it along: nothing of this tree is kept or shown.
@@ -505,10 +525,32 @@ func (r *Reference) anchorWitness(t Transport, witness *hybridsig.PublicKey, log
 		return false, false, err
 	}
 	anchor := vault.Head{Log: log, Sequence: 1, Hash: log}
-	if known && !r.anyAnchor && (cp.Head != anchor || vault.VerifyCheckpoint(witness, cp, anchor, time.Now()) != nil) {
-		return false, true, vaultclient.ErrSeenRefused
+	if known && !r.anyAnchor {
+		if err := r.seenDate(vault.VerifyCheckpoint(witness, cp, anchor, time.Now()), cp); err != nil {
+			return false, true, err
+		}
 	}
 	return known, true, nil
+}
+
+// keepDates raises Witnessed to what o's session accepted.
+func (r *Reference) keepDates(o *opened) {
+	if o.session != nil {
+		r.Witnessed = max(r.Witnessed, o.session.Witnessed())
+	}
+}
+
+// seenDate is VerifyCheckpoint's or VerifySeen's err about cp, from the seen-heads witness: nil
+// raises Witnessed, ErrClock stays only if the clock can be the reason, else it is the refusal.
+func (r *Reference) seenDate(err error, cp vault.Checkpoint) error {
+	if err == nil {
+		r.Witnessed = max(r.Witnessed, cp.IssuedMS)
+		return nil
+	}
+	if errors.Is(err, vaultclient.ErrClock) && !vaultclient.OldAnswer(cp, r.Witnessed) {
+		return vaultclient.ErrClock
+	}
+	return vaultclient.ErrSeenRefused
 }
 
 // readRecord reads and verifies the seen-heads record (§4.2) from the record pin, live from
@@ -634,6 +676,9 @@ func (r *Reference) readRecord(t Transport, pin *vaultclient.SeenPin, floor int6
 		if errors.Is(err, vaultclient.ErrSeenBehind) && attempt < 2 {
 			continue
 		}
+		if err == nil || errors.Is(err, vaultclient.ErrClock) {
+			err = r.seenDate(err, cp)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -753,6 +798,7 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	if refusal != nil {
 		return refused(refusal)
 	}
+	defer r.keepDates(o)
 	// §4.4 step 0: without a fresh read of the record the vault stays closed, even at a head
 	// this device recorded and showed before.
 	if !o.available && !r.openOnEqualPin {
@@ -765,7 +811,7 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	if refusal != nil {
 		// A feed holding a write this device cancelled may be the first sign the write was
 		// saved; evidence an earlier open could not publish goes to the record now.
-		if errors.Is(refusal, vaultclient.ErrFeedCancelledSaved) {
+		if errors.Is(refusal, vaultclient.ErrFeedCancelledSaved) && !r.cfg.ReadOnly {
 			if err := r.publishPending(t, o); err != nil {
 				return Result{}, err
 			}
@@ -777,11 +823,16 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	if hash, ok := r.unacknowledged(o); ok {
 		return Result{Code: AckRequired, Ack: hash, Session: o.session, Tree: o.tree}, nil
 	}
+	reduced := o.anchorOnly && !r.skipAnchorReduced || o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))
+	if r.cfg.ReadOnly {
+		return r.showUnrecorded(o, head, reduced)
+	}
 
 	// Reconcile every stored intent (§4.4).
-	res := Result{Code: OK, Intents: map[string]string{},
-		Reduced: o.anchorOnly && !r.skipAnchorReduced || o.state.FeedPin == nil && (o.record == nil || o.record.Reduced(r.vault()))}
+	res := Result{Code: OK, Intents: map[string]string{}, Reduced: reduced}
 	var publish, cancelled []vaultclient.WriteIntent
+	aside, late := r.aside(o, head)
+	res.Late = late
 	var evidence []vaultclient.SeenEvidence
 	for _, intent := range o.intents {
 		outcome, err := o.session.SettleIntent(o.tree, intent, "", &o.cancelled)
@@ -803,7 +854,21 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 		switch outcome {
 		case vaultclient.IntentPublish:
 			publish = append(publish, intent)
+			if intent.Item == res.Late {
+				res.Late = "" // this device's own repeat of it: it is told that this one is saved
+			}
 			res.Intents[intent.ID] = IntentKeep // until the record holds it
+		case vaultclient.IntentDead:
+			// Nothing to record: no feed can hold it any more. Only while the head is still its base
+			// does that rest on the server's word, so it is kept aside to say so if it comes.
+			if intent.Base == head {
+				aside = append(aside, string(intent.Encode()))
+			}
+			set, remove := r.asideWrite(aside)
+			if err := r.storage.Update(set, append(remove, r.intentPrefix()+intent.ID)); err != nil {
+				return Result{}, err
+			}
+			res.Intents[intent.ID] = IntentDead
 		case vaultclient.IntentCancelled:
 			// The list and its count are stored first. The intent goes only once the record
 			// holds its evidence too, so the evidence always exists somewhere other devices see.
@@ -931,7 +996,7 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 		res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || slot.Held, o.session, o.tree
 		return res, nil
 	}
-	set := map[string][]byte{}
+	set, remove := r.asideWrite(aside)
 	put := func(k string, v any) {
 		data, _ := json.Marshal(v)
 		set[k] = data
@@ -945,7 +1010,6 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	for _, a := range o.acks {
 		set[r.ackPrefix()+a] = []byte("1")
 	}
-	var remove []string
 	for _, in := range publish {
 		remove = append(remove, r.intentPrefix()+in.ID)
 		res.Intents[in.ID] = IntentPublished
@@ -965,6 +1029,55 @@ func (r *Reference) openOnce(t Transport, acknowledge func(hash string) bool) (R
 	}
 	res.Shown, res.Held, res.Session, res.Tree = &head, remaining() || res.Code == RecordFull || slot.Held, o.session, o.tree
 	return res, nil
+}
+
+// maxAside bounds the writes kept aside at one head: they only give the user a sentence.
+const maxAside = 16
+
+// aside is what stays of the writes kept aside (State.Refused) now that the feed is at head: those made
+// for it. late is the item of one the feed holds after all.
+func (r *Reference) aside(o *opened, head vault.Head) (stay []string, late string) {
+	for _, text := range o.state.Refused {
+		var in vaultclient.WriteIntent
+		if json.Unmarshal([]byte(text), &in) != nil {
+			continue
+		}
+		if in.Base == head {
+			stay = append(stay, text)
+		} else if o.tree.Holds(in.Head) {
+			late = in.Item
+		}
+	}
+	return stay, late
+}
+
+func (r *Reference) asideWrite(aside []string) (set map[string][]byte, remove []string) {
+	if len(aside) == 0 {
+		return map[string][]byte{}, []string{r.key("refused")}
+	}
+	data, _ := json.Marshal(aside[max(0, len(aside)-maxAside):])
+	return map[string][]byte{r.key("refused"): data}, nil
+}
+
+// showUnrecorded is a read-only device's open (Config.ReadOnly) of the head every floor, the record
+// and the cancelled list accepted. It can neither record the head for the account's other devices
+// nor settle a stored write, so it pins nothing, leaves the intents, and holds writes; only the
+// restarts its user accepted are kept. A later open checks against the same floors as this one.
+func (r *Reference) showUnrecorded(o *opened, head vault.Head, reduced bool) (Result, error) {
+	res := Result{Code: OK, Shown: &head, Held: true, Reduced: reduced, Session: o.session, Tree: o.tree}
+	slot := o.slot(r.vault())
+	res.NotRecorded = slot == nil || slot.Feed != head
+	if slot != nil && slot.Held {
+		res.Code = VaultHeld
+	}
+	if len(o.acks) == 0 {
+		return res, nil
+	}
+	set := map[string][]byte{}
+	for _, a := range o.acks {
+		set[r.ackPrefix()+a] = []byte("1")
+	}
+	return res, r.storage.Update(set, nil)
 }
 
 // unacknowledged is a restart covering a floor of this device, its feed pin or the record's
@@ -1240,6 +1353,9 @@ func (r *Reference) publish(t Transport, o *opened, slot *vaultclient.SeenSlot, 
 }
 
 func (r *Reference) Restore(t Transport) (Result, error) {
+	if r.cfg.ReadOnly {
+		return Result{}, errors.New("This sign-in can only read")
+	}
 	o, refusal, err := r.open(t)
 	if err != nil {
 		return Result{}, err
@@ -1247,6 +1363,7 @@ func (r *Reference) Restore(t Transport) (Result, error) {
 	if refusal != nil {
 		return refused(refusal)
 	}
+	defer r.keepDates(o)
 	if !o.available {
 		return Result{Code: Unrecorded}, nil
 	}

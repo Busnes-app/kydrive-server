@@ -216,7 +216,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	check(reader, old, true, 403)
 	check(outsider, old, false, 404)
 
-	doc := vaultDocFixture{srv: srv, owner: manager, key: memberKey, identity: first, cp: old,
+	doc := vaultDocFixture{srv: srv, owner: manager, key: memberKey, identity: first, cp: old, db: testdb.Open(t, cfg.Database),
 		doc: vault.Document{Org: create.Org, Vault: create.Vault, File: uuid.NewString(), Generation: 1, Head: old.Head, Signer: create.Signer}}
 	ciphertext := wrap(first.Recipient(), "synthetic Office source")
 	doc.expectPublish(t, ciphertext, 1, 204)

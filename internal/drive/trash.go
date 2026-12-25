@@ -8,11 +8,12 @@ import (
 	"github.com/google/uuid"
 )
 
-type rowser interface {
+// RowsQueryer is a database, a connection or a transaction.
+type RowsQueryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func column(ctx context.Context, q rowser, query string, args ...any) ([]string, error) {
+func column(ctx context.Context, q RowsQueryer, query string, args ...any) ([]string, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -29,10 +30,10 @@ func column(ctx context.Context, q rowser, query string, args ...any) ([]string,
 	return out, rows.Err()
 }
 
-// subtree returns root and every descendant folder matching cond, a constant SQL condition
-// over alias d. UNION stops on a cycle left by older data.
-func subtree(ctx context.Context, tx *sql.Tx, root, cond string, args ...any) ([]string, error) {
-	return column(ctx, tx, `WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE `+cond+`) SELECT id FROM tree`, append([]any{root}, args...)...)
+// treeFolders is a query for the folder ?1 of workspace ?2 and every descendant folder matching cond, a constant
+// SQL condition over alias d. UNION stops on a cycle left by older data.
+func treeFolders(cond string) string {
+	return `WITH RECURSIVE tree(id) AS (SELECT CAST(?1 AS TEXT) UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE d.workspace=?2 AND ` + cond + `) SELECT id FROM tree`
 }
 
 // SetFolderTrash trashes a folder and everything live beneath it as one batch, or restores
@@ -73,9 +74,9 @@ func (s *Store) setFolderTrash(ctx context.Context, user, id string, trash bool,
 		}
 		if head != nil {
 			var changed bool
-			if err := tx.QueryRowContext(ctx, `WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE d.trashed=false)
-SELECT ? < (SELECT COALESCE(MAX(seq),0) FROM drive_change_floor WHERE workspace=?) OR EXISTS(SELECT 1 FROM drive_changes c WHERE c.workspace=? AND c.seq>? AND (c.item IN (SELECT id FROM tree) OR c.item IN (SELECT f.id FROM drive_files f JOIN tree t ON f.parent=t.id WHERE f.trashed=false)))`,
-				id, *head, workspace, workspace, *head).Scan(&changed); err != nil {
+			if err := tx.QueryRowContext(ctx, `WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT d.id FROM drive_folders d JOIN tree t ON d.parent=t.id WHERE d.workspace=? AND d.trashed=false)
+SELECT ? < (SELECT COALESCE(MAX(seq),0) FROM drive_change_floor WHERE workspace=?) OR EXISTS(SELECT 1 FROM drive_changes c WHERE c.workspace=? AND c.seq>? AND (c.item IN (SELECT id FROM tree) OR c.item IN (SELECT f.id FROM drive_files f JOIN tree t ON f.parent=t.id WHERE f.workspace=? AND f.trashed=false)))`,
+				id, workspace, *head, workspace, workspace, *head, workspace).Scan(&changed); err != nil {
 				return err
 			}
 			if changed {
@@ -86,45 +87,38 @@ SELECT ? < (SELECT COALESCE(MAX(seq),0) FROM drive_change_floor WHERE workspace=
 			return err
 		}
 		if trash {
-			tree, err := subtree(ctx, tx, id, `d.trashed=false`)
-			if err != nil {
-				return err
-			}
-			batch, stamp := uuid.NewString(), now()
-			for _, folder := range tree {
-				if _, err = tx.ExecContext(ctx, `UPDATE drive_folders SET trashed=true,trashed_at=?,trash_batch=? WHERE id=?`, stamp, batch, folder); err != nil {
-					return err
-				}
-				if _, err = tx.ExecContext(ctx, `UPDATE drive_files SET trashed=true,trashed_at=?,trash_batch=? WHERE parent=? AND trashed=false`, stamp, batch, folder); err != nil {
+			batch, stamp, tree := uuid.NewString(), now(), treeFolders(`d.trashed=false`)
+			for _, q := range []string{ // the folders last: the files are found through them
+				`UPDATE drive_files SET trashed=true,trashed_at=?3,trash_batch=?4 WHERE workspace=?2 AND trashed=false AND parent IN (` + tree + `)`,
+				`UPDATE drive_folders SET trashed=true,trashed_at=?3,trash_batch=?4 WHERE workspace=?2 AND id IN (` + tree + `)`,
+			} {
+				if _, err := tx.ExecContext(ctx, q, id, workspace, stamp, batch); err != nil {
 					return err
 				}
 			}
 			return event(ctx, tx, user, "folder.trashed", id)
 		}
-		tree, err := subtree(ctx, tx, id, `d.trash_batch=?`, batch)
-		if err != nil {
-			return err
-		}
 		if parent != "" {
 			var live int
-			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_folders WHERE id=? AND trashed=false`, parent).Scan(&live); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_folders WHERE id=? AND trashed=false`, parent).Scan(&live); err != nil {
 				return err
 			}
 			if live == 0 {
 				// It comes back at the workspace root, so it needs editor rights there.
-				if err = authorizeItem(ctx, tx, user, workspace, "", "", 2); err != nil {
+				if err := authorizeItem(ctx, tx, user, workspace, "", "", 2); err != nil {
 					return err
 				}
-				if _, err = tx.ExecContext(ctx, `UPDATE drive_folders SET parent='' WHERE id=?`, id); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE drive_folders SET parent='' WHERE id=?`, id); err != nil {
 					return err
 				}
 			}
 		}
-		for _, folder := range tree {
-			if _, err = tx.ExecContext(ctx, `UPDATE drive_files SET trashed=false,trashed_at='',trash_batch='' WHERE parent=? AND trash_batch=?`, folder, batch); err != nil {
-				return restoreErr(err)
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE drive_folders SET trashed=false,trashed_at='',trash_batch='' WHERE id=?`, folder); err != nil {
+		tree := treeFolders(`d.trash_batch=?3`)
+		for _, q := range []string{
+			`UPDATE drive_files SET trashed=false,trashed_at='',trash_batch='' WHERE workspace=?2 AND trash_batch=?3 AND parent IN (` + tree + `)`,
+			`UPDATE drive_folders SET trashed=false,trashed_at='',trash_batch='' WHERE workspace=?2 AND id IN (` + tree + `)`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id, workspace, batch); err != nil {
 				return restoreErr(err)
 			}
 		}

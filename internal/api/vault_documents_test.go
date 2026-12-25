@@ -26,7 +26,7 @@ type vaultDocFixture struct {
 	doc      vault.Document
 	cp       vault.Checkpoint
 	binding  string
-	db       *sql.DB // the server's database, for the staging gateway's history proof
+	db       *sql.DB // the server's database
 }
 
 func (f vaultDocFixture) path() string {
@@ -57,8 +57,20 @@ func (f vaultDocFixture) encrypt(plain []byte) ([]byte, error) {
 }
 
 func (f vaultDocFixture) publish(payload []byte, revision int64) (*httptest.ResponseRecorder, error) {
+	after, err := feedAfter(f.db, f.doc.Vault)
+	if err != nil {
+		return nil, err
+	}
+	var stored string // the same ciphertext again is a retry of the same signed version
+	if f.db.QueryRow(`SELECT manifest FROM drive_vault_versions WHERE vault_id=? AND file_id=? AND revision=? AND digest=?`, f.doc.Vault, f.doc.File, revision, vault.Digest(payload)).Scan(&stored) == nil {
+		var old vault.Revision
+		if err := json.Unmarshal([]byte(stored), &old); err != nil {
+			return nil, err
+		}
+		after = old.After
+	}
 	r, err := (vault.Revision{
-		Document: f.doc, Number: revision, Size: int64(len(payload)), Digest: vault.Digest(payload), Binding: f.binding,
+		Document: f.doc, Number: revision, Size: int64(len(payload)), Digest: vault.Digest(payload), Binding: f.binding, After: after,
 	}).Sign(f.key)
 	if err != nil {
 		return nil, err

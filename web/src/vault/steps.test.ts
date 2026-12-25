@@ -47,8 +47,9 @@ const members = /^GET .*witness\/log-/, feedWitness = /^GET .*vault-witness\/fee
 it('uploads a small file in 28 rounds of requests', async () => {
   const { s, vault } = await ready();
   await s.upload(vault, '', new File([new Uint8Array(64 << 10)], 'small.bin'), 'small.bin', () => {});
-  // It was 56 rounds and 57 requests while each check asked for the same thing up to four times.
-  expect([rounds, asked.length]).toEqual([28, 52]);
+  // It was 56 rounds and 57 requests while each check asked for the same thing up to four times. One
+  // round asks for the page's turn; nothing waits for the answer to its end.
+  expect([rounds, asked.length]).toEqual([28, 53]);
   expect(s.list('').map(i => i.name)).toEqual(['first', 'small.bin']);
 });
 
@@ -69,7 +70,7 @@ it('asks the feed\'s witness again once it published or cancelled something', as
   // Before the write once; after it once with the feed, and once more after the record was written,
   // together. Each of the two checks asks again at its end.
   expect([count(feedWitness), count(nextEpoch)]).toEqual([5, 5]);
-  localStorage.setItem(`kydrive-vault-intent:u1:${vault}:left`, '{"intent_id":"left"}');
+  localStorage.setItem(`kydrive-vault-intent:u1:${vault}:left`, '{"intent_id":"left","item":"i","base":"after-2"}');
   asked = [];
   await s.loadTree();
   expect(fake.cancels).toEqual(['left']);

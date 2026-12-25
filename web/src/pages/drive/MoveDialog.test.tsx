@@ -9,7 +9,7 @@ const workspaces = [
 ];
 const file = { id: 'f1', name: 'a.docx', parent: '', revision: 3, size: 1, trashed: false };
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); localStorage.clear(); vi.unstubAllGlobals(); });
 
 describe('MoveDialog', () => {
   it('moves a file into a folder of another workspace', async () => {
@@ -68,6 +68,57 @@ describe('MoveDialog', () => {
     expect(url).toBe('/api/drive/files/f1/copy');
     expect(init?.method).toBe('POST');
     expect(JSON.parse(String(init?.body))).toEqual({ workspace: 'w1', parent: '', name: 'a.docx' });
+  });
+
+  const known = (...ids: string[]) => ids.forEach(id => localStorage.setItem(`kydrive-vault-workspace:u1:${id}`, 'v'));
+  const asks = () => { const urls: string[] = []; vi.stubGlobal('fetch', vi.fn(async (i: RequestInfo | URL, init?: RequestInit) => { urls.push(`${init?.method ?? 'GET'} ${String(i)}`); return new Response('[]', { status: 200 }); })); return urls; };
+  const REFUSED = /knows this workspace as encrypted/;
+
+  it.each(['move', 'copy'] as const)('offers no encrypted workspace to %s a file into, whatever the server says', async (mode) => {
+    known('w2');
+    const urls = asks(), more = [...workspaces, { ...workspaces[1], id: 'w4', name: 'Sealed', vault: 'v4' }, { ...workspaces[1], id: 'w5', name: 'Open' }];
+    render(<MoveDialog mode={mode} user="u1" item={{ kind: 'file', file }} workspaceID="w1" workspaces={more} onClose={() => {}} onDone={() => {}} />);
+    expect([...(screen.getByLabelText('Workspace') as HTMLSelectElement).options].map(o => o.text)).toEqual(['My files', 'Open']);
+    await waitFor(() => expect(urls).toEqual(['GET /api/drive/workspaces/w1/folders']));
+  });
+
+  it.each([
+    ['the first it could go to', 'w3', ['w1', 'w2']],
+    ['the one it is in', 'w1', ['w1', 'w2']],
+  ])('copies nothing and lists no folder where %s is known as encrypted', async (_, from, ids) => {
+    known(...ids);
+    const urls = asks(), done = vi.fn();
+    render(<MoveDialog mode="copy" user="u1" item={{ kind: 'file', file }} workspaceID={from} workspaces={workspaces.map(w => ({ ...w, vault: undefined }))} onClose={() => {}} onDone={done} />);
+    if (from === 'w3') known('w3');
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    expect(await screen.findByText(REFUSED)).toBeTruthy();
+    expect(urls.filter(u => !u.includes('/w3/'))).toEqual([]);
+    expect(done).not.toHaveBeenCalled();
+  });
+
+  it.each(['rename', 'move'] as const)('does not %s in a workspace another tab came to know as encrypted', async (mode) => {
+    const urls = asks();
+    render(<MoveDialog mode={mode} user="u1" item={{ kind: 'file', file }} workspaceID="w1" workspaces={workspaces} onClose={() => {}} onDone={() => {}} />);
+    known('w1');
+    fireEvent.submit(document.querySelector('form')!);
+    expect(await screen.findByText(REFUSED)).toBeTruthy();
+    expect(urls.filter(u => !u.startsWith('GET'))).toEqual([]);
+  });
+
+  it.each(['w1', 'w2'])('copies nothing once another tab came to know %s, the one it is in or goes to', async (id) => {
+    const urls = asks();
+    render(<MoveDialog mode="copy" user="u1" item={{ kind: 'file', file }} workspaceID="w1" workspaces={workspaces} onClose={() => {}} onDone={() => {}} />);
+    fireEvent.change(screen.getByLabelText('Workspace'), { target: { value: 'w2' } });
+    known(id);
+    fireEvent.submit(document.querySelector('form')!);
+    expect(await screen.findByText(REFUSED)).toBeTruthy();
+    expect(urls.filter(u => !u.startsWith('GET'))).toEqual([]);
+  });
+
+  it('still offers a workspace that only another account knows as encrypted', () => {
+    known('w2'); asks();
+    render(<MoveDialog mode="move" user="u2" item={{ kind: 'file', file }} workspaceID="w1" workspaces={workspaces} onClose={() => {}} onDone={() => {}} />);
+    expect(screen.getByRole('option', { name: 'Team' })).toBeTruthy();
   });
 
   it('moves a folder with its new parent and name', async () => {

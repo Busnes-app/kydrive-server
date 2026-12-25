@@ -50,10 +50,11 @@ const poolRetryCap = 11 * time.Second
 
 // RetryPool retries fn while it returns ErrPoolRefreshing, using short bounded backoff up to
 // poolRetryCap so concurrent writes wait out an in-flight storage-pool report instead of failing
-// with quota exceeded. Never call inside a database transaction; store methods themselves return
-// ErrPoolRefreshing immediately without sleeping.
-func RetryPool(ctx context.Context, fn func() error) error {
-	deadline := time.Now().Add(poolRetryCap)
+// with quota exceeded. Never call inside a database transaction or while holding an org's turn.
+func RetryPool(ctx context.Context, fn func() error) error { return retryPool(ctx, poolRetryCap, fn) }
+
+func retryPool(ctx context.Context, limit time.Duration, fn func() error) error {
+	deadline := time.Now().Add(limit)
 	for attempt := 0; ; attempt++ {
 		err := fn()
 		if !errors.Is(err, ErrPoolRefreshing) {
@@ -786,6 +787,31 @@ func (s *Store) StaleReports(ctx context.Context) ([]StaleReport, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// AdvanceReportSeqs is AdvanceReportSeq for every org after a restore, without asking KyIdentity for
+// its numbers: each moves to now in milliseconds, or stays if it is past that. Nobody reports from
+// such a number but a server restored before, so it is past the one KyIdentity holds. Only while no
+// other server runs: one that still counts from the old number would be refused.
+func (s *Store) AdvanceReportSeqs(ctx context.Context) (orgs int64, err error) {
+	if !s.Multi() {
+		return 0, ErrNotFound
+	}
+	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		orgs = 0
+		if orgs, err = advanceReportSeqs(ctx, tx, s.nowTime()); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES(?,?,?,?,?,NULL)`, uuid.NewString(), "system:operator-cli", "platform.storage_seq_advanced", "all="+strconv.FormatInt(orgs, 10), now())
+		return err
+	})
+	return orgs, err
+}
+
+func advanceReportSeqs(ctx context.Context, tx *sql.Tx, at time.Time) (int64, error) {
+	past := at.UnixMilli()
+	return rowsAffected(tx.ExecContext(ctx, `UPDATE drive_orgs SET report_seq=CASE WHEN report_seq>=? AND report_seq>=report_stale THEN report_seq WHEN report_stale>=? THEN report_stale ELSE ? END,
+report_stale=0,report_inflight=0,grant_ceiling=NULL,grant_expires=0,report_due=1 WHERE seeded=0 AND status<>'deleted'`, past, past, past))
 }
 
 // AdvanceReportSeq is the operator's recovery from a stale answer (after a restore): the

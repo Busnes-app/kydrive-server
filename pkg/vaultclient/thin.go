@@ -55,12 +55,16 @@ func ThinPlan(versions []vault.Revision, now time.Time, p Thinning) []int64 {
 }
 
 // ThinPurges signs a manager's purge for each revision in plan, chained in order on the tree
-// head. It refuses a revision that is not an automatic, unpurged, non-current revision of the
+// and feed heads. It refuses a revision that is not an automatic, unpurged, non-current revision of the
 // verified tree. Post them in order; on a conflict, read the feed and plan again.
 func (b *Session) ThinPurges(t *Tree, file string, plan []int64) ([]vault.Deletion, error) {
 	auto := map[int64]bool{}
 	for _, r := range t.Versions(file) {
 		auto[r.Number] = r.Auto && r.Number != t.latest[file]
+	}
+	feed, err := b.FeedHead(t)
+	if err != nil {
+		return nil, err
 	}
 	head, out := t.head, []vault.Deletion{}
 	for _, n := range plan {
@@ -68,10 +72,12 @@ func (b *Session) ThinPurges(t *Tree, file string, plan []int64) ([]vault.Deleti
 			return nil, errors.New("Only older automatic revisions are thinned")
 		}
 		auto[n] = false
-		op, err := b.signTreeChange(t, TreeChange{Action: Purge, Kind: FileItem, Item: file, Revision: n}, head)
+		op, err := b.signTreeChange(t, TreeChange{Action: Purge, Kind: FileItem, Item: file, Revision: n}, head, feed)
 		if err != nil {
 			return nil, err
 		}
+		link, _ := vault.FeedLink(b.active.head.Log, t.epoch, feed, vault.FeedEntry{Op: &op})
+		feed.Sequence, feed.Hash = link.Sequence, link.Hash()
 		head, out = vault.TreeHead{Sequence: op.Sequence, Hash: op.Hash()}, append(out, op)
 	}
 	return out, nil

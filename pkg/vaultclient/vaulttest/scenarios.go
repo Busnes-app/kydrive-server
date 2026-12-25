@@ -19,7 +19,7 @@ func Generate(now time.Time) (Fixtures, error) {
 	if err != nil {
 		return Fixtures{}, err
 	}
-	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.cancelled, g.evidence, g.limits, g.recovery} {
+	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.places, g.cancelled, g.evidence, g.limits, g.recovery} {
 		if err := add(); err != nil {
 			return Fixtures{}, err
 		}
@@ -808,6 +808,90 @@ func (g *generator) intents() error {
 	g.add(Scenario{Name: "intent/id-format", Spec: "§4.4 intent_id: 12 hex digits of Unix-ms time, then 80 random bits",
 		Steps: []Step{{Action: ActionIntentID, NowMS: g.now.UnixMilli(), Want: Want{Code: OK}},
 			{Action: ActionIntentID, NowMS: 1, Want: Want{Code: OK}}}})
+	return nil
+}
+
+// places are writes that name their place in the feed: valid directly after the head they were made
+// for and nowhere else, so a refused one is dead by itself and leaves no trace in list or record.
+func (g *generator) places() error {
+	w := *g.world
+	w.placed = true
+	base := g.full[:4]
+	tree := func(entries []vault.FeedEntry) (*vaultclient.Tree, error) {
+		t := vaultclient.NewTree(w.vaultID())
+		return t, w.mgr.VerifyFeed(t, renumber(entries))
+	}
+	folder := func(entries []vault.FeedEntry, item, name string) (vault.FeedEntry, error) {
+		t, err := tree(entries)
+		if err != nil {
+			return vault.FeedEntry{}, err
+		}
+		return w.change(t, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: item, Name: name})
+	}
+	item := uuid.NewString()
+	mine, err := folder(base, item, "Mine")
+	if err != nil {
+		return err
+	}
+	theirs, err := folder(base, uuid.NewString(), "Theirs")
+	if err != nil {
+		return err
+	}
+	withTheirs := join(base, []vault.FeedEntry{theirs})
+	next, err := folder(withTheirs, uuid.NewString(), "Next")
+	if err != nil {
+		return err
+	}
+	w.placed = false
+	old, err := folder(withTheirs, uuid.NewString(), "Old form")
+	if err != nil {
+		return err
+	}
+	saved := join(base, []vault.FeedEntry{mine})
+	b, h := g.b, g.headOf(saved)
+	id, err := vaultclient.NewIntentID(g.now)
+	if err != nil {
+		return err
+	}
+	encoded := string(vaultclient.WriteIntent{ID: id, Vault: g.vaultID(), Base: b, Records: []string{mine.Record()}, Head: h, Item: item}.Encode())
+	plain := State{MembershipPin: &g.membership, FeedPin: &b}
+	held, aside := plain, plain
+	held.Intents, aside.Refused = map[string]string{id: encoded}, []string{encoded}
+	outcome := func(o string) map[string]string { return map[string]string{id: o} }
+	served := func(entries []vault.FeedEntry, answer string) Served {
+		s := withSeen(g.honest(entries), g.recB.served())
+		if answer != "" {
+			s.Cancel = map[string]string{id: answer}
+		}
+		return s
+	}
+	at := g.headOf(withTheirs)
+	g.add(Scenario{Name: "place/another-was-first", Spec: "a write whose place another took is dead without any answer; nothing is recorded", Stored: held,
+		Steps: []Step{
+			{Action: ActionOpen, Served: served(withTheirs, ""), Want: g.shows(plain, at).with(func(w *Want) { w.Intents, w.Appends = outcome(IntentDead), 1 })},
+			// It can't come later: at no other place, and at its own only in a feed the pins refuse.
+			{Action: ActionOpen, Served: g.carried(join(withTheirs, []vault.FeedEntry{mine})), Want: Want{Code: Refused, Recorded: &at}},
+			{Action: ActionOpen, Served: g.carried(saved), Want: Want{Code: Forked, Recorded: &at}},
+			{Action: ActionOpen, Served: g.carried(join(withTheirs, []vault.FeedEntry{next})), Want: g.shows(plain, g.headOf(join(withTheirs, []vault.FeedEntry{next}))).with(func(w *Want) { w.Appends = 1 })},
+		}})
+	g.add(Scenario{Name: "place/old-form-after-the-new", Spec: "once an entry named its place, each must", Stored: plain,
+		Steps: g.open(served(join(withTheirs, []vault.FeedEntry{old}), ""), refusal(Refused, &b))})
+	g.add(Scenario{Name: "place/no-answer", Spec: "no answer at an unmoved head keeps the intent", Stored: held,
+		Steps: g.open(served(base, ""), g.shows(held, b).with(func(w *Want) { w.Intents, w.Held = outcome(IntentKeep), true }))})
+	g.add(Scenario{Name: "place/saved", Spec: "the feed holds H: published, whatever the answer", Stored: held,
+		Steps: g.open(served(saved, vaultclient.CancelCancelled), g.shows(plain, h).with(func(w *Want) { w.Intents, w.Appends = outcome(IntentPublished), 1 }))})
+	refusedAtB := g.shows(aside, b).with(func(w *Want) { w.Intents = outcome(IntentDead) })
+	g.add(Scenario{Name: "place/there-after-all", Spec: "cancelled at an unmoved head and saved all the same: shown, and said", Stored: held,
+		Steps: []Step{
+			{Action: ActionOpen, Served: served(base, vaultclient.CancelCancelled), Want: refusedAtB},
+			{Action: ActionOpen, Served: g.carried(saved), Want: g.shows(plain, h).with(func(w *Want) { w.Late, w.Appends = item, 1 })},
+			{Action: ActionOpen, Served: g.carried(saved), Want: g.shows(plain, h)},
+		}})
+	g.add(Scenario{Name: "place/refused-and-gone-on", Spec: "cancelled at an unmoved head, then another write took the place", Stored: held,
+		Steps: []Step{
+			{Action: ActionOpen, Served: served(base, vaultclient.CancelExpired), Want: refusedAtB},
+			{Action: ActionOpen, Served: g.carried(withTheirs), Want: g.shows(plain, at).with(func(w *Want) { w.Appends = 1 })},
+		}})
 	return nil
 }
 

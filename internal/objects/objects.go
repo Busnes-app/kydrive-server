@@ -17,8 +17,9 @@ import (
 // Store holds objects by name. A name is one path element that does not start with a dot;
 // callers choose names (blob IDs) and validate them.
 type Store interface {
-	// Create starts a new object. Nothing is visible under any name until Publish.
-	Create(ctx context.Context) (Draft, error)
+	// Create starts a new object. Nothing is visible under name until Publish. ctx ends every
+	// write of the draft, Publish included.
+	Create(ctx context.Context, name string) (Draft, error)
 	// Open reads a published object; a missing one is fs.ErrNotExist.
 	Open(ctx context.Context, name string) (Object, error)
 	// Remove deletes names; a missing name is already gone.
@@ -31,9 +32,9 @@ type Store interface {
 // Draft is an object being written.
 type Draft interface {
 	io.Writer
-	// Publish makes the written bytes durable and visible as name, replacing any object of
-	// that name. After an error nothing new is visible.
-	Publish(name string) error
+	// Publish makes the written bytes durable and visible under the draft's name, replacing any
+	// object of that name. After an error nothing new is visible.
+	Publish() error
 	// Discard drops the draft; it is safe after Publish.
 	Discard() error
 }
@@ -67,7 +68,11 @@ func (d dir) path(name string) (string, error) {
 	return filepath.Join(string(d), name), nil
 }
 
-func (d dir) Create(context.Context) (Draft, error) {
+func (d dir) Create(_ context.Context, name string) (Draft, error) {
+	path, err := d.path(name)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(string(d), 0700); err != nil {
 		return nil, err
 	}
@@ -75,30 +80,28 @@ func (d dir) Create(context.Context) (Draft, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &draft{File: f, dir: d}, nil
+	return &draft{File: f, dir: d, path: path}, nil
 }
 
 type draft struct {
 	*os.File
 	dir    dir
+	path   string
 	closed bool
 }
 
-func (w *draft) Publish(name string) error {
-	path, err := w.dir.path(name)
-	if err == nil {
-		err = w.Sync()
-	}
+func (w *draft) Publish() error {
+	err := w.Sync()
 	if err == nil {
 		w.closed = true
 		err = w.Close()
 	}
 	if err == nil {
-		err = os.Rename(w.Name(), path)
+		err = os.Rename(w.Name(), w.path)
 	}
 	if err == nil {
 		if err = syncDir(string(w.dir)); err != nil {
-			os.Remove(path)
+			os.Remove(w.path)
 		}
 	}
 	if err != nil {

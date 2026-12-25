@@ -32,6 +32,19 @@ var ErrPasswordChangeRequired = errors.New("password change required")
 
 var ErrExportOnly = errors.New("export-only session")
 
+// exportRoutes are the only requests an export-only session is accepted for: the export itself, and
+// what the page needs to open the person's encrypted files for reading (its key, the list of
+// workspaces, and the link of this browser, which then reads what drive.WithExportReads admits).
+var exportRoutes = map[string]bool{
+	"GET /api/auth/me":                   true,
+	"POST /api/auth/logout":              true,
+	"GET /api/export":                    true,
+	"GET /api/export/workspaces":         true,
+	"GET /api/vault/config":              true,
+	"POST /api/auth/sso/keyring-binding": true,
+	"POST /api/devices/approve":          true,
+}
+
 // SignedOut reports whether an Authenticate error means the request has no valid session: no
 // cookie, no such session, or one that expired or was refused. Any other error that is not
 // Restricted must never read as signed out: the store failing to answer, or a session kept while
@@ -224,7 +237,7 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 		return store.Authenticated{}, store.ErrNotFound
 	}
 
-	if sess.ExportOnly && !((r.Method == http.MethodGet && (r.URL.Path == "/api/export" || r.URL.Path == "/api/auth/me")) || (r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout")) {
+	if sess.ExportOnly && !exportRoutes[r.Method+" "+r.URL.Path] {
 		return store.Authenticated{}, ErrExportOnly
 	}
 
