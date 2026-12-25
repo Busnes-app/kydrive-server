@@ -661,15 +661,14 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 		arg  any
 		goes func(*orgs) error
 		over bool // unlinked, and told so for long enough, before the org is deleted
-		stay bool // in a deleted org the whole step is refused, as it can't log it, and the rows stay
 	}{
-		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, false, false},
-		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, false, false},
-		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, false, false},
-		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, true, false},
-		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, true, false},
-		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, false, true},
-		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, false, true},
+		"idle for 15 days":            {`last_used=?`, ago(15).Unix(), prune, false},
+		"at its 30-day end":           {`created=?`, ago(31).UTC().Format(time.RFC3339Nano), prune, false},
+		"at the end its row names":    {`hard_expires_at=?`, ago(1).Unix(), prune, false},
+		"unlinked 31 days ago":        {`revoked_at=?`, ago(31).Unix(), prune, true},
+		"disabled more than a year":   {`wipe=3,revoked_at=?`, ago(366).Unix(), prune, true},
+		"told to sign in again":       {`last_used=?`, start.Unix(), signInAgain, false},
+		"idle, then to sign in again": {`last_used=?`, ago(15).Unix(), signInAgain, false},
 	} {
 		for _, gone := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, org gone %v", name, gone), func(t *testing.T) {
@@ -693,8 +692,7 @@ func TestDeletedOrgPhoneOutlivesItsRow(t *testing.T) {
 				if n := o.count(t, `SELECT COUNT(*) FROM drive_devices`); n != 2 {
 					t.Fatalf("the purge did not wait: %d devices", n)
 				}
-				stays := gone && c.stay
-				if err := c.goes(o); (err != nil) != stays {
+				if err := c.goes(o); err != nil {
 					t.Fatal(err)
 				}
 				want := 2
