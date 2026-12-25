@@ -1323,7 +1323,7 @@ export class VaultSession {
     const pins = this.pins(), founder = founderOf(records[0]);
     const owner = pins.vaults[vault] ?? founder;
     if (owner.user !== founder.user || owner.fingerprint !== founder.fingerprint) throw new PinChanged('This workspace\'s encrypted history no longer starts from the key this browser saw first. Someone may have replaced it. Do not add files here; tell your administrator.', 'vault', vault);
-    const { keys, recovery, lost: keysLost } = lost ? { ...lost, lost: [] } : await this.readKeys(records, held);
+    const { keys, recovery, chains, lost: keysLost } = lost ? { ...lost, chains: { ...lost.recovery, ...lost.chains }, lost: [] } : await this.readKeys(records, held);
     // Pin: the WebAssembly refuses a history without the head this browser saw last, whatever
     // a restored or dishonest witness signs (docs/superpowers/specs/2026-12-06-vault-witness-rollback.md).
     const pinned = () => { const pin = this.headPin(vault); return { Pin: pin, FirstOpen: pin === null }; };
@@ -1354,15 +1354,17 @@ export class VaultSession {
       // A vault whose replay failed is not left open.
       if (await this.giveBack(vault, head).catch(e => { this.close(); throw e; })) {
         this.pending.membership = false;
-        await this.giveKeys(vault, Object.keys(keys), keys, recovery);
+        await this.giveKeys(vault, Object.keys(keys), keys, chains);
         return state;
       }
       if (!retried) return this.openHistory(vault, true);
       this.close();
       throw new VaultRefused(MEMBERS_OLDER);
     }
-    if (records.length > (held?.records.length ?? 0)) await this.held.put(this.user, vault, { records, keys, recovery }).catch(() => {});
-    if (keysLost.length) await this.giveKeys(vault, keysLost, keys, recovery);
+    // A key can be replaced, and its chain grow, without a new record.
+    const moved = Object.keys(chains).some(user => chains[user].length !== held?.chains?.[user]?.length);
+    if (moved || records.length > (held?.records.length ?? 0)) await this.held.put(this.user, vault, { records, keys, recovery, chains }).catch(() => {});
+    if (keysLost.length) await this.giveKeys(vault, keysLost, keys, chains);
     return state;
   }
 
@@ -1383,9 +1385,10 @@ export class VaultSession {
 
   // readKeys reads the public key of everyone the records ever named, with the recovery chains that
   // prove a replaced key. A restored server may have lost either: then they come from held, and lost
-  // names whose they are.
-  private async readKeys(records: VaultRecord[], held?: History<VaultRecord, Key> | null): Promise<{ keys: Record<string, Key>; recovery: Record<string, unknown[]>; lost: string[] }> {
-    const keys: Record<string, Key> = {}, recovery: Record<string, unknown[]> = {}, lost: string[] = [];
+  // names whose they are. chains are everybody's from their first record, for giveKeys: a restored
+  // server may hold a key from before the one that the records name.
+  private async readKeys(records: VaultRecord[], held?: History<VaultRecord, Key> | null): Promise<{ keys: Record<string, Key>; recovery: Record<string, unknown[]>; chains: Record<string, unknown[]>; lost: string[] }> {
+    const keys: Record<string, Key> = {}, recovery: Record<string, unknown[]> = {}, chains: Record<string, unknown[]> = {}, lost: string[] = [];
     for (const user of new Set(records.flatMap(r => r.state.members.map(m => m.user)))) {
       const kept = held?.keys[user], pinned = records.flatMap(r => r.state.members.filter(m => m.user === user).map(m => m.fingerprint));
       const r = await this.request('GET', `/api/vault-keys/${encodeURIComponent(user)}`);
@@ -1394,27 +1397,47 @@ export class VaultSession {
       if (ok) {
         k = await response(r);
         if (!isKey(k)) throw invalid();
-        const current = await fingerprint(k), newest = pinned[pinned.length - 1];
+        const current = await fingerprint(k);
         // A member whose key was replaced is pinned in older records by an earlier key: their
         // public recovery chain, from the first key the log pins, proves the replacement.
         if (pinned.some(fp => fp !== current)) {
           chain = await this.recoveryChain(user, pinned[0]).catch(e => { if (kept && e instanceof HttpError && e.status === 404) return []; throw e; });
           const proved = await Promise.all(chain.map(c => record(c) && isKey(c.key) ? fingerprint(c.key) : ''));
-          ok = !kept || newest === current && proved.length > 0 || proved.includes(newest);
+          ok = !kept || pinned.every(fp => proved.includes(fp));
+        }
+        if (ok && !this.config.read_only) {
+          let all: unknown[] | undefined;
+          for (const c of [chain, held?.chains?.[user]]) {
+            const first = c?.[0], last = c?.[c.length - 1];
+            if (record(first) && first.sequence === 1 && record(last) && isKey(last.key) && await fingerprint(last.key) === current) { all = c; break; }
+          }
+          all ??= await this.firstRecords(user);
+          if (all.length) chains[user] = all;
         }
       }
-      if (!ok) { k = kept; chain = held!.recovery[user]; lost.push(user); }
+      if (!ok) {
+        k = kept; chain = held!.recovery[user]; lost.push(user);
+        const all = held!.chains?.[user] ?? chain;
+        if (all) chains[user] = all;
+      }
       if (!isKey(k)) throw invalid();
       keys[user] = k;
       if (chain) recovery[user] = chain;
     }
-    return { keys, recovery, lost };
+    return { keys, recovery, chains, lost };
+  }
+
+  // firstRecords are the public recovery records of user from the first on, for giveKeys. None is no
+  // failure, and a chain of more than a page is too long to give.
+  private async firstRecords(user: string): Promise<unknown[]> {
+    const v = await this.api('GET', `/api/vault-recovery/${encodeURIComponent(user)}/records?after=0`).catch(e => { if (e instanceof DeviceWiped) throw e; return null; });
+    return record(v) && Array.isArray(v.records) && v.more !== true ? v.records : [];
   }
 
   // giveKeys gives a restored server back the public keys it lost, with their chains. It takes only
   // those of accounts that are gone: everybody else's own device enrolls theirs again. The vault opens
   // here either way.
-  private async giveKeys(vault: string, users: string[], keys: Record<string, Key>, recovery: Record<string, unknown[]>) {
+  private async giveKeys(vault: string, users: string[], keys: Record<string, Key>, chains: Record<string, unknown[]>) {
     if (this.config.read_only) return;
     let batch: unknown[] = [], size = 0;
     const send = async () => {
@@ -1422,7 +1445,8 @@ export class VaultSession {
       batch = []; size = 0;
     };
     for (const user of users) {
-      const one = { user, key: keys[user], ...(recovery[user]?.length ? { chain: recovery[user] } : {}) }, length = JSON.stringify(one).length;
+      const one = { user, key: keys[user], ...(chains[user]?.length ? { chain: chains[user] } : {}) }, length = JSON.stringify(one).length;
+      if (length > GIVEN_BYTES) continue; // the server takes none so long; the others still count
       if (batch.length === GIVEN_KEYS || size + length > GIVEN_BYTES) await send();
       batch.push(one); size += length;
     }

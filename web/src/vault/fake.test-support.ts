@@ -1,6 +1,7 @@
 // A stand-in for the vault WebAssembly and the server's vault routes, for the vault tests.
 // "Sealing" XORs bytes and reverses names, so a plaintext leak shows up in a request.
 import { clockError, fromBase64, toBase64 } from './bridge';
+import { fingerprint } from './client';
 import type { Bridge, Transport } from './bridge';
 
 export const SECRET_KEY = 'SECRET-KEY-MATERIAL';
@@ -63,7 +64,7 @@ export class FakeVault {
   private foreign = new Map<string, string>();
   private identity = false; // a kept key is open (keepKey)
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
-  recoveryChains = new Map<string, { sequence: number; key: string }[]>();
+  recoveryChains = new Map<string, { sequence: number; key: { recipient: string; signing: string } }[]>();
   histories: { action: string; recovery: unknown; keys?: unknown; pin?: unknown }[] = [];
   // conflicts answers that many tree changes and completions 409, as a server whose head moved.
   conflicts = 0;
@@ -84,7 +85,7 @@ export class FakeVault {
   restored = new Set<string>();
   replays: unknown[] = [];
   // givenKeys are the bodies of POST /api/vaults/{id}/keys; those of the people who are gone are kept.
-  givenKeys: { keys: { user: string; key: { recipient: string; signing: string }; chain?: { sequence: number; key: string }[] }[] }[] = [];
+  givenKeys: { keys: { user: string; key: { recipient: string; signing: string }; chain?: { sequence: number; key: { recipient: string; signing: string } }[] }[] }[] = [];
   // given: the sequences of the records a replay gave back, by vault.
   given = new Map<string, number[]>();
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
@@ -624,7 +625,9 @@ export class FakeVault {
     if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
     if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
       const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
-      const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));
+      if (q.get('after') === '0') return chain.length ? json({ records: chain, more: false }) : json({ error: 'Not found' }, 404);
+      const prints = await Promise.all(chain.map(r => fingerprint(r.key)));
+      const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : prints.indexOf(q.get('key') ?? '');
       if (from < 0 && this.gone.includes(decodeURIComponent(m[1]))) return json({ error: 'Not found' }, 404); // as the server says it always
       const page = from < 0 ? [] : chain.slice(from, from + 1); // one record a page, to exercise paging
       return json({ records: page, more: from >= 0 && from + 1 < chain.length });

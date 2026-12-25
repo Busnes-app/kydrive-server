@@ -372,6 +372,23 @@ func TestGivenKeysOfTheGone(t *testing.T) {
 	}
 }
 
+// The same on a server with one organization, for an account an administrator deleted.
+func TestGivenKeysOfADeletedAccount(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	keys, key := "/api/vaults/"+v.head.Vault+"/keys", "/api/vault-keys/usr_upmgr"
+	body := v.call(v.ed, "GET", key, nil, 200).Body.Bytes()
+	give := []byte(`{"keys":[{"user":"usr_upmgr","key":` + string(body) + `}]}`)
+	execSQL(t, v, `DELETE FROM drive_vault_user_keys WHERE user_id='usr_upmgr'`)
+	v.call(v.ed, "POST", keys, give, 204)
+	v.call(v.ed, "GET", key, nil, 404)
+	if err := v.st.Users().DeleteUser(t.Context(), "usr_upmgr"); err != nil {
+		t.Fatal(err)
+	}
+	v.call(v.ed, "POST", keys, give, 204)
+	v.call(v.ed, "GET", key, nil, 200)
+}
+
 // A manager deletes the folder and takes it back; meanwhile it opens for nobody.
 // The 30 days in which an uploaded file can be placed don't count while nobody can: the folder is
 // deleted, or waits for a new key.

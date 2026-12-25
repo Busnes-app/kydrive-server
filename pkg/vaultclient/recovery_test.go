@@ -128,7 +128,11 @@ func TestEraScopedRecoveryChain(t *testing.T) {
 	forged := must(ReplaceIdentity(chain[3], attacker, stolen)).Record
 	tampered := chain[4]
 	tampered.Key = vault.Key(stolen.PublicKey())
+	// Its hash covers an authority of any length, but nobody made one of this.
+	bare := chain[1]
+	bare.Authority = nil
 	for name, read := range map[string][]RecoveryRecord{
+		"a start without an authority":   {bare},
 		"a record after the pin omitted": {chain[1], chain[2], chain[4], chain[5]},
 		"the last replacement omitted":   {chain[1], chain[2], chain[3], chain[5]},
 		"a forged replacement":           {chain[1], chain[2], chain[3], forged},
