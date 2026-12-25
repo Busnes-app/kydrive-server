@@ -232,7 +232,7 @@ const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRec
 // KeyChange refuses a write to a folder that somebody left until a manager's browser made a new key,
 // or an upload that was sealed for the old one.
 export const KEY_CHANGE = 'Changes wait until a manager opens this folder.';
-export const UNMANAGED = 'Nobody manages this folder any more, so nothing can be added.';
+export const UNMANAGED = 'Nobody can manage this folder right now, so nothing can be added.';
 export class KeyChange extends Error { constructor() { super(KEY_CHANGE); } }
 const KEY_PAUSE = 15_000;
 const isKeyChange = async (r: Response) => { if (r.status !== 409) return false; const v: unknown = await r.clone().json().catch(() => null); return record(v) && v.code === 'key_change'; };
