@@ -315,6 +315,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if n := r.count(`SELECT COUNT(*) FROM drive_shares WHERE id='to-ann' AND role='editor'`); n != 1 || !strings.Contains(out, "shared as at the time of the backup again") || !strings.Contains(out, "tell the owners to check their shares") {
 		t.Errorf("%d shares, want 1, and a reminder in:\n%s", n, out)
 	}
+	// The files saved since the backup have no row now: they stay until the operator releases them.
+	if _, held, err := drive.FilesHeld(t.Context(), r.db); err != nil || !held {
+		t.Fatalf("the clean-up is held: %v, %v", held, err)
+	}
 	// Again for the same restore: a retry, before a server runs.
 	if out, err = r.run(confirmed("20261223-010203F")); err != nil || !strings.Contains(out, "Already done for 20261223-010203F") {
 		t.Fatalf("again: %v\n%s", err, out)
@@ -795,6 +799,54 @@ func TestFenceRefuses(t *testing.T) {
 			t.Fatalf("%v after %d\n%s", err, tries, out)
 		}
 	})
+}
+
+// Released is released: the same fence can't hold the clean-up again, another restore does.
+func TestReleaseFileCleanUp(t *testing.T) {
+	r := newRestored(t)
+	if out, err := r.run(confirmed("one")); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	release := func(restore string) (string, error) {
+		r.db.Close()
+		defer func() { r.db = testdb.Open(t, r.cfg.Database) }()
+		st, err := store.Open(t.Context(), r.cfg.Database, testdb.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		var out strings.Builder
+		err = releaseFilesOn(t.Context(), st, restore, "all of it is back", &out)
+		return out.String(), err
+	}
+	held := func() bool {
+		_, held, err := drive.FilesHeld(t.Context(), r.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return held
+	}
+	if out, err := release("two"); err == nil || out != "" || !held() {
+		t.Fatalf("released by another label: %v %q", err, out)
+	}
+	if out, err := release("one"); err != nil || !strings.HasPrefix(out, "Released.") || held() {
+		t.Fatalf("%v %q", err, out)
+	}
+	if n := r.count(`SELECT COUNT(*) FROM drive_events WHERE action='platform.files_released' AND user_id='system:operator-cli' AND resource LIKE '%all of it is back%one%'`); n != 1 {
+		t.Error("not in the platform log")
+	}
+	if out, err := r.run(confirmed("one")); !errors.Is(err, drive.ErrFenceUsed) || held() {
+		t.Fatalf("again: %v %q", err, out)
+	}
+	if out, err := r.run(confirmed("two")); err != nil || !held() {
+		t.Fatalf("another restore: %v %q", err, out)
+	}
+	for _, args := range [][]string{{}, {"now"}, {"-restore-id", "one"}, {"-reason", "x"}, {"-restore-id", " ", "-reason", "x"}, {"-restore-id", "one", "-reason", "x", "more"}} {
+		var out strings.Builder
+		if err := releaseFiles(t.Context(), args, &out, &out); err == nil || !strings.Contains(err.Error(), "-restore-id and -reason") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
 }
 
 func TestFenceArguments(t *testing.T) {

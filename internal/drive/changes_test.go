@@ -386,6 +386,7 @@ var noChange = map[string]string{
 	"UnlinkDevice":               "device credential bookkeeping",
 	"Unshare":                    "shares only add access inside a readable workspace (Decision 1)",
 	"SweepOrphans":               "unreferenced blobs only",
+	"ReleaseFiles":               "an operator setting",
 	"Upload":                     "read",
 	"Versions":                   "read",
 	"Workspaces":                 "read",

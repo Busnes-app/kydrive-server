@@ -260,6 +260,24 @@ and member lists from the time of the backup.
    Accounts of people for whom KyDrive is turned off are not in the number, except those that the backup
    has as disabled: that KyDrive is off doesn't say whether they still are.
 
+7. **Release the clean-up of files.** What was saved after the backup is still in storage, but the
+   database doesn't name it any more. Usually a server deletes such files within an hour. After step 3
+   it doesn't, and logs `ALERT restore: the clean-up of files … is held since a restore` once an hour
+   instead. `missing-files` counts them for each organization (`not in the database`), and `newest`
+   says until when they were saved. When nobody needs them any more, let the server delete them:
+
+   ```sh
+   /app/kydrive-server release-file-clean-up -restore-id <the same label as in step 3> \
+     -reason "<why they are not needed>"
+   ```
+
+   It can run beside the servers, and the platform log keeps the reason. Until then:
+
+   - No other leftover is deleted either, such as what a broken upload left behind. The bucket grows a little.
+   - An erased person's files are deleted as always, but the erasure isn't counted as complete: it waits for
+     the first clean-up after the release.
+   - A server from an older release doesn't know this rule and deletes them. Start none on this database.
+
 If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
 number above this computer's clock (the clock was ahead before the restore). It has refused one more
 report, and the number it holds is now recorded. Stop every KyDrive server, run
@@ -380,7 +398,8 @@ printed. If some could not be checked, the reason is on standard error and the e
 run it again.
 
 `not in the database` are files that no row names. After a restore they are what was saved after the backup;
-`newest` says until when. The server's hourly clean-up deletes such files. A hosted bucket keeps what it
+`newest` says until when. The server's hourly clean-up deletes such files, on a hosted
+database only after `release-file-clean-up` (step 7 above). A hosted bucket keeps what it
 deletes until the lifecycle rule for noncurrent versions removes it; a data directory doesn't, so copy `blobs/` before you
 start a server on a restored database if you still need them. Without a restore a few such files are
 normal. One that may belong to a save that is still running is `too new to say`.

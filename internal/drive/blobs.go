@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -230,8 +231,13 @@ func OrphanGrace() time.Duration { return WriteFence() }
 
 // SweepOrphans removes staging files left by a crash and blobs no version names. Only files
 // older than grace are touched, so an upload between its rename and its commit is safe; only
-// names WriteBlob creates are considered.
+// names WriteBlob creates are considered. It is ErrFilesHeld after a restore, until ReleaseFiles.
 func (s *Store) SweepOrphans(ctx context.Context, st objects.Store, grace time.Duration) (int, error) {
+	if restore, held, err := FilesHeld(ctx, s.db); err != nil {
+		return 0, err
+	} else if held {
+		return 0, fmt.Errorf("%w (%s)", ErrFilesHeld, restore)
+	}
 	removed := 0
 	err := objects.Each(ctx, st, func(st objects.Store) error {
 		n, err := s.sweepOrphans(ctx, st, grace)

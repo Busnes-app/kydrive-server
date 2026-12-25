@@ -320,7 +320,7 @@ Own drive schema and domain operations over the application's database and blob 
   of a restore; another history is reported apart. A restore's label holds until a server starts: `FenceStands` looks for the
   mark the fence left, and every `store.Open` deletes it first (`ForgetFenceMark`); only `store.OpenAlone` keeps it. `CheckRestored`
   refuses what opening would refuse, before the schema changes. Devices are kept by `FenceDevices` (`ended_devices.go`), which dates only live links anew, so a row goes a year after its link ended however often the database is restored; what
-  depends on the account waits for `unread_accounts.go`. The reset itself is `store.FenceRestored`. A table that
+  depends on the account waits for `unread_accounts.go`. It also holds `SweepOrphans` (`held_files.go`, `ErrFilesHeld`), for which everything saved after the backup is a leftover: only `ReleaseFiles`, by the label of that restore, lets it delete again, and while it is held no erasure is dated (`RecordOrphanSweep`). The reset itself is `store.FenceRestored`. A table that
   holds a grant belongs in `store.resetRestored` and, for the report, in `restoredTables`.
 - Schema 54 (`vault_intents.go`, rollback spec 2026-12-17 §4.4): `drive_vault_intents(org_id,
   vault_id, intent_id, user_id, state committed|cancelled, head_log/head_sequence/head_hash, intent_ms)`,
