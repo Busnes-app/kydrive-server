@@ -6,4 +6,5 @@ Changed
   when the workspace is opened again in the same browser. If the folder is gone or the person may not
   write there any more, the page says so and offers another folder or to discard the file. After 30
   days the server deletes a file that is in no folder, and the page says that too. Signing out
-  forgets the place.
+  forgets the place. If the page closed before all of the file was sent, it names the file and asks to
+  choose it again.
