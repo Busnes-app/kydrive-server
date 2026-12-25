@@ -62,8 +62,12 @@ func TestUnplacedFilesAreCleanedUp(t *testing.T) {
 	}
 	v.create(vault.FileItem, placed, "", "placed", 204)
 	at = at.Add(2 * day)
+	// The browser that uploaded it asks for its version before it says that the file is gone.
+	version := "/api/vaults/" + v.head.Vault + "/files/" + lost + "/versions/1"
+	v.call(v.mgrA, "GET", version, nil, 200)
 	sweep(1)
 	sweep(0)
+	v.call(v.mgrA, "GET", version, nil, 404)
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, lost); n != 0 {
 		t.Fatal("the lost file stays")
 	}

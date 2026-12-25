@@ -141,12 +141,23 @@ export async function makeFolders(workspace: string, parent: string, dirs: strin
   return ids;
 }
 
-// numbered is name with " (n)" before its extension, as the server numbers guest uploads.
-export function numbered(name: string, n: number): string {
-  const dot = name.lastIndexOf('.');
-  const ext = dot > 0 ? name.slice(dot) : '';
-  return `${name.slice(0, name.length - ext.length)} (${n})${ext}`;
+// NAME_MAX is the longest name the drive takes, in bytes of UTF-8. fitName shortens name before its
+// extension until it and end, put in between, fit.
+const NAME_MAX = 255;
+export function fitName(name: string, end = ''): string {
+  const size = (s: string) => new TextEncoder().encode(s).length, dot = name.lastIndexOf('.');
+  const ext = dot > 0 && size(name.slice(dot)) < NAME_MAX / 2 ? name.slice(dot) : '';
+  let base = name.slice(0, name.length - ext.length);
+  if (size(base + end + ext) > NAME_MAX) {
+    const letters = Array.from(base);
+    for (let over = size(base + end + ext) - NAME_MAX; over > 0;) over -= size(letters.pop()!);
+    base = letters.join('');
+  }
+  return base + end + ext;
 }
+
+// numbered is name with " (n)" before its extension, as the server numbers guest uploads.
+export function numbered(name: string, n: number): string { return fitName(name, ` (${n})`); }
 
 // freeName is the first numbered form of name that no name in taken uses.
 export function freeName(name: string, taken: Set<string>): string {

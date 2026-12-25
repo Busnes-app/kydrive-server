@@ -27,6 +27,9 @@ export function mark(): string {
   } catch { return ''; }
 }
 
+// isMark is false once a sign-out, in any tab, ended the session with this mark.
+export const isMark = (mine: string): boolean => mine !== '' && current() === mine;
+
 function database(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const open = indexedDB.open(DB, 1);

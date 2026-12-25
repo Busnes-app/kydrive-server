@@ -499,6 +499,67 @@ test('a reload while an upload is still saving asks first', async ({ browser }, 
   await context.close();
 });
 
+test('a page closed between saving a file and placing it: the next opening puts it into its folder', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab = await unlockedTab(context);
+  let reached, drop;
+  const placing = new Promise(r => { reached = r; }), dropped = new Promise(r => { drop = r; });
+  await tab.route(ITEM, async route => { reached(); await dropped; await route.abort(); });
+  const name = `closed-${randomBytes(3).toString('hex')}.bin`, content = randomBytes(1000);
+  await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: content });
+  await placing;
+  const notes = t => t.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('kydrive-vault-upload:')));
+  const [[, sealed], ...more] = await notes(tab);
+  expect(more).toEqual([]);
+  expect(Buffer.from(sealed, 'base64').toString('latin1')).not.toContain(name);
+  const cdp = await context.newCDPSession(tab); // as in the test of two tabs
+  await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
+  drop();
+  await tab.close();
+  const next = await unlockedTab(context);
+  await expect(next.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  expect(await notes(next)).toEqual([]);
+  const [download] = await Promise.all([next.waitForEvent('download'), next.getByRole('button', { name, exact: true }).click()]);
+  expect(Buffer.compare(await readFile(await download.path()), content)).toBe(0);
+  await context.close();
+});
+
+test('a page closed while a file was being sent: the next opening asks for the file', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab = await unlockedTab(context);
+  let reached;
+  const sending = new Promise(r => { reached = r; });
+  await tab.route('**/api/vault-uploads/*', route => route.request().method() === 'PUT' ? reached() : route.fallback()); // never answered
+  const name = `unsent-${randomBytes(3).toString('hex')}.bin`, content = randomBytes(1000), pick = { name, mimeType: 'application/octet-stream', buffer: content };
+  await tab.getByLabel('Choose files to upload').setInputFiles(pick);
+  await sending;
+  await tab.close();
+  const next = await unlockedTab(context), asks = next.getByRole('status').filter({ hasText: `Please choose ${name} again.` });
+  await expect(asks).toBeVisible({ timeout: 20000 });
+  await expect(next.getByRole('button', { name, exact: true })).toHaveCount(0);
+  await asks.screenshot({ path: info.outputPath('choose-again.png') });
+  await next.getByRole('button', { name: `Choose ${name} again` }).click();
+  await next.getByLabel('Choose the file again').setInputFiles(pick);
+  await expect(next.getByRole('button', { name, exact: true })).toHaveCount(1, { timeout: 20000 });
+  await expect(asks).toHaveCount(0);
+  const [download] = await Promise.all([next.waitForEvent('download'), next.getByRole('button', { name, exact: true }).click()]);
+  expect(Buffer.compare(await readFile(await download.path()), content)).toBe(0);
+  await next.reload();
+  await next.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await next.getByRole('button', { name: 'Unlock' }).click();
+  await expect(next.getByRole('button', { name, exact: true })).toHaveCount(1, { timeout: 20000 });
+  await expect(asks).toHaveCount(0);
+  await context.close();
+});
+
 test('a connection lost while a file is being saved does not save it twice', async ({ browser }, info) => {
   test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
   test.setTimeout(180000);

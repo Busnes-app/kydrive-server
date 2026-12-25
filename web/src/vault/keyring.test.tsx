@@ -386,12 +386,14 @@ describe('hosted EncryptedDrive', () => {
 
   it('forgets the cached key when the session is gone (back-channel logout) and at sign-out', async () => {
     mem.kek = await hostedKek();
+    localStorage.setItem('kydrive-vault-upload:u1:v:x', 'y');
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => Response.json(
       String(input) === '/api/settings?sso_route=1' ? { sso_required: true, sso_enabled: true, keyring_issuer: ISSUER } : { authenticated: false },
     )));
     const { App } = await import('../App');
     render(<App />);
     await waitFor(() => expect(mem.kek).toBeUndefined());
+    expect(localStorage.getItem('kydrive-vault-upload:u1:v:x')).toBeNull(); // where an unfinished upload belongs
   });
 
   it('keeps the cached key, the keyring scope and the session when the server cannot check it, and offers a retry', async () => {

@@ -24,7 +24,7 @@ import './ky-ui/appearance.css';
 import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
-import { lockVaultSession } from './vault/client';
+import { dropUploads, lockVaultSession } from './vault/client';
 import { finishForgetting } from './vault/stored';
 import { clearKeyring, keyringScope, setKeyringScope } from './vault/keyring';
 import { forgetDone } from './vault/export';
@@ -104,7 +104,9 @@ export const App: React.FC = () => {
         if (typeof a.version === 'string') setVersion(a.version);
         await loadSettings();
       } else if (isRecord(a) && a.authenticated === false) {
-        // A session that ended elsewhere (back-channel logout) takes the cached key with it.
+        // A session that ended elsewhere (back-channel logout) takes the cached key with it, and what
+        // this browser noted of unfinished uploads.
+        dropUploads();
         const open = await loadSettings(true);
         if (typeof open?.keyring_issuer === 'string') await clearKeyring();
       }
