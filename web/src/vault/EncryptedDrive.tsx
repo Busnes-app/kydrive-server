@@ -634,7 +634,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const againInput = useRef<HTMLInputElement>(null);
   const forget = (u: Unplaced) => { session?.forgetUpload(u); setUnplaced(us => us.filter(x => x !== u)); };
   const discardUpload = async (u: Unplaced) => {
-    if (u.gone || await confirm({ title: `Discard ${u.name}?`, body: canEdit ? 'It goes to the trash, where you can restore it.' : 'It is in no folder, so nobody can open it. This browser then forgets it.', confirm: 'Discard', danger: true }))
+    if (u.gone || await asked({ title: `Discard ${u.name}?`, body: canEdit ? 'It goes to the trash, where you can restore it.' : 'It is in no folder, so nobody can open it. This browser then forgets it.', confirm: 'Discard', danger: true }))
       void act(async s => { await s.discardUpload(u); setUnplaced(us => us.filter(x => x !== u)); });
   };
 
