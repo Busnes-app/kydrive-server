@@ -391,10 +391,12 @@ describe('people folders: the client', () => {
     fake.folders.get(T)!.left.push('cleo');
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     away = false;
+    const asks = () => posts('/people-folders', 'GET').length, before = asks();
     let error: unknown = null;
     const up = s.upload(T, '', new File(['two'], 'two.txt'), 'two.txt', () => {}, undefined, undefined, async work => { if (away) throw new VaultChanged(); await work(); }).catch(e => { error = e; });
     const on = async (n: number) => { for (let i = 0; i < n && !error; i++) { await vi.advanceTimersByTimeAsync(5_000); await new Promise(r => setImmediate(r)); } };
-    await on(10);
+    while (!error && asks() === before) await on(1); // it waits once it looks if the folder has its new key
+    await on(3);
     expect(error).toBeNull();
     end();
     await on(Infinity); // the test's own limit ends it
