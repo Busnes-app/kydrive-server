@@ -99,13 +99,12 @@ func insertVaultFeedRow(ctx context.Context, tx *sql.Tx, org, id, kind, body str
 	return err
 }
 
-// purgeVaultSubtree purges item and everything under it, in a fixed number of statements, and
+// purgeVaultSubtree purges item, in the tree or not, and everything under it, in a fixed number of statements, and
 // returns the blobs to remove after commit: the versions, and checkpoints, which are blobs of
 // their own.
 func purgeVaultSubtree(ctx context.Context, tx *sql.Tx, org, id, item string) ([]string, error) {
 	const sub = `(WITH RECURSIVE sub(id) AS (
- SELECT file_id FROM drive_vault_file_states WHERE org_id=?1 AND vault_id=?2 AND file_id=?3
- UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
+ SELECT CAST(?3 AS TEXT) UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
 SELECT id FROM sub)`
 	blobs, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id IN `+sub+` UNION ALL
 SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
@@ -218,6 +217,12 @@ func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement s
 		// create places it, live, as any unplaced file. A purged one stays purged.
 		if found && (item.kind != "" || item.state == vaultPurged) {
 			return nil, vault.ErrConflict
+		}
+		if gone, err := cleanedUp(ctx, tx, org, id, d.File); err != nil || gone {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_unplaced WHERE org_id=? AND vault_id=? AND file_id=?`, org, id, d.File); err != nil {
+			return nil, err
 		}
 		// Versions uploaded before placement make the ID a file's.
 		if latest, err := vaultLatest(ctx, tx, org, id, d.File); err != nil || (latest > 0 && d.Kind == vault.FolderItem) {

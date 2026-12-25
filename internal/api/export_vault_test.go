@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -381,7 +382,7 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 	id, item := v.head.Vault, "/api/vaults/"+v.head.Vault+"/files/"+v.file
 	reads := []string{
 		"GET /api/vault-keys/usr_upmgr", "GET /api/vaults/" + id + "/records", "GET " + item + "/versions/1",
-		"GET /api/vaults/" + id + "/feed", "GET /api/vaults/" + id + "/feed/receipts?epoch=1&after=0", "GET /api/vaults/" + id + "/notices",
+		"GET /api/vaults/" + id + "/feed", "GET /api/vaults/" + id + "/feed/receipts?epoch=1&after=0", "GET /api/vaults/" + id + "/notices", "GET /api/vaults/" + id + "/purged",
 		"GET /api/vault-recovery", "GET /api/vault-recovery/usr_upmgr/records",
 		"GET /api/vault-witness/" + v.receipts[0].Log, "POST /api/vault-witness/" + v.receipts[0].Log,
 		"GET /api/vault-seen-heads/token", "GET /api/vault-seen-heads?log=0&after=0",
@@ -402,11 +403,17 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 		if method != "GET" {
 			body = []byte(`{}`)
 		}
-		return serve(v.srv, b.request(method, path, body, "Origin", b.origin, "KyIdentity-Device-Key", "k", "KyIdentity-Date", "1", "KyIdentity-Nonce", "n", "KyIdentity-Signature", "s"))
+		return serve(v.srv, b.request(method, path, body, "Origin", b.origin, "KyDrive-Vault", id, "KyIdentity-Device-Key", "k", "KyIdentity-Date", "1", "KyIdentity-Nonce", "n", "KyIdentity-Signature", "s"))
 	}
 	for _, route := range reads {
 		if w := call(route); strings.Contains(w.Body.String(), exportRefusal) || w.Code == 401 {
 			t.Errorf("%s: %d %s", route, w.Code, w.Body)
+		}
+	}
+	// The page checks the members and each feed epoch against the witness before it shows a file.
+	for _, log := range []string{v.receipts[0].Log, vault.FeedLog(v.receipts[0].Log, 0)} {
+		if w := call("GET /api/vault-witness/" + log); w.Code != 200 {
+			t.Errorf("a witness log of the folder: %d %s", w.Code, w.Body)
 		}
 	}
 	for _, route := range refused {
@@ -486,7 +493,7 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 		nobody := send(t, v.srv, method, path, body, nil, "").Code
 		for who, code := range map[string]int{
 			"session": send(t, v.srv, method, path, body, cookie, "").Code,
-			"browser": serve(v.srv, b.request(method, path, []byte(body), "Origin", b.origin)).Code,
+			"browser": serve(v.srv, b.request(method, path, []byte(body), "Origin", b.origin, "KyDrive-Vault", v.head.Vault)).Code,
 		} {
 			if code != http.StatusUnauthorized && code != http.StatusForbidden && code != nobody {
 				got = append(got, fmt.Sprintf("%s: %s %d", who, route, code))
@@ -505,6 +512,7 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 		"browser: GET /api/vaults/{id}/feed/receipts 200",
 		"browser: GET /api/vaults/{id}/files/{file}/versions/{revision} 200",
 		"browser: GET /api/vaults/{id}/notices 200",
+		"browser: GET /api/vaults/{id}/purged 200",
 		"browser: GET /api/vaults/{id}/records 200",
 		"browser: POST /api/vault-browser/token 400", // trades the code of an approved link
 		"browser: POST /api/vault-witness/{log} 200",

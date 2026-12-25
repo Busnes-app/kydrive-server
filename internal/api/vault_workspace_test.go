@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 	"github.com/google/uuid"
 )
 
@@ -766,7 +768,12 @@ func TestVaultSeenWitnessRelay(t *testing.T) {
 	srv := api.NewServer(cfg, st)
 	user := loginAs(t, srv, st, "seenrelay", "user")
 	d := linkSigned(t, srv, user, api.DeviceOriginForTest(srv))
-	log := strings.Repeat("cd", 32)
+	signing, recipient := mustHybrid(t), mustAge(t)
+	key := drive.VaultKey{Recipient: recipient.Recipient().String(), Signing: signing.Public().Bytes()}
+	if out := serve(srv, d.request("PUT", "/api/vault-keys", vaultJSON(key))); out.Code != 204 {
+		t.Fatalf("enroll: %d %s", out.Code, out.Body)
+	}
+	log := vaultclient.SeenLog(st.Drive().LocalOrg(), "usr_seenrelay", key.Fingerprint(), 0)
 	if out := serve(srv, d.request("GET", "/api/vault-seen-witness/"+log, nil)); out.Code != 404 {
 		t.Fatalf("a seen-heads relay without a seen-heads witness: %d", out.Code)
 	}
@@ -774,9 +781,6 @@ func TestVaultSeenWitnessRelay(t *testing.T) {
 	srv = api.NewServer(cfg, st)
 	if out := serve(srv, d.request("POST", "/api/vault-seen-witness/"+log, []byte(`[]`), "Content-Type", "application/json")); out.Code != 200 || out.Body.String() != "seen" {
 		t.Fatalf("seen-heads relay: %d %s", out.Code, out.Body)
-	}
-	if out := serve(srv, d.request("GET", "/api/vault-witness/"+log, nil)); out.Code != 200 || out.Body.String() != "feed" {
-		t.Fatalf("feed relay: %d %s", out.Code, out.Body)
 	}
 	r := httptest.NewRequest("GET", "/api/vault-seen-witness/"+log, nil)
 	r.AddCookie(user)
@@ -788,7 +792,7 @@ func TestVaultSeenWitnessRelay(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if hits["seen"] != "POST /v1/logs/"+log || hits["feed"] != "GET /v1/logs/"+log {
+	if hits["seen"] != "POST /v1/logs/"+log || hits["feed"] != "" {
 		t.Fatalf("relayed %v", hits)
 	}
 }
@@ -799,7 +803,7 @@ func TestVaultWitnessRelay(t *testing.T) {
 	var mu sync.Mutex
 	var seen []*http.Request
 	var bodies []string
-	reply, status, redirected := `{"checkpoint":1}`, 200, false
+	reply, status, redirected, mode := `{"checkpoint":1}`, 200, false, ""
 	witness := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, _ := io.ReadAll(r.Body)
 		mu.Lock()
@@ -808,10 +812,10 @@ func TestVaultWitnessRelay(t *testing.T) {
 		switch {
 		case r.URL.Path == "/elsewhere":
 			redirected = true
-		case strings.HasSuffix(r.URL.Path, strings.Repeat("e", 64)):
+		case mode == "redirect":
 			http.Redirect(w, r, "/elsewhere", http.StatusFound)
 			return
-		case strings.HasSuffix(r.URL.Path, strings.Repeat("f", 64)):
+		case mode == "slow":
 			time.Sleep(300 * time.Millisecond)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -821,12 +825,14 @@ func TestVaultWitnessRelay(t *testing.T) {
 		io.WriteString(w, reply)
 	}))
 	defer witness.Close()
-	srv, st, _ := vaultWebServer(t, witness.URL)
-	user := loginAs(t, srv, st, "relay", "user")
+	v := newUploadVault(t)
+	v.cfg.Vault.WitnessURL = witness.URL
+	srv := api.NewServer(v.cfg, v.st)
+	user := loginAsExisting(t, srv, v.st, "upmgr")
 	app := api.DeviceOriginForTest(srv)
 	browser := linkBrowser(t, srv, user, app)
-	native := linkSigned(t, srv, user, app)
-	log := strings.Repeat("ab", 32)
+	native := v.mgrA
+	log := v.receipts[0].Log
 	call := func(d *signer, method, l string, body []byte, headers ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		if d == nil {
@@ -834,7 +840,7 @@ func TestVaultWitnessRelay(t *testing.T) {
 			r.AddCookie(user)
 			return serve(srv, r)
 		}
-		return serve(srv, d.request(method, "/api/vault-witness/"+l, body, headers...))
+		return serve(srv, d.request(method, "/api/vault-witness/"+l, body, append(headers, "KyDrive-Vault", v.head.Vault)...))
 	}
 
 	out := call(browser, "GET", log, nil, "Origin", app, "Cookie", "ky_session=x")
@@ -886,11 +892,13 @@ func TestVaultWitnessRelay(t *testing.T) {
 		t.Errorf("an oversized witness answer: %d", out.Code)
 	}
 	reply = `{}`
-	if out := call(native, "GET", strings.Repeat("e", 64), nil); out.Code != 502 || redirected {
+	mode = "redirect"
+	if out := call(native, "GET", log, nil); out.Code != 502 || redirected {
 		t.Errorf("a redirect was followed: %d %v", out.Code, redirected)
 	}
 	defer api.SetWitnessTimeoutForTest(100 * time.Millisecond)()
-	if out := call(native, "GET", strings.Repeat("f", 64), nil); out.Code != 502 {
+	mode = "slow"
+	if out := call(native, "GET", log, nil); out.Code != 502 {
 		t.Errorf("a slow witness: %d", out.Code)
 	}
 	mu.Lock()
@@ -907,6 +915,68 @@ func TestVaultWitnessRelay(t *testing.T) {
 	if out := serve(srv2, d.request("GET", "/api/vault-witness/"+log, nil)); out.Code != 404 {
 		t.Errorf("relay without a witness: %d", out.Code)
 	}
+}
+
+// TestWitnessRelaysServeOnlyTheCallersLogs: one witness holds every organization's logs, so each relay
+// passes on only those of a folder the caller belongs to, or of their own record. Nothing else reaches it.
+func TestWitnessRelaysServeOnlyTheCallersLogs(t *testing.T) {
+	var asked atomic.Int32
+	witness := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked.Add(1) }))
+	defer witness.Close()
+	v := newWorkspaceVault(t, "manager", "editor")
+	v.cfg.Vault.WitnessURL = witness.URL
+	v.cfg.Vault.SeenWitness, v.cfg.Vault.SeenWitnessURL = vaultSigningKey(t).Public(), witness.URL
+	v.srv = api.NewServer(v.cfg, v.st)
+	stranger := linkSigned(t, v.srv, loginAs(t, v.srv, v.st, "upother", "user"), api.DeviceOriginForTest(v.srv))
+	ask := func(what string, d *signer, path string, want int, headers ...string) {
+		t.Helper()
+		for method, body := range map[string][]byte{"GET": nil, "POST": []byte(`[]`)} {
+			before := asked.Load()
+			out := serve(v.srv, d.request(method, path, body, headers...))
+			if reached := asked.Load() != before; out.Code != want || reached != (want == 200) {
+				t.Errorf("%s, %s: %d, want %d; reached the witness: %v", method, what, out.Code, want, reached)
+			}
+		}
+	}
+	members, at := v.receipts[0].Log, "/api/vault-witness/"
+	mine := []string{"KyDrive-Vault", v.head.Vault}
+	for who, d := range map[string]*signer{"manager": v.mgrA, "editor": v.ed} {
+		ask(who+", the members", d, at+members, 200, mine...)
+		ask(who+", the first epoch", d, at+vault.FeedLog(members, 0), 200, mine...)
+		ask(who+", the epoch after the last", d, at+vault.FeedLog(members, vault.MaxFeedEpochs), 200, mine...)
+		ask(who+", no epoch", d, at+vault.FeedLog(members, vault.MaxFeedEpochs+1), 404, mine...)
+		ask(who+", another log", d, at+strings.Repeat("ab", 32), 404, mine...)
+		ask(who+", another folder", d, at+members, 404, "KyDrive-Vault", uuid.NewString())
+		ask(who+", an old page", d, at+members, 400)
+	}
+	ask("no member, the members", stranger, at+members, 404, mine...)
+	ask("no member, the feed", stranger, at+vault.FeedLog(members, 0), 404, mine...)
+
+	// Without access to the workspace a member still reads the members, and nothing of the files.
+	v.bind(v.mgrA, v.head.Vault, v.ws, 204)
+	ask("in the workspace, the feed", v.ed, at+vault.FeedLog(members, 0), 200, mine...)
+	v.group("team-editors", "usr_upzed", "")
+	ask("no access any more, the members", v.ed, at+members, 200, mine...)
+	ask("no access any more, the feed", v.ed, at+vault.FeedLog(members, 0), 403, mine...)
+	v.remove()
+	ask("removed, the members", v.ed, at+members, 404, mine...)
+	ask("removed, the feed", v.ed, at+vault.FeedLog(members, 0), 404, mine...)
+
+	own := func(user, print string, index int64) string {
+		return "/api/vault-seen-witness/" + vaultclient.SeenLog(v.org, user, print, index)
+	}
+	for _, index := range []int64{0, 7, 4095} {
+		ask(fmt.Sprintf("their own record, log %d", index), v.ed, own("usr_upzed", v.edPrint, index), 200)
+	}
+	// The page checks what came before a new account key against the record under the earlier one.
+	if _, err := testdb.Open(t, v.cfg.Database).ExecContext(t.Context(), `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,key_fingerprint) VALUES(?,?,1,'{}','earlier')`, v.org, "usr_upzed"); err != nil {
+		t.Fatal(err)
+	}
+	ask("their record under an earlier key", v.ed, own("usr_upzed", "earlier", 3), 200)
+	ask("another person's earlier record", v.mgrA, own("usr_upzed", "earlier", 3), 404)
+	ask("no log of it", v.ed, own("usr_upzed", v.edPrint, 4096), 404)
+	ask("another person's record", v.ed, own("usr_upmgr", v.mgrPrint, 0), 404)
+	ask("no key yet", stranger, own("usr_upother", v.edPrint, 0), 404)
 }
 
 func validLogPath(p string) bool {

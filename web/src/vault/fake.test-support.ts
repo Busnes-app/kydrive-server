@@ -523,6 +523,8 @@ export class FakeVault {
       return json({ head: { log: 'seen-0', sequence: this.seenWitness, hash: 'h' + this.seenWitness }, issued_ms: Date.now() + this.clock, ...this.seenRestored && { restored_ms: this.seenRestored }, signature: 'c2ln' });
     }
     if ((m = path.match(/^\/api\/vault-witness\/(.+)$/))) {
+      if (!headers['kydrive-vault']) return json({ error: 'KyDrive was updated. Reload the page to go on.' }, 400);
+      if (!decodeURIComponent(m[1]).includes(headers['kydrive-vault'])) return json({ error: 'Not found' }, 404);
       const log = decodeURIComponent(m[1]);
       const signed = () => { const cp = this.checkpoints.get(log)!; return json({ ...cp, issued_ms: cp.issued_ms + this.clock }); };
       if (method === 'GET') return this.checkpoints.has(log) ? signed() : json({ error: 'Not found' }, 404);

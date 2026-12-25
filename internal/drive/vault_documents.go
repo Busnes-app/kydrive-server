@@ -71,6 +71,35 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 	return state, head, nil
 }
 
+// VaultWitnessLog lets user ask the witness about log as one of vault id: the log of its members,
+// which every member reads, or one of its feed's epochs, for those who reach its files. The epoch
+// after the last can be asked for, as a device checks that no restart is hidden from it.
+func (s *Store) VaultWitnessLog(ctx context.Context, user, id, log string) error {
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		org, err := vaultViewer(ctx, tx, user)
+		if err != nil {
+			return err
+		}
+		head, state, err := vaultHead(ctx, tx, org, id)
+		if err != nil {
+			return err
+		}
+		if _, ok := state.State.Member(user); !ok {
+			return vault.ErrMissing
+		}
+		if log == head.Log {
+			return nil
+		}
+		for epoch := range int64(vault.MaxFeedEpochs + 1) {
+			if log == vault.FeedLog(head.Log, epoch) {
+				_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
+				return err
+			}
+		}
+		return vault.ErrMissing
+	})
+}
+
 // verifiedVaultRevision records cryptographic proofs already verified for an immutable
 // (revision, checkpoint, witness) tuple during preflight so publishVaultRow only re-checks
 // live DB state, head equality, checkpoint freshness, and signer key fingerprint.
@@ -133,6 +162,11 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 	}
 	if current != r.Number-1 {
 		return vault.ErrConflict
+	}
+	if r.Number == 1 {
+		if gone, err := cleanedUp(ctx, q, r.Org, r.Vault, r.File); err != nil || gone {
+			return cmp.Or(err, vault.ErrConflict)
+		}
 	}
 	// A trashed or purged file, or one inside a trashed folder, takes no new version until it
 	// is restored. A folder takes none.
@@ -374,6 +408,11 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 	if err != nil {
 		return err
 	}
+	if r.Number == 1 {
+		if err := markUnplaced(ctx, tx, r.Org, r.Vault, r.File, clock()); err != nil {
+			return err
+		}
+	}
 	if err := s.appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "version", manifest, &vault.FeedEntry{Revision: &r}, in, clock()); err != nil {
 		return err
 	}
@@ -396,7 +435,7 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_workspaces WHERE id=? AND org_id=?`, ws.String, org).Scan(&n); err != nil || n == 1 {
 			return ws.String, err
 		}
-		return rehomeVault(ctx, tx, org, id, "") // F9: its My files went with its owner
+		return rehomeVault(ctx, tx, org, id, "", activePrincipal("u.id")) // F9: its My files went with its owner
 	}
 	var data []byte
 	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=1`, org, id).Scan(&data); err != nil {
@@ -409,9 +448,9 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A paused founder keeps the charge: a move is for good, a pause is not.
-		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, "u.status IN ('active','"+UserPaused+"')")
+		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, keepsFiles)
 		if errors.Is(err, ErrDenied) {
-			return rehomeVault(ctx, tx, org, id, "") // the founder has no account to charge
+			return rehomeVault(ctx, tx, org, id, "", activePrincipal("u.id")) // the founder has no account to charge
 		}
 	}
 	if err != nil {

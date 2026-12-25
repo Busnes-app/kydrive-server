@@ -65,6 +65,29 @@ func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey
 	return key, err
 }
 
+// maxKeyPrints bounds VaultKeyPrints; an account has a new key only after it lost the one before.
+const maxKeyPrints = 16
+
+// VaultKeyPrints are the fingerprints of user's account key and of those it replaced, the newest first.
+func (s *Store) VaultKeyPrints(ctx context.Context, user string) (prints []string, err error) {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
+		org, err := vaultViewer(ctx, tx, user)
+		if err != nil {
+			return err
+		}
+		key, err := vaultUserKey(ctx, tx, org, user)
+		if err != nil {
+			return err
+		}
+		now := key.Fingerprint()
+		earlier, err := column(ctx, tx, `SELECT key_fingerprint FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND key_fingerprint<>? GROUP BY key_fingerprint ORDER BY MAX(sequence) DESC LIMIT ?`,
+			org, user, now, maxKeyPrints-1)
+		prints = append([]string{now}, earlier...)
+		return err
+	})
+	return prints, err
+}
+
 // vaultPrincipal is vaultViewer for a write: an export-only caller (WithExport) is refused, whatever
 // route it came by.
 func vaultPrincipal(ctx context.Context, q queryer, user string) (string, error) {

@@ -48,12 +48,12 @@ func TestS3PurgeErasesVersionsAndDeleteMarkers(t *testing.T) {
 	for _, kind := range []string{"search/", "blobs/", "staging/session/"} {
 		st := b.Store(prefix + kind)
 		for _, body := range []string{"first", "second"} {
-			w, err := st.Create(ctx)
+			w, err := st.Create(ctx, "object")
 			if err != nil {
 				t.Fatal(err)
 			}
 			w.Write([]byte(body))
-			if err := w.Publish("object"); err != nil {
+			if err := w.Publish(); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -144,12 +144,12 @@ func TestS3HidePrefixUnderHostedPolicy(t *testing.T) {
 	ctx := context.Background()
 	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/"
 	for _, kind := range []string{"blobs/", "search/", "staging/session/"} {
-		w, err := hosted.Store(prefix + kind).Create(ctx)
+		w, err := hosted.Store(prefix+kind).Create(ctx, "object")
 		if err != nil {
 			t.Fatal(err)
 		}
 		w.Write([]byte("sealed"))
-		if err := w.Publish("object"); err != nil {
+		if err := w.Publish(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -213,13 +213,13 @@ func TestS3PublishHasADeadline(t *testing.T) {
 		}
 	})
 	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
-	w, err := hosted.Store(prefix).Create(context.Background())
+	w, err := hosted.Store(prefix).Create(context.Background(), "blob")
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Write([]byte("stalled"))
 	start := time.Now()
-	if err := w.Publish("blob"); err == nil || time.Since(start) > 3*time.Second {
+	if err := w.Publish(); err == nil || time.Since(start) > 3*time.Second {
 		t.Fatalf("a stalled publish ran past its deadline: %v after %s", err, time.Since(start))
 	}
 	time.Sleep(time.Second)
@@ -282,20 +282,20 @@ func TestS3JournalFailsClosed(t *testing.T) {
 			case <-r.Context().Done():
 			case <-time.After(2 * time.Second):
 			}
-			w, err := root.Store(prefix).Create(context.Background())
+			w, err := root.Store(prefix).Create(context.Background(), "late")
 			if err == nil {
 				w.Write([]byte("late"))
-				w.Publish("late")
+				w.Publish()
 			}
 		}
 	})
 	publish := func(name string) error {
-		w, err := hosted.Store(prefix).Create(ctx)
+		w, err := hosted.Store(prefix).Create(ctx, name)
 		if err != nil {
 			t.Fatal(err)
 		}
 		w.Write([]byte(name))
-		return w.Publish(name)
+		return w.Publish()
 	}
 
 	j.beginErr = errors.New("database unavailable")
@@ -333,12 +333,12 @@ func TestS3HideKeyUnderHostedPolicy(t *testing.T) {
 	root, hosted, proxy := hostedPair(t)
 	ctx := context.Background()
 	prefix := "cells/e2e-1/orgs/" + uuid.NewString() + "/blobs/"
-	w, err := hosted.Store(prefix).Create(ctx)
+	w, err := hosted.Store(prefix).Create(ctx, "late")
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Write([]byte("late"))
-	if err := w.Publish("late"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	if was, err := hosted.HideKey(ctx, prefix+"late"); err != nil || !was {
@@ -358,12 +358,12 @@ func TestS3HideKeyUnderHostedPolicy(t *testing.T) {
 // publishForTest writes body under name in st.
 func publishForTest(t *testing.T, st Store, name, body string) {
 	t.Helper()
-	w, err := st.Create(context.Background())
+	w, err := st.Create(context.Background(), name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Write([]byte(body))
-	if err := w.Publish(name); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -510,7 +510,7 @@ func TestS3PinStoreReadsThePinnedVersion(t *testing.T) {
 	if _, err := st.Open(ctx, "other"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal("an unlisted name opened:", err)
 	}
-	if _, err := st.Create(ctx); !errors.Is(err, fs.ErrPermission) {
+	if _, err := st.Create(ctx, "blob"); !errors.Is(err, fs.ErrPermission) {
 		t.Fatal("a pin store accepted a write:", err)
 	}
 	if err := st.Remove(ctx, pin.Name); !errors.Is(err, fs.ErrPermission) || proxy.Denied() != 0 {

@@ -858,11 +858,13 @@ export class VaultSession {
   acceptKey(id: string, fingerprint: string) { const p = this.pins(); p.keys[id] = fingerprint; this.savePins(p); }
 
   private witnessPath(log: string) { return `/api/vault-witness/${encodeURIComponent(log)}`; }
-  private async checkpoint(log: string, stop?: AbortSignal): Promise<Checkpoint> { const v = await this.api('GET', this.witnessPath(log), undefined, undefined, stop); if (!isCheckpoint(v)) throw invalid(); return v; }
+  // about names the vault a witness request is for: the server passes on only its logs.
+  private about(vault: string) { return { 'KyDrive-Vault': vault }; }
+  private async checkpoint(vault: string, log: string, stop?: AbortSignal): Promise<Checkpoint> { const v = await this.api('GET', this.witnessPath(log), undefined, this.about(vault), stop); if (!isCheckpoint(v)) throw invalid(); return v; }
 
   // known is the witness's checkpoint of log, null when it has none.
-  private async known(log: string, stop?: AbortSignal): Promise<Checkpoint | null> {
-    const r = await this.request('GET', this.witnessPath(log), undefined, undefined, stop);
+  private async known(vault: string, log: string, stop?: AbortSignal): Promise<Checkpoint | null> {
+    const r = await this.request('GET', this.witnessPath(log), undefined, this.about(vault), stop);
     if (r.status === 404) return null;
     const cp = await response(r);
     if (!isCheckpoint(cp)) throw invalid();
@@ -870,12 +872,12 @@ export class VaultSession {
   }
 
   // forward gives the witness the receipts it has not seen; another member may have sent them.
-  private async forward(log: string, receipts: Receipt[]) {
-    const current = await this.request('GET', this.witnessPath(log));
+  private async forward(vault: string, log: string, receipts: Receipt[]) {
+    const current = await this.request('GET', this.witnessPath(log), undefined, this.about(vault));
     const seen = current.status === 404 ? 0 : (await response(current) as Checkpoint).head.sequence;
     const needed = receipts.filter(r => r.link.sequence > seen);
     for (let i = 0; i < needed.length; i += 32) {
-      const r = await this.request('POST', this.witnessPath(log), needed.slice(i, i + 32));
+      const r = await this.request('POST', this.witnessPath(log), needed.slice(i, i + 32), this.about(vault));
       if (r.status === 409) break;
       await response(r);
     }
@@ -884,7 +886,7 @@ export class VaultSession {
   private async commit(vault: string, rec: unknown) {
     const receipt = await this.api('POST', `/api/vaults/${vault}/records`, rec);
     if (!record(receipt) || typeof receipt.log !== 'string') throw invalid();
-    await this.forward(receipt.log, [receipt as Receipt]);
+    await this.forward(vault, receipt.log, [receipt as Receipt]);
   }
 
   // createWorkspaceVault creates a vault this account manages and binds it to the empty workspace.
@@ -1027,8 +1029,8 @@ export class VaultSession {
     const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
     const verified = this.b.call<Head>('verifyHistory', { ...input, ...pinned() });
     if (verified.log !== head.log || !lost && (verified.hash !== head.hash || verified.sequence !== head.sequence)) throw new Error('The vault head does not match its verified history.');
-    await this.forward(head.log, receipts);
-    const checkpoint = await this.checkpoint(head.log);
+    await this.forward(vault, head.log, receipts);
+    const checkpoint = await this.checkpoint(vault, head.log);
     // Members changed since the records were read, or in changes a restore lost: reading again tells.
     if (checkpoint.head.sequence > verified.sequence) {
       if (!retried) return this.openHistory(vault, true);
@@ -1150,7 +1152,7 @@ export class VaultSession {
   // vault, verifying the new records, and reloads the tree.
   private async fresh(): Promise<Checkpoint> {
     const active = this.need();
-    const cp = await this.checkpoint(active.checkpoint.head.log);
+    const cp = await this.checkpoint(active.vault, active.checkpoint.head.log);
     if (cp.head.sequence !== active.checkpoint.head.sequence || cp.head.hash !== active.checkpoint.head.hash) {
       await this.open(active.vault);
       await this.loadTree();
@@ -1315,7 +1317,7 @@ export class VaultSession {
         const log = JSON.parse(arg) as string;
         if (!this.newest.has(log)) { // the device asks for each of the feed's logs in turn
           const logs = [log, ...this.feedLogs.filter(l => l !== log && !this.newest.has(l))];
-          for (const [i, cp] of (await together(logs.map(l => this.known(l)))).entries()) this.newest.set(logs[i], cp);
+          for (const [i, cp] of (await together(logs.map(l => this.known(vault, l)))).entries()) this.newest.set(logs[i], cp);
         }
         const cp = this.newest.get(log) ?? null;
         this.checkpoints.set(log, cp);
@@ -1347,7 +1349,7 @@ export class VaultSession {
   // open vault was verified at.
   private async membership(vault: string, stop?: AbortSignal) {
     const a = this.need(vault), asked = Date.now();
-    const cp = await this.checkpoint(a.checkpoint.head.log, stop);
+    const cp = await this.checkpoint(vault, a.checkpoint.head.log, stop);
     if (cp.head.sequence !== a.checkpoint.head.sequence || cp.head.hash !== a.checkpoint.head.hash) throw new Error(MEMBERS_MOVED);
     this.renewed(vault, cp);
     a.checkpoint = cp;
@@ -1372,7 +1374,7 @@ export class VaultSession {
     const given = [...this.checkpoints], before = this.need(vault).checkpoint;
     // Members that moved are found again, and opened, by the next run.
     const members = this.membership(vault).then(m => sameCheckpoint(before, m.checkpoint), e => { if (e instanceof Error && e.message === MEMBERS_MOVED) return false; throw e; });
-    const [heads, ...same] = await together<unknown>([together(given.map(([log]) => this.known(log))), seen.unmoved(), members]) as [(Checkpoint | null)[], boolean, boolean];
+    const [heads, ...same] = await together<unknown>([together(given.map(([log]) => this.known(vault, log))), seen.unmoved(), members]) as [(Checkpoint | null)[], boolean, boolean];
     if (!same.every(Boolean) || !given.every(([, cp], i) => sameCheckpoint(cp, heads[i]))) return false;
     // The device asked for every epoch in turn, then for the next one, which has none.
     // The device answers one that does not verify the same way (REFUSED).
@@ -1452,12 +1454,13 @@ export class VaultSession {
   // skipped ones included. lengths are the epochs' logs' (countFeed).
   private async receipts(lengths: number[], stop?: AbortSignal): Promise<void> {
     this.newest.clear();
+    const { vault } = this.need();
     const logs = [...lengths, 0].map((_, Epoch) => this.b.call<string>('treeFeedLog', { Epoch })), next = logs[lengths.length];
     this.feedLogs = logs;
     await together([
       (async () => { for (const [e, length] of lengths.entries()) await this.forwardFeed(e, logs[e], length, stop); })(),
       // An epoch the feed does not hold but the witness knows is a restart the server hides.
-      this.known(next, stop).then(cp => { this.newest.set(next, cp); }),
+      this.known(vault, next, stop).then(cp => { this.newest.set(next, cp); }),
     ]);
   }
 
@@ -1686,7 +1689,7 @@ export class VaultSession {
   // this browser's floors and the time in the same way.
   private async forwardFeed(epoch: number, log: string, length: number, stop?: AbortSignal): Promise<void> {
     const { vault } = this.need();
-    let newest: unknown = await this.known(log, stop);
+    let newest: unknown = await this.known(vault, log, stop);
     let after = isCheckpoint(newest) ? newest.head.sequence : 0;
     // Until the receipts run out, however long the feed (a first open after the upgrade forwards
     // all of it); every page must move past the last, so a server cannot keep this looping.
@@ -1696,7 +1699,7 @@ export class VaultSession {
       if (!v.receipts.length) break;
       const next = (v.receipts[v.receipts.length - 1] as Receipt).link?.sequence;
       if (typeof next !== 'number' || !(next > after)) throw invalid();
-      const r = await this.request('POST', this.witnessPath(log), v.receipts, undefined, stop);
+      const r = await this.request('POST', this.witnessPath(log), v.receipts, this.about(vault), stop);
       if (r.status === 409) return; // the witness holds a different, newer head: the check refuses
       newest = await response(r);
       after = next;
@@ -1795,6 +1798,21 @@ export class VaultSession {
     const items = this.b.call<unknown[]>('treeList', { Parent: parent });
     if (!Array.isArray(items) || !items.every(isItem)) throw invalid();
     return items;
+  }
+
+  // purged names what the server's trash age deleted: the signed history still has it in the trash.
+  // It only shortens the trash's list, so a wrong answer hides nothing that a refusal could not.
+  async purged(vault: string): Promise<Set<string>> {
+    const out = new Set<string>();
+    for (let after = '', more = true; more;) {
+      const v = await this.api('GET', `/api/vaults/${vault}/purged?after=${encodeURIComponent(after)}`);
+      const items = record(v) && Array.isArray(v.items) ? v.items as string[] : [];
+      for (const id of items) out.add(id);
+      const last = items.at(-1);
+      more = record(v) && v.more === true && typeof last === 'string' && last > after; // each page moves on
+      if (more) after = last!;
+    }
+    return out;
   }
 
   // all lists every item that is not purged, folders before what they hold.

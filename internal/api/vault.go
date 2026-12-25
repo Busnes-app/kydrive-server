@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
@@ -35,6 +36,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("DELETE /api/vault-uploads/{sid}", s.vaultDevice(s.cancelVaultUpload))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/deletions", s.vaultDevice(s.deleteVaultFile))
 	s.mux.HandleFunc("GET /api/vaults/{id}/deletions", s.vaultDevice(s.vaultDeletions))
+	s.mux.HandleFunc("GET /api/vaults/{id}/purged", s.vaultRead(s.vaultPurged))
 	s.mux.HandleFunc("POST /api/vaults/{id}/items/{item}", s.vaultDevice(s.postVaultOp))
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed", s.vaultRead(s.vaultFeed))
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultRead(s.vaultFeedReceipts))
@@ -201,26 +203,32 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusServiceUnavailable, completionsBusy(w))
 	case errors.Is(err, drive.ErrPoolRefreshing):
 		s.writeError(w, http.StatusServiceUnavailable, storageGrantPending(w, err))
+	case qmark.Interrupted(err) != "", qmark.TimedOut(err): // nothing was kept
+		s.writeUnavailable(w, err)
 	default:
 		s.writeError(w, http.StatusServiceUnavailable, "Vault unavailable")
 	}
 }
 
+// vaultOrg is the org of the signed device's user. A store error is no refusal: 503.
+func (s *Server) vaultOrg(r *http.Request, user string) (string, error) {
+	if org, _ := r.Context().Value(vaultOrgContextKey{}).(string); org != "" {
+		return org, nil
+	}
+	org, err := s.store.Drive().UserOrg(r.Context(), user)
+	if err == nil && org == "" {
+		err = vault.ErrDenied
+	}
+	return org, err
+}
+
 // vaultAccount lets native clients learn the vault scope of their signed device,
 // including single-tenant servers whose ordinary sync account omits the org.
 func (s *Server) vaultAccount(w http.ResponseWriter, r *http.Request, user string) {
-	org, _ := r.Context().Value(vaultOrgContextKey{}).(string)
-	if org == "" {
-		var err error
-		org, err = s.store.Drive().UserOrg(r.Context(), user)
-		if err != nil {
-			s.vaultError(w, err) // a store error, never a refusal: 503
-			return
-		}
-		if org == "" {
-			s.vaultError(w, vault.ErrDenied)
-			return
-		}
+	org, err := s.vaultOrg(r, user)
+	if err != nil {
+		s.vaultError(w, err)
+		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"user_id": user, "org_id": org})
 }

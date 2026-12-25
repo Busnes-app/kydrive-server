@@ -630,7 +630,7 @@ describe('vault client', () => {
       const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
       recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
       fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
-      await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+      await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
       return r;
     });
     vi.useFakeTimers({ toFake: ['setTimeout'] });
@@ -1021,7 +1021,7 @@ describe('vault client', () => {
     // Another manager's record, already sent to the witness.
     recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
     fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
-    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
     await s.refresh();
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'after' }, vault);
     expect(s.list('').map(i => i.name)).toContain('after');
@@ -1067,7 +1067,7 @@ describe('vault client', () => {
     fake.records.set(vault, [...before, added]);
     fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
     if (seen) await s.open(vault);
-    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: added.sequence } }]) });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: added.sequence } }]) });
     fake.records.set(vault, before);
     fake.keys.delete('u9');
     fake.restored.add(vault);
@@ -1438,7 +1438,7 @@ describe('vault client', () => {
   const theirs = async (vault: string) => {
     const list = fake.feed.get(vault) ?? [];
     fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: crypto.randomUUID(), action: 'create', kind: 'folder', name: seal('theirs') } }]);
-    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
+    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
   };
   const keysOf = (prefix: string) => Object.keys(localStorage).filter(k => k.startsWith(prefix));
 
@@ -1721,7 +1721,7 @@ describe('vault client', () => {
     // The server commits the write it said was cancelled.
     const list = fake.feed.get(vault) ?? [];
     fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: 'late', action: 'create', kind: 'folder', name: 'ZmlsZQ==' }, intent: id }]);
-    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
+    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
     const err = await s.loadTree().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VaultRefused);
     expect((err as Error).message).toBe('A change this device cancelled was saved anyway. Tell your administrator.');
@@ -1788,7 +1788,7 @@ describe('vault client', () => {
     // Another manager's membership change, which the other tab opens.
     recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
     fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
-    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
     const other = new VaultSession('u1', config, fake.bridge);
     await other.unlock(PASSPHRASE);
     const reads = fake.requests.filter(r => r.url.includes('/records')).length;

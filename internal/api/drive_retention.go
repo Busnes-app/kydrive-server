@@ -57,6 +57,28 @@ func (s *Server) driveTrashRetention(w http.ResponseWriter, r *http.Request) {
 // changeRetention is how long change rows are kept; an older cursor gets 410 and re-enumerates.
 const changeRetention = 90 * 24 * time.Hour
 
+// RunSpoolSweep removes what a crash left in this server's own spool, now and then hourly: every server
+// has one, so each runs it, elected or not.
+func (s *Server) RunSpoolSweep(ctx context.Context) {
+	if s.bucket == nil {
+		return
+	}
+	tick := time.NewTicker(time.Hour)
+	defer tick.Stop()
+	for {
+		if n, err := s.bucket.SweepSpool(time.Now().Add(-drive.WriteFence())); err != nil {
+			log.Printf("upload spool sweep: %s", qmark.LogText(err))
+		} else if n > 0 {
+			log.Printf("upload spool sweep: removed %d files", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 // RunRetention applies retention, releases spent public links, sweeps orphaned blobs, expires
 // upload sessions and prunes the change log now and then hourly. Blobs are
 // removed after their metadata commits; a failed removal leaves an unreferenced file, never a
@@ -83,6 +105,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 		}
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("vault retention blob cleanup: %s", qmark.LogText(err))
+		}
+		blobs, err = s.store.Drive().PurgeUnplaced(ctx, time.Now())
+		if err != nil && ctx.Err() == nil {
+			log.Printf("unplaced file cleanup: %s", qmark.LogText(err))
+		}
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
+			log.Printf("unplaced file blob cleanup: %s", qmark.LogText(err))
 		}
 		// Deleted workspaces wait the drive-wide trash age too; 0 keeps them until restored.
 		blobs, err = s.store.Drive().PurgeDeletedWorkspaces(ctx, time.Now(), days)

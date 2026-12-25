@@ -40,24 +40,27 @@ type recoveryClient interface {
 }
 
 type Server struct {
-	ready       readiness // /readyz
-	now         func() time.Time
-	maxExport   int64 // personal export cap in bytes (export.go)
-	revokeMu    sync.Mutex
-	orgsTurn    chan struct{} // one org poll at a time: each starts from the last one's revision
-	orgsOK      time.Time     // the last successful org poll, in a turn
-	orgsBegan   time.Time     // when it began, in a turn
-	orgsAsked   atomic.Int64  // when askForOrgs last polled, in Unix nanoseconds
-	personReads chan struct{} // at most maxPersonReads at once
-	config      *config.Config
-	store       store.Store
-	sessions    *auth.SessionManager
-	kysignon    *sso.KySignOnClient
-	scim        *scim.Server
-	recovery    recoveryClient
-	mux         *http.ServeMux
-	attemptsMu  sync.Mutex
-	attempts    map[string]attemptWindow
+	ready     readiness // /readyz
+	now       func() time.Time
+	maxExport int64 // personal export cap in bytes (export.go)
+	// statementLimit ends a single database statement of a request. Jobs, migrations and commands have none,
+	// nor has a route wrapped in unhurried.
+	statementLimit time.Duration
+	revokeMu       sync.Mutex
+	orgsTurn       chan struct{} // one org poll at a time: each starts from the last one's revision
+	orgsOK         time.Time     // the last successful org poll, in a turn
+	orgsBegan      time.Time     // when it began, in a turn
+	orgsAsked      atomic.Int64  // when askForOrgs last polled, in Unix nanoseconds
+	personReads    chan struct{} // at most maxPersonReads at once
+	config         *config.Config
+	store          store.Store
+	sessions       *auth.SessionManager
+	kysignon       *sso.KySignOnClient
+	scim           *scim.Server
+	recovery       recoveryClient
+	mux            *http.ServeMux
+	attemptsMu     sync.Mutex
+	attempts       map[string]attemptWindow
 	// leases holds per-replica leased chunks drawn from shared_windows via TakeBatch
 	// (allowLeased), enforcing fleet-wide ceilings without a DB round-trip per request.
 	leases map[string]budgetLease
@@ -203,21 +206,22 @@ func NewServer(cfg *config.Config, st store.Store) *Server {
 	recovery := recoveryclient.NewClient(recoveryclient.Options{AllowPrivate: cfg.Backup.AllowPrivateRecovery})
 
 	s := &Server{
-		orgsTurn:    make(chan struct{}, 1),
-		personReads: make(chan struct{}, maxPersonReads),
-		config:      cfg,
-		store:       st,
-		sessions:    sessions,
-		kysignon:    kysignon,
-		scim:        scimSrv,
-		recovery:    recovery,
-		mux:         http.NewServeMux(),
-		attempts:    make(map[string]attemptWindow),
-		leases:      make(map[string]budgetLease),
-		now:         time.Now,
-		maxExport:   maxExport,
-		shared:      st.Shared(),
-		ipHasher:    iphash.New(),
+		orgsTurn:       make(chan struct{}, 1),
+		personReads:    make(chan struct{}, maxPersonReads),
+		config:         cfg,
+		store:          st,
+		sessions:       sessions,
+		kysignon:       kysignon,
+		scim:           scimSrv,
+		recovery:       recovery,
+		mux:            http.NewServeMux(),
+		attempts:       make(map[string]attemptWindow),
+		leases:         make(map[string]budgetLease),
+		now:            time.Now,
+		maxExport:      maxExport,
+		statementLimit: time.Minute,
+		shared:         st.Shared(),
+		ipHasher:       iphash.New(),
 	}
 	s.vaultBudget = defaultVaultBudget
 	if d := st.Drive(); d != nil && (cfg.Drive.CompletionCellLimit > 0 || cfg.Drive.CompletionOrgLimit > 0 || cfg.Drive.CompletionQueueLimit > 0) {
@@ -266,7 +270,9 @@ const sharedTimeout = 5 * time.Second
 // onShared runs one shared-state call. A failure is logged; callers treat it as a refusal
 // (the replica pattern: a counter-store failure never admits).
 func (s *Server) onShared(what string, call func(context.Context) error) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), sharedTimeout)
+	// With the statement limit of a request, whose connections these calls share: another one costs two
+	// more round trips (qmark.WithStatementLimit).
+	ctx, cancel := context.WithTimeout(qmark.WithStatementLimit(context.Background(), s.statementLimit), sharedTimeout)
 	defer cancel()
 	if err := call(ctx); err != nil {
 		log.Printf("shared state %s: %s", what, qmark.LogText(err))
@@ -627,10 +633,10 @@ func (s *Server) routes() {
 	// recent step-up for the routes that send a capsule, or the key that opens one, off the install.
 	// Method patterns: only the declared method reaches a handler. Export is a POST so the
 	// CSRF check covers a download that carries the whole instance.
-	s.mux.HandleFunc("POST /api/backup/drill", s.capsuleAdmin(s.handleBackupDrill))
-	s.mux.HandleFunc("POST /api/backup/export-capsule", s.capsuleAdmin(s.requireStepUp(s.handleExportCapsule)))
+	s.mux.HandleFunc("POST /api/backup/drill", s.capsuleAdmin(unhurried(s.handleBackupDrill)))
+	s.mux.HandleFunc("POST /api/backup/export-capsule", s.capsuleAdmin(s.requireStepUp(unhurried(s.handleExportCapsule))))
 	s.mux.HandleFunc("POST /api/backup/pair-remote", s.tracked(s.capsuleAdmin(s.requireStepUp(s.handlePairRemoteRecovery))))
-	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.capsuleAdmin(s.handleRunBackup)))
+	s.mux.HandleFunc("POST /api/backup/deposit", s.tracked(s.capsuleAdmin(unhurried(s.handleRunBackup))))
 	s.mux.HandleFunc("DELETE /api/backup/pairing", s.capsuleAdmin(s.handleUnpair))
 	s.mux.HandleFunc("POST /api/backup/pin-key", s.tracked(s.capsuleAdmin(s.requireStepUp(s.handlePinKey))))
 	s.mux.HandleFunc("PUT /api/backup/schedule", s.capsuleAdmin(s.handleSetSchedule))
@@ -745,7 +751,7 @@ func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
 		org := r.Header.Get("X-Ky-Org")
 		ok, err := d.OrgSelectable(r.Context(), org)
 		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, "Internal server error")
+			s.writeUnavailable(w, err)
 			return
 		}
 		if !ok {
@@ -759,7 +765,7 @@ func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
 				route = "orgAdmin.read"
 			}
 			if err := d.StaffRead(ctx, s.driveUser(r).ID, route); err != nil {
-				s.writeError(w, http.StatusInternalServerError, "Internal server error")
+				s.writeUnavailable(w, err)
 				return
 			}
 		}
@@ -838,8 +844,16 @@ func (s *Server) requireAuthenticated(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// unhurried lifts statementLimit for a route that reads a whole account or installation: an export or a backup.
+func unhurried(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h(w, r.WithContext(qmark.WithStatementLimit(r.Context(), 0)))
+	}
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	r = r.WithContext(s.store.Drive().FenceWrites(r.Context(), time.Now())) // multi-tenant blob writes are fenced by it
+	ctx := s.store.Drive().FenceWrites(r.Context(), time.Now()) // multi-tenant blob writes are fenced by it
+	r = r.WithContext(qmark.WithStatementLimit(ctx, s.statementLimit))
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/scim/") {
 		w.Header().Set("Cache-Control", "no-store")
 	}
@@ -899,11 +913,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		(r.URL.Path == vaultBrowserTokenPath || r.URL.Path == "/api/vault-keys" || r.URL.Path == "/api/vault-recovery" ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-keys/") || strings.HasPrefix(r.URL.Path, "/api/vaults/") ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-recovery/") || strings.HasPrefix(r.URL.Path, "/api/vault-witness/") ||
+			strings.HasPrefix(r.URL.Path, "/api/vault-seen-witness/") ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-uploads/"))
 	if vaultBrowser {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, KyDrive-Date, KyDrive-Nonce, KyDrive-Signature, KyDrive-Content-SHA256, KyDrive-Vault-Revision, KyDrive-Vault-Checkpoint, KyDrive-Vault-Intent, Content-Range")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, KyDrive-Date, KyDrive-Nonce, KyDrive-Signature, KyDrive-Content-SHA256, KyDrive-Vault-Revision, KyDrive-Vault-Checkpoint, KyDrive-Vault-Intent, KyDrive-Vault, Content-Range")
 		w.Header().Set("Access-Control-Expose-Headers", "KyDrive-Vault-Revision, Upload-Offset")
 	} else if origin != "" && sameOrigin(origin, s.config.Server.AppURL) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)

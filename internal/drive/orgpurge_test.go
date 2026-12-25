@@ -246,21 +246,49 @@ func TestEraseHandsOnToAPausedHeir(t *testing.T) {
 // not active.
 func TestEraseHandsSharedItemsOn(t *testing.T) {
 	t.Parallel()
+	paused := `UPDATE users SET status='paused' WHERE org_id='org-a' AND status='active'`
+	for name, stop := range map[string][]string{
+		"served":      nil,
+		"suspended":   {`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`},
+		"KyDrive off": {`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`, paused},
+		"both":        {`UPDATE drive_orgs SET status='suspended',enabled=0 WHERE id='org-a'`, paused},
+	} {
+		t.Run(name, func(t *testing.T) { eraseHandsSharedItemsOn(t, stop) })
+	}
+}
+
+// eraseHandsSharedItemsOn erases a1 after stop, and looks once the org is served again.
+func eraseHandsSharedItemsOn(t *testing.T, stop []string) {
+	t.Parallel()
 	o, shared, inside, private, toGone := eraseFixture(t)
 	privateBlob := o.str(t, `SELECT blob FROM drive_versions WHERE file_id=?`, private.ID)
 	deep, err := o.d.AddFolder(o.ctx, "a1", shared.Workspace, shared.ID, "Deep")
 	noErr(t, "nested folder", err)
 	deepFile, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: shared.Workspace, Parent: deep.ID, Name: "deep.txt"}, blob(t, o.root, "deep"), 0)
 	noErr(t, "nested file", err)
-	o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
-	_, err = o.d.EraseMembers(o.ctx)
-	noErr(t, "suspended", err)
-	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 {
-		t.Fatal("erased while the org was suspended")
+	for why, q := range map[string][2]string{
+		"due for deletion": {`UPDATE drive_orgs SET status='deletion_scheduled' WHERE id='org-a'`, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`},
+		"held":             {`INSERT INTO server_settings(key,value,updated_at) VALUES('org_unread:org-a','x',CURRENT_TIMESTAMP)`, `DELETE FROM server_settings WHERE key='org_unread:org-a'`},
+		"not read lately":  {`UPDATE server_settings SET value='1' WHERE key='orgs_fresh_until'`, `UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key='orgs_fresh_until'`},
+	} {
+		o.exec(t, q[0])
+		_, err = o.d.EraseMembers(o.ctx)
+		noErr(t, why, err)
+		if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 {
+			t.Fatalf("erased while the org was %s", why)
+		}
+		o.exec(t, q[1])
 	}
-	o.exec(t, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`)
+	for _, q := range stop {
+		o.exec(t, q)
+	}
 	blobs, err := o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+		t.Fatal("the erasure waits for the org")
+	}
+	o.exec(t, `UPDATE drive_orgs SET status='active',enabled=1 WHERE id='org-a'`)
+	o.exec(t, `UPDATE users SET status='active' WHERE status='paused'`)
 	if !slices.Contains(blobs, drive.OrgBlob{Org: "org-a", ID: privateBlob}) {
 		t.Fatalf("blobs %v miss the private file's", blobs)
 	}
@@ -898,9 +926,9 @@ type deadlineStore struct {
 	has      bool
 }
 
-func (s *deadlineStore) Create(ctx context.Context) (objects.Draft, error) {
+func (s *deadlineStore) Create(ctx context.Context, name string) (objects.Draft, error) {
 	s.deadline, s.has = ctx.Deadline()
-	return s.Store.Create(ctx)
+	return s.Store.Create(ctx, name)
 }
 
 // fakeStorage is drive.ObjectStorage over functions; a nil one reports an empty prefix and a

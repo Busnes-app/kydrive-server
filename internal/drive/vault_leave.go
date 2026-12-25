@@ -43,9 +43,9 @@ JOIN drive_vault_records r ON r.org_id=v.org_id AND r.vault_id=v.id AND r.sequen
 	return ids, workspaces, members, rows.Err()
 }
 
-// rehomeVault charges vault id to the My files of its strongest remaining active member, then
-// the lowest user ID, never leaving. With nobody to charge it is ErrQuota.
-func rehomeVault(ctx context.Context, tx *sql.Tx, org, id, leaving string) (string, error) {
+// rehomeVault charges vault id to the My files of its strongest remaining member who passes test
+// (ensurePersonalIf), then the lowest user ID, never leaving. With nobody to charge it is ErrQuota.
+func rehomeVault(ctx context.Context, tx *sql.Tx, org, id, leaving, test string) (string, error) {
 	_, head, err := vaultHead(ctx, tx, org, id)
 	if err != nil {
 		return "", err
@@ -56,9 +56,9 @@ func rehomeVault(ctx context.Context, tx *sql.Tx, org, id, leaving string) (stri
 		if m.User == leaving {
 			continue
 		}
-		ws, err := ensurePersonal(ctx, tx, m.User)
+		ws, err := ensurePersonalIf(ctx, tx, m.User, test)
 		if errors.Is(err, ErrDenied) || errors.Is(err, ErrOrgNotActive) {
-			continue // no active account in this org
+			continue // no such account in this org
 		}
 		if err != nil {
 			return "", err
@@ -73,7 +73,7 @@ func rehomeVault(ctx context.Context, tx *sql.Tx, org, id, leaving string) (stri
 
 // leaveVaults runs in erase, before the member's My files goes: it purges the vaults where
 // no other member still has an account (the signed head keeps naming erased members), returning their blobs and checkpoint objects, and moves the
-// quota of the others charged to mine to a remaining member. A vault nobody active can take
+// quota of the others charged to mine to a remaining member. A vault nobody can take
 // keeps its charge until one can (vaultWorkspace); hosted quota is the org pool anyway.
 func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]string, error) {
 	ids, workspaces, members, err := vaultHeads(ctx, tx, org)
@@ -99,7 +99,7 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 			}
 			blobs = append(blobs, b...)
 		case mine != "" && workspaces[i] == mine:
-			if _, err := rehomeVault(ctx, tx, org, id, user); err != nil && !errors.Is(err, ErrQuota) {
+			if _, err := rehomeVault(ctx, tx, org, id, user, keepsFiles); err != nil && !errors.Is(err, ErrQuota) {
 				return nil, err
 			}
 		}

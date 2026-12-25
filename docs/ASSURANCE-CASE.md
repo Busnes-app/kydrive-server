@@ -219,7 +219,7 @@ contains sealed drafts/ciphertext only. The queue and pointer contain opaque IDs
 Erasure fences publishers, removes their rows and destroys the key. It then hides every
 current object under the org prefix with plain deletes (delete markers). The hosted app key
 may not delete object versions (ky-kubernetes `docs/HOSTED-BACKUPS.md`), so the hidden
-versions stay, sealed under the destroyed key, until the bucket lifecycle expires them 35 days
+versions stay, sealed under the destroyed key, until the bucket lifecycle expires them 32 days
 later. A storage failure never holds back the rows, the key or `purged=1`: the purge records no
 storage estimate and retries the objects on later passes. Platform staff read
 `GET /api/drive/erasure-status`. Its `storage_erasure_due_at` is a conditional lifecycle

@@ -26,8 +26,8 @@ func (s ScopedStore) ForOrg(org string) Store {
 	}
 	return st
 }
-func (s ScopedStore) Create(context.Context) (Draft, error)        { return nil, fs.ErrPermission }
-func (s ScopedStore) Open(context.Context, string) (Object, error) { return nil, fs.ErrPermission }
+func (s ScopedStore) Create(context.Context, string) (Draft, error) { return nil, fs.ErrPermission }
+func (s ScopedStore) Open(context.Context, string) (Object, error)  { return nil, fs.ErrPermission }
 func (s ScopedStore) Remove(ctx context.Context, names ...string) error {
 	if len(names) == 0 {
 		return nil
@@ -95,7 +95,7 @@ func EachTree(ctx context.Context, t Tree, fn func(Tree) error) error {
 
 type failedStore struct{ err error }
 
-func (s failedStore) Create(context.Context) (Draft, error)                     { return nil, s.err }
+func (s failedStore) Create(context.Context, string) (Draft, error)             { return nil, s.err }
 func (s failedStore) Open(context.Context, string) (Object, error)              { return nil, s.err }
 func (s failedStore) Remove(context.Context, ...string) error                   { return s.err }
 func (s failedStore) List(context.Context, func(string, time.Time) error) error { return s.err }
