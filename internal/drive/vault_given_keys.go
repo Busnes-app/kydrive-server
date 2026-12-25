@@ -177,8 +177,8 @@ func lostKeys(ctx context.Context, q *sql.Tx, org string, given []GivenKey) ([]G
 
 // memberKeys are the fingerprints of one member's keys in a vault's records, and the newest of them.
 type memberKeys struct {
-	any    map[string]bool
-	newest string
+	any, ignored map[string]bool
+	newest       string
 }
 
 func (n memberKeys) leadsTo(g GivenKey) bool {
@@ -189,31 +189,45 @@ func (n memberKeys) leadsTo(g GivenKey) bool {
 }
 
 // namedKeys are the keys that vault id's records up to sequence name, by member. A record that only a
-// manager's word brought back (vaultReplayedSchema) names none: it could make any key somebody's.
+// manager's word brought back (vaultReplayedSchema) names none: it could make any key somebody's. Every
+// record repeats all members, so a key counts only from the record that brings it, and one that such a
+// record brought first never does.
 func namedKeys(ctx context.Context, q *sql.Tx, org, id string, sequence int64) (map[string]memberKeys, error) {
-	rows, err := q.QueryContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence<=? AND replayed<2 ORDER BY sequence`, org, id, sequence)
+	rows, err := q.QueryContext(ctx, `SELECT body,replayed FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence<=? ORDER BY sequence`, org, id, sequence)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]memberKeys{}
+	out, before := map[string]memberKeys{}, map[string]string{}
 	for rows.Next() {
 		var body []byte
+		var replayed int
 		var r vault.Record
-		if err := rows.Scan(&body); err != nil {
+		if err := rows.Scan(&body, &replayed); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(body, &r); err != nil {
 			return nil, err
 		}
+		now := make(map[string]string, len(r.State.Members))
 		for _, m := range r.State.Members {
-			n := out[m.User]
-			if n.any == nil {
-				n.any = map[string]bool{}
+			now[m.User] = m.Fingerprint
+			if before[m.User] == m.Fingerprint {
+				continue
 			}
-			n.any[m.Fingerprint], n.newest = true, m.Fingerprint
+			n, ok := out[m.User]
+			if !ok {
+				n.any, n.ignored = map[string]bool{}, map[string]bool{}
+			}
+			switch {
+			case replayed < 2 && !n.ignored[m.Fingerprint]:
+				n.any[m.Fingerprint], n.newest = true, m.Fingerprint
+			case !n.any[m.Fingerprint]:
+				n.ignored[m.Fingerprint] = true
+			}
 			out[m.User] = n
 		}
+		before = now
 	}
 	return out, rows.Err()
 }

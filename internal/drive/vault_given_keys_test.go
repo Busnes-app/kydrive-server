@@ -134,6 +134,55 @@ func TestLostKeysOfGoneMembersComeBack(t *testing.T) {
 	opens(true, "at last")
 }
 
+// Every record repeats all members, so what only a manager's word brought back names nobody in the
+// records after it either.
+func TestKeysOnAManagersWordStayOut(t *testing.T) {
+	t.Parallel()
+	p := newVaultPeople(t, "m_1", "m_2", "m_3", "m_4", "m_5", "m_6")
+	founder := p.pin("m_1")
+	id := p.create(t, "m_1", [2]string{"m_2", vault.Editor}, [2]string{"m_3", vault.Reader}, [2]string{"m_4", vault.Reader})
+	first := vault.Key(p.id["m_3"].PublicKey())
+	replaced := p.replaceKey(t, "m_3")
+	r, err := recoveryMust(p.open("m_1", id, p.id["m_1"], founder)).Rekey(vaultclient.MemberPin{User: "m_3", Fingerprint: replaced.PublicKey().Fingerprint()}, replaced.PublicKey(), nil)
+	p.commit(t, "m_1", r, err)
+	// m_5 stands for somebody whose key the manager made up.
+	p.id["m_5"] = p.replaceKey(t, "m_5")
+	planted, _, err := p.d.VaultRecoveryHistory(p.ctx, "m_2", "m_5", "", 0)
+	noErr(t, "chain", err)
+	s := recoveryMust(p.open("m_1", id, p.id["m_1"], founder))
+	p.add(t, s, "m_1", "m_5", vault.Reader)
+	word := p.count(t, `SELECT MAX(sequence) FROM drive_vault_records WHERE vault_id=?`, id)
+	p.exec(t, `UPDATE drive_vault_records SET replayed=2 WHERE vault_id=? AND sequence=?`, id, word)
+
+	// An ordinary record after it: the server takes it, though nobody has the key of m_5 any more.
+	next, err := recoveryMust(p.open("m_1", id, p.id["m_1"], founder)).ChangeMembership(vaultclient.MembershipChange{Action: "add", Target: p.pin("m_6"), Key: p.id["m_6"].PublicKey(), Role: vault.Reader})
+	p.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-m_3',?,1),('sub-m_4',?,2),('sub-m_5',?,3)`, p.org, p.org, p.org)
+	p.exec(t, `DELETE FROM drive_vault_recovery`)
+	p.exec(t, `DELETE FROM drive_vault_user_keys WHERE user_id IN ('m_3','m_4','m_5')`)
+	p.commit(t, "m_1", next, err)
+	if n := p.count(t, `SELECT COUNT(*) FROM drive_vault_records WHERE vault_id=? AND sequence>? AND replayed=0`, id, word); n != 1 {
+		t.Fatalf("%d ordinary records after it", n)
+	}
+
+	key := vault.Key(p.id["m_5"].PublicKey())
+	noErr(t, "alone", p.d.GiveVaultKeys(p.ctx, "m_1", id, []drive.GivenKey{{User: "m_5", Key: key}}))
+	noErr(t, "with its chain", p.d.GiveVaultKeys(p.ctx, "m_1", id, []drive.GivenKey{{User: "m_5", Key: key, Chain: planted}}))
+	if p.keys(t, "m_5") != 0 || p.count(t, `SELECT COUNT(*) FROM drive_vault_recovery`) != 0 {
+		t.Fatal("a key was stored that only a manager's word named")
+	}
+	// What was named before it still counts, and stays the newest though that record went back to an older key.
+	now := vault.Key(replaced.PublicKey())
+	p.exec(t, `UPDATE drive_vault_records SET body=REPLACE(body,?,?) WHERE vault_id=? AND sequence>=?`, now.Fingerprint(), first.Fingerprint(), id, word)
+	noErr(t, "an older key", p.d.GiveVaultKeys(p.ctx, "m_2", id, []drive.GivenKey{{User: "m_3", Key: first}}))
+	if p.keys(t, "m_3") != 0 {
+		t.Fatal("a manager's word made an older key the newest")
+	}
+	noErr(t, "keys from before", p.d.GiveVaultKeys(p.ctx, "m_2", id, []drive.GivenKey{{User: "m_3", Key: now}, {User: "m_4", Key: vault.Key(p.id["m_4"].PublicKey())}}))
+	if p.keys(t, "m_3") != 1 || p.keys(t, "m_4") != 1 {
+		t.Fatal("a key named before it did not come back")
+	}
+}
+
 // The public recovery records of somebody who is gone come back in parts, from different devices, and
 // what is stored first never keeps the true chain out.
 func TestGivenChainsJoinOnlyWhatFits(t *testing.T) {
