@@ -141,6 +141,30 @@ func TestPhonesOfADeletedOrganization(t *testing.T) { // not parallel: newFakeKy
 		g.m.exec(t, `ALTER TABLE drive_ended_devices RENAME TO unreadable`)
 		g.told("the records can't be read", g.phone, "later")
 	})
+	// KyIdentity's word about a member still arrives, and is not answered with an error, which it would
+	// send again: the org takes no more log rows, but the sessions and tokens end.
+	for name, word := range map[string]struct {
+		event, body string
+	}{
+		"two-step reset": {"user.mfa_reset", scimBody("fay", true, 2, erasedOrg)},
+		"sign in again":  {"user.updated", reasonBody("fay", false, 2, erasedOrg, `"sign_in_again"`)},
+	} {
+		t.Run(name+" between the deletion and the purge", func(t *testing.T) {
+			g := newGoneOrg(t)
+			g.poll("deleted")
+			g.m.exec(t, `UPDATE drive_devices SET revoked_at=0,wipe=0 WHERE platform='windows'`) // still linked, as on an old server
+			if w := hook(t, g.m.srv, word.event, word.body); w.Code != http.StatusOK {
+				t.Fatalf("%s: %d %s", word.event, w.Code, w.Body)
+			}
+			if n := g.m.count(t, `SELECT COUNT(*) FROM sessions WHERE user_id IN (SELECT id FROM users WHERE org_id=?)`, erasedOrg); n != 0 {
+				t.Fatalf("%d sessions left", n)
+			}
+			if n := g.m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE org_id=? AND revoked_at=0`, erasedOrg); n != 0 {
+				t.Fatalf("%d devices still linked", n)
+			}
+			g.told(word.event, g.phone, "wipe")
+		})
+	}
 	// Nothing was said about the member; the org list alone tells.
 	for _, before := range []string{"active", "suspended"} {
 		t.Run("from "+before+" straight to deleted", func(t *testing.T) {
