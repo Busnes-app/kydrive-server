@@ -136,7 +136,7 @@ func TestWebSeenCost(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if _, err := s.OpenHistory(vaultclient.HistoryInput{Invite: sc.Config.Invite, Records: served.Membership, Keys: sc.Config.Keys,
+		if _, err := s.OpenHistory(vaultclient.HistoryInput{Kind: sc.Config.Kind, Invite: sc.Config.Invite, Records: served.Membership, Keys: sc.Config.Keys,
 			Checkpoint: served.MembershipCheckpoint, WitnessKey: sc.Config.WitnessKey, Pin: sc.Stored.MembershipPin, Pins: nil}); err != nil {
 			return err
 		}

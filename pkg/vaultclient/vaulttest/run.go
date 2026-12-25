@@ -192,7 +192,7 @@ func verifyRestart(cfg Config, served Served, r vault.FeedRestart) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.OpenHistory(vaultclient.HistoryInput{Invite: cfg.Invite, Records: served.Membership, Keys: cfg.Keys,
+	if _, err := s.OpenHistory(vaultclient.HistoryInput{Kind: cfg.Kind, Invite: cfg.Invite, Records: served.Membership, Keys: cfg.Keys,
 		Checkpoint: served.MembershipCheckpoint, WitnessKey: cfg.WitnessKey, FirstOpen: true}); err != nil {
 		return fmt.Errorf("verify restart: %w", err)
 	}

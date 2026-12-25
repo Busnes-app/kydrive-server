@@ -22,8 +22,10 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - Revision bytes go through `kyDriveVaultBytes` with `js.CopyBytesToGo`/`CopyBytesToJS`, never
   base64. Handles are small integers, at most `maxStreams`; an error, `End`, `closeVault` or
   `unlock` frees them. A caller discards all plaintext from a handle whose `openEnd` failed.
-- `createVault` takes `{ Kind }` and signs nothing without it; `vaultKind` answers the open
-  vault's kind as its founder signed it, for the page's rules about members.
+- `createVault` takes `{ Kind }` and signs nothing without it. `verifyHistory` and `openVault` take
+  the `Kind` the page opens the vault as, the async actions the same in `Config.kind`; a vault signed
+  for the other kind is refused. `vaultKind` answers the open vault's kind, for the page's rules
+  about members.
 - `xwingGenerate` and `xwingOpen` are the keyring handoff's X-Wing adapter (`ky-ui` `keyring`): a fresh pair, and a packet opened with a seed, info and AAD. The seed stays in the page for one sign-in. `TestXWingForKeyringHandoff`.
 - `keepKey` seals the account's key from an earlier link's sealed key under the browser's new link,
   for a server that no longer knows the old one, only for the same account (`TestKeepKey`).

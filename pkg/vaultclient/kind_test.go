@@ -1,6 +1,7 @@
 package vaultclient
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -54,10 +55,32 @@ func TestHistoryIsOfOneKind(t *testing.T) {
 		id, _ := GenerateIdentity()
 		v.keys["usr_new"] = id.PublicKey()
 		add := must(v.mgr.ChangeMembership(MembershipChange{Action: "add", Target: MemberPin{User: "usr_new", Fingerprint: id.PublicKey().Fingerprint()}, Key: id.PublicKey(), Clicked: id.PublicKey().Fingerprint()}))
+		history := func(as vault.Kind, records ...vault.Record) HistoryInput {
+			return HistoryInput{Kind: as, Invite: Invitation{Vault: v.records[0].Vault, Owner: MemberPin{User: "usr_mgr", Fingerprint: v.keys["usr_mgr"].Fingerprint()}},
+				Records: append(slices.Clone(v.records), records...), Keys: v.keys, FirstOpen: true}
+		}
 		open := func(records ...vault.Record) error {
-			_, err := v.ed.VerifyHistory(HistoryInput{Invite: Invitation{Vault: v.records[0].Vault, Owner: MemberPin{User: "usr_mgr", Fingerprint: v.keys["usr_mgr"].Fingerprint()}},
-				Records: append(slices.Clone(v.records), records...), Keys: v.keys, FirstOpen: true})
+			_, err := v.ed.VerifyHistory(history(kind, records...))
 			return err
+		}
+		// Opened as anything but what it is, by a member or a manager, the vault leaves no trace: no
+		// open vault and no floor. Each says which kind it means; there is no default.
+		for _, as := range []vault.Kind{other, "", "group"} {
+			for _, b := range []*Session{v.ed, v.mgr} {
+				fresh := &Session{user: b.user, org: b.org, member: b.member, signing: b.signing}
+				in := history(as)
+				_, verify := fresh.VerifyHistory(in)
+				_, opened := fresh.OpenHistory(in)
+				_, replay := fresh.ConfirmReplay(in, vault.Head{})
+				for what, err := range map[string]error{"verified": verify, "opened": opened, "replayed": replay} {
+					if err == nil || errors.Is(err, errCheckpoint) {
+						t.Errorf("a %s vault was %s as %q: %v", kind, what, as, err)
+					}
+				}
+				if fresh.active != nil || len(fresh.floor) != 0 || fresh.witnessed != 0 {
+					t.Errorf("a %s vault opened as %q left a trace", kind, as)
+				}
+			}
 		}
 		if err := open(add); err != nil {
 			t.Fatalf("%s: %v", kind, err)

@@ -42,16 +42,8 @@ func (k Kind) domain() string {
 	return ""
 }
 
-// KindOf is the kind of the history that starts with first, by its founder's signature, or ""
-// if the founder signed it for neither.
-func KindOf(first Record, founder *hybridsig.PublicKey) Kind {
-	for _, k := range []Kind{Workspace, People} {
-		if k.Signed(first, founder) {
-			return k
-		}
-	}
-	return ""
-}
+// Valid reports whether k is a kind there is.
+func (k Kind) Valid() bool { return k.domain() != "" }
 
 // Member holds a public-key fingerprint and ciphertext for one user.
 type Member struct {
@@ -164,10 +156,7 @@ func (r Record) valid() bool {
 // A replaying client also checks every new generation recipient against all recipients it
 // verified earlier. The database prevents reuse across committed vault generations.
 func (k Kind) Verify(before *Record, after Record, signer *hybridsig.PublicKey) error {
-	if !k.Signed(after, signer) {
-		return ErrInvalid
-	}
-	if !after.valid() {
+	if !after.valid() || !k.Signed(after, signer) {
 		return ErrInvalid
 	}
 	if before == nil {

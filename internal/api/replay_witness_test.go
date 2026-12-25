@@ -44,7 +44,7 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	var records []vault.Record
 	input := func(cp vault.Checkpoint) vaultclient.HistoryInput {
 		head, seen := device.Head()
-		in := vaultclient.HistoryInput{Invite: vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
+		in := vaultclient.HistoryInput{Kind: vault.Workspace, Invite: vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
 			Records: records, Keys: map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), eve: eveKey.PublicKey()},
 			Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()), FirstOpen: !seen}
 		if seen {
@@ -227,6 +227,7 @@ func TestVaultConfirmHeadBindsTargetAndManagerStages(t *testing.T) {
 	historyFor := func(sess *vaultclient.Session, recs []vault.Record, cp vault.Checkpoint) vaultclient.HistoryInput {
 		head, seen := sess.Head()
 		in := vaultclient.HistoryInput{
+			Kind:       vault.Workspace,
 			Invite:     vaultclient.Invitation{Vault: recs[0].Vault, Owner: pin(mgrAUser, mgrAKey.PublicKey())},
 			Records:    recs,
 			Keys:       keys,
@@ -431,6 +432,7 @@ func TestVaultReplayAfterKeyRotationAndCapsuleRestore(t *testing.T) {
 		}
 		cp := must(oldWitness.Advance(ctx, head.Log, receipts))
 		must(device.OpenHistory(vaultclient.HistoryInput{
+			Kind:       vault.Workspace,
 			Invite:     vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
 			Records:    records,
 			Keys:       map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), eve: eveKey.PublicKey()},
@@ -484,6 +486,7 @@ func TestVaultReplayAfterKeyRotationAndCapsuleRestore(t *testing.T) {
 	replay(eveDevice, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, ConfirmHead: &before}, 403)
 	// The manager confirms `before` explicitly.
 	in := vaultclient.HistoryInput{
+		Kind:       vault.Workspace,
 		Invite:     vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
 		Records:    records,
 		Keys:       map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), eve: eveKey.PublicKey()},
@@ -535,6 +538,7 @@ func TestVaultLostWitnessNonManagerCannotStageOrDelete(t *testing.T) {
 		cp := must(witness.Advance(ctx, head.Log, receipts))
 		h, seen := sessA.Head()
 		in := vaultclient.HistoryInput{
+			Kind:       vault.Workspace,
 			Invite:     vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(mgrAUser, mgrAKey.PublicKey())},
 			Records:    records,
 			Keys:       keys,

@@ -193,8 +193,10 @@ and the WebAssembly adapter.
   waits on a JavaScript event.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
   rotates the key as `vault.Kind.Verify` requires.
-- `CreateVault` takes the vault's kind; an open vault has the kind its founder signed
-  (`Session.Kind`), and `ChangeMembership` and `Rekey` sign for it. In a `People` vault `add` and
+- `HistoryInput.Kind` is what the caller opens the vault as, never the server's word. It has no
+  default, and a history signed for the other kind is refused before a floor, a pin or a record is
+  touched. `vaulttest.Config.Kind` is the same for a device (`kind/` scenarios).
+- `CreateVault` takes the vault's kind; an open vault has that kind (`Session.Kind`), and `ChangeMembership` and `Rekey` sign for it. In a `People` vault `add` and
   a higher role need `Clicked`, the fingerprint of the key shown beside the person the manager
   chose: no code may fill it in from a server's list.
 - `CreatePeopleFolder` makes the first record of a people folder and its `vault.FolderName` together;
