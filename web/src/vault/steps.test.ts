@@ -44,11 +44,13 @@ const count = (kind: RegExp) => asked.filter(a => kind.test(a)).length;
 const atTheEnd = ['GET /api/vault-seen-witness/seen-0', 'GET /api/vault-witness/feed-:id', 'GET /api/vault-witness/feed-:id-1', 'GET /api/vault-witness/log-:id'];
 const members = /^GET .*witness\/log-/, feedWitness = /^GET .*vault-witness\/feed-:id$/, nextEpoch = /^GET .*vault-witness\/feed-:id-1$/, receipts = /feed\/receipts/;
 
-it('uploads a small file in 27 rounds of requests', async () => {
+it('uploads a small file in 26 rounds of requests', async () => {
   const { s, vault } = await ready();
   await s.upload(vault, '', new File([new Uint8Array(64 << 10)], 'small.bin'), 'small.bin', () => {});
-  // It was 56 rounds and 57 requests while each check asked for the same thing up to four times.
-  expect([rounds, asked.length]).toEqual([27, 51]);
+  // It was 56 rounds and 57 requests while each check asked for the same thing up to four times. One
+  // round asks for the page's turn; nothing waits for the answer to its end.
+  // The receipts are asked for together with the witness's checkpoint, once in each of the two checks after a write.
+  expect([rounds, asked.length]).toEqual([26, 53]);
   expect(s.list('').map(i => i.name)).toEqual(['first', 'small.bin']);
 });
 

@@ -310,6 +310,13 @@ Own drive schema and domain operations over the application's database and blob 
   them anew (`KeepUnplaced`). An open upload keeps the file. It goes through all due files page by
   page, past one that fails (`TestPurgeUnplacedGoesOn`), and locks the quota before the vault's row. The mark stays as `purged`, and the ID then takes neither a place nor a version. A file
   from before schema 64 has no mark and is never deleted (`TestUnplacedFilesAreCleanedUp`).
+- Schema 65 (`vault_turns.go`): `drive_vault_turns` is each vault's line of devices about to save.
+  `TakeVaultTurn` joins it or renews (whoever may write to the vault): first come, first served, by the
+  database's clock. A waiting device that has not asked for 3 s is dropped, a turn ends 15 s after its last renewal and
+  after 2 minutes in any case, and a device has at most 8 places. On PostgreSQL an advisory lock per
+  vault orders the requests, not the vault's row, which the saves lock. A turn gives no right:
+  **never make a write depend on it**, every check stays as it is and answers a save without one.
+  Tests: `internal/api/vault_turns_test.go`.
 - `VaultPurged` names the purged items, `PurgedPage` at a time; an export-only caller may ask too. The trash age leaves no feed entry, so the page's trash,
   read from the feed, asks for them.
 - `VaultWitnessLog` tells which witness logs a member may ask for: the vault's membership log, and

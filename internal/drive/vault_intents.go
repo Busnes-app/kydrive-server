@@ -251,9 +251,15 @@ func (s *Store) CancelVaultIntent(ctx context.Context, user, id, intent string) 
 
 // PruneVaultIntents deletes, at now, the outcomes whose ID's time is more than
 // VaultIntentRetention plus intentPruneMargin ago: by then every cancel of them answers
-// IntentExpired, and no write can carry them.
+// IntentExpired, and no write can carry them. The turns nobody gave back go too, after
+// turnsLeft (TakeVaultTurn drops them itself where somebody still saves).
 func (s *Store) PruneVaultIntents(ctx context.Context, now time.Time) error {
 	cutoff := now.Add(-VaultIntentRetention - intentPruneMargin)
-	_, err := s.db.ExecContext(ctx, `DELETE FROM drive_vault_intents WHERE intent_ms<?`, cutoff.UnixMilli())
-	return err
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM drive_vault_intents WHERE intent_ms<?`, cutoff.UnixMilli()); err != nil {
+		return err
+	}
+	return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_turns WHERE seen<?`, now.Add(-turnsLeft).UnixMilli())
+		return err
+	})
 }

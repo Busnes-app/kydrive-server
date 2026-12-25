@@ -138,7 +138,9 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const [edit, setEdit] = useState<Edit | null>(null);
   const [uploads, setUploads] = useState<Upload[]>([]);
   // saving: the session has a write or an upload under way (VaultSession.isSaving).
+  // ahead: how many others save before it, once it has waited a while for its turn.
   const [saving, setSaving] = useState(false);
+  const [ahead, setAhead] = useState(0);
   const [clash, setClash] = useState<{ names: string[]; answer: (c: 'replace' | 'keep' | 'cancel') => void } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [everything, setEverything] = useState(false);
@@ -167,8 +169,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // whose version is saved but whose file is not yet placed in its folder would be lost.
   useEffect(() => {
     if (!session) return;
-    setSaving(session.isSaving());
-    return session.onSaving(setSaving);
+    setSaving(session.isSaving()); setAhead(0);
+    return session.onSaving((on, before) => { setSaving(on); setAhead(before); });
   }, [session]);
   useEffect(() => {
     if (!saving) return;
@@ -751,7 +753,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     onDrop={e => { setDragging(false); if (!canDrop(e.dataTransfer)) return; e.preventDefault(); void upload(fromDataTransfer(e.dataTransfer)); }}>
     {trash && <div className="drive-trash-banner"><p>Restore deleted items or delete them permanently.</p>
       <div className="drive-toolbar-actions"><button className="btn-secondary" onClick={leaveTrash}><ArrowLeft size={16} aria-hidden="true" />Back to files</button></div></div>}
-    {saving && <p className="drive-saving" role="status">Still saving. Keep this page open until it finishes.</p>}
+    {saving && <p className="drive-saving" role="status">{ahead === 0 ? 'Still saving.' : ahead === 1 ? 'Someone else is saving in this folder. Yours is next in line.' : `Others are saving in this folder. ${ahead} come before you.`} Keep this page open until it finishes.</p>}
     {uploads.length > 0 && <section className="drive-uploads" aria-label="Uploads">
       <div className="drive-uploads-head"><span role="status">{finished === uploads.length ? `${finished} ${finished === 1 ? 'file' : 'files'} uploaded` : `Uploading ${finished} of ${uploads.length}`}</span>
         {finished > 0 && <button className="btn-ghost btn-sm" onClick={() => setUploads(us => us.filter(u => !u.done))}>Clear finished</button>}</div>
