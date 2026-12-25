@@ -5,7 +5,8 @@ checkpoint those records. Linked devices can store immutable ciphertext versions
 bind a CryptPad editing session to a signed vault head.
 
 Every record is signed for one kind of vault, for good. The server takes records of the kind
-`workspace` only. Clients can read the other kind, `people`, which is not in use yet.
+`workspace` only. Clients can read the other kind, `people`, which is not in use yet. A client says
+which kind it opens (`HistoryInput.Kind`), and a vault signed for the other one is refused.
 
 ## Start a fixture
 

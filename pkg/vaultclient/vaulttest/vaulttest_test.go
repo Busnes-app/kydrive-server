@@ -68,7 +68,7 @@ func (k keeper) start(st Served) *vaultclient.Tree {
 	if err != nil {
 		return nil
 	}
-	if _, err := s.OpenHistory(vaultclient.HistoryInput{Invite: k.cfg.Invite, Records: st.Membership, Keys: k.cfg.Keys, Recovery: k.cfg.Recovery, Checkpoint: st.MembershipCheckpoint,
+	if _, err := s.OpenHistory(vaultclient.HistoryInput{Kind: k.cfg.Kind, Invite: k.cfg.Invite, Records: st.Membership, Keys: k.cfg.Keys, Recovery: k.cfg.Recovery, Checkpoint: st.MembershipCheckpoint,
 		WitnessKey: k.cfg.WitnessKey, FirstOpen: true}); err != nil {
 		return nil
 	}
@@ -183,7 +183,7 @@ func TestFeedInPartsConformance(t *testing.T) {
 // A part that is lost or does not verify takes the parts before it along: nothing is shown and
 // nothing kept, so the next open reads everything again.
 func TestFeedPartFailureKeepsNothing(t *testing.T) {
-	w, err := newWorld(time.Now())
+	w, err := newWorld(time.Now(), vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func (p *restarted) MoreFeed() ([]vault.FeedEntry, error) {
 // A whole feed that comes in answer to a continuation counts only once every part of it was read,
 // also when its first part continues what was kept.
 func TestWholeAnswerIsReadToItsEnd(t *testing.T) {
-	w, err := newWorld(time.Now())
+	w, err := newWorld(time.Now(), vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func (s *swapped) FeedAfter(int64, []int64) ([]vault.FeedEntry, bool, error) {
 // An answer that does not continue the kept feed is worth one read of the whole feed, whose
 // outcome counts. What is kept after an open is what the next one may continue.
 func TestKeptFeedIsReadWholeOnce(t *testing.T) {
-	w, err := newWorld(time.Now())
+	w, err := newWorld(time.Now(), vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +693,7 @@ func TestPinnedSeenRecordUnavailable(t *testing.T) {
 // The test-only signer encodes exactly as the writer does: an entry it forges with the
 // writer's rules verifies, so its refused entries are refused for the rule they break.
 func TestForgeMatchesWriter(t *testing.T) {
-	w, err := newWorld(time.Now())
+	w, err := newWorld(time.Now(), vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1323,7 +1323,7 @@ func keptAt(t *testing.T, w *world, entries []vault.FeedEntry) (*Reference, *Ser
 // goes on showing, and signs over, exactly what it verified, and the next read of the whole feed
 // refuses the change, on this device or another.
 func TestKeptFeedShowsOnlyWhatItVerified(t *testing.T) {
-	w, err := newWorld(time.Now())
+	w, err := newWorld(time.Now(), vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1367,7 +1367,7 @@ func TestKeptFeedShowsOnlyWhatItVerified(t *testing.T) {
 // After a restore the last entry a device kept can stand at its place again, in the next epoch:
 // the answer continues what it kept, and only the whole feed shows the restart it has to ask about.
 func TestKeptFeedAsksAfterARestoreThatEndsAlike(t *testing.T) {
-	w, err := newWorld(time.Now())
+	w, err := newWorld(time.Now(), vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1405,7 +1405,7 @@ func (noPut) PutSeen(vaultclient.SeenWrite, int64, string) (string, error) { ret
 // A write refused and saved all the same is named by the open that ends, not lost to one that stores
 // the next refusal and stops.
 func TestLateWriteOutlivesAnOpenThatStops(t *testing.T) {
-	w, err := newWorld(time.Now())
+	w, err := newWorld(time.Now(), vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}

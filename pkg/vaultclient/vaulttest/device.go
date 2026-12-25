@@ -419,7 +419,7 @@ func (r *Reference) open(t Transport) (*opened, error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	in := vaultclient.HistoryInput{Invite: r.cfg.Invite, Records: records, Keys: r.cfg.Keys, Recovery: r.cfg.Recovery, Checkpoint: cp,
+	in := vaultclient.HistoryInput{Kind: r.cfg.Kind, Invite: r.cfg.Invite, Records: records, Keys: r.cfg.Keys, Recovery: r.cfg.Recovery, Checkpoint: cp,
 		WitnessKey: r.cfg.WitnessKey, Pin: st.MembershipPin, FirstOpen: st.MembershipPin == nil}
 	if slot := o.slot(r.vault()); slot != nil {
 		in.Pins = []vault.Head{slot.Membership}

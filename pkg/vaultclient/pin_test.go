@@ -51,7 +51,7 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 		return must(witness.Advance(ctx, log, receipts))
 	}
 	input := func(records []vault.Record, pin *vault.Head) HistoryInput {
-		return HistoryInput{Invite: invite, Records: records, Keys: keys, Pin: pin, FirstOpen: pin == nil,
+		return HistoryInput{Kind: vault.Workspace, Invite: invite, Records: records, Keys: keys, Pin: pin, FirstOpen: pin == nil,
 			WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()), Checkpoint: must(witness.Current(ctx, log))}
 	}
 	open := func(records []vault.Record, pin *vault.Head) error {
@@ -128,7 +128,7 @@ func TestPinRefusesRolledBackWitness(t *testing.T) {
 	}
 
 	verify := func(pin vault.Head) error {
-		_, err := must(NewSession("mgr", org, mgrID)).VerifyHistory(HistoryInput{Invite: invite, Records: records, Keys: keys, Pin: &pin})
+		_, err := must(NewSession("mgr", org, mgrID)).VerifyHistory(HistoryInput{Kind: vault.Workspace, Invite: invite, Records: records, Keys: keys, Pin: &pin})
 		return err
 	}
 	if err := verify(pin); err != nil {
@@ -162,7 +162,7 @@ func TestPinAcceptsHonestWitnessRestore(t *testing.T) {
 	log := create.Link().Hash()
 	keys := map[string]MemberKey{"mgr": mgrID.PublicKey(), "member": memberID.PublicKey()}
 	in := func(records []vault.Record, pin *vault.Head) HistoryInput {
-		return HistoryInput{Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
+		return HistoryInput{Kind: vault.Workspace, Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
 			Records: records, Keys: keys, Pin: pin, FirstOpen: pin == nil, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes())}
 	}
 	receipts := func(records []vault.Record) []vault.Receipt {

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
@@ -26,7 +27,11 @@ type treeVault struct {
 func openTest(t *testing.T, b *Session, records []vault.Record, keys map[string]MemberKey) {
 	t.Helper()
 	pin := MemberPin{User: records[0].Signer, Fingerprint: records[0].State.Members[0].Fingerprint}
-	verified, err := b.verifyHistory(HistoryInput{FirstOpen: true, Invite: Invitation{Vault: records[0].Vault, Owner: pin}, Records: records, Keys: keys})
+	kind, founder := vault.Workspace, must(hybridsig.ParsePublicKey(keys[records[0].Signer].Signing))
+	if vault.People.Signed(records[0], founder) {
+		kind = vault.People
+	}
+	verified, err := b.verifyHistory(HistoryInput{Kind: kind, FirstOpen: true, Invite: Invitation{Vault: records[0].Vault, Owner: pin}, Records: records, Keys: keys})
 	if err != nil {
 		t.Fatal(err)
 	}

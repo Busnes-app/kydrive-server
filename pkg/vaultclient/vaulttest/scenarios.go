@@ -19,7 +19,7 @@ func Generate(now time.Time) (Fixtures, error) {
 	if err != nil {
 		return Fixtures{}, err
 	}
-	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.places, g.cancelled, g.evidence, g.limits, g.recovery} {
+	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.places, g.cancelled, g.evidence, g.limits, g.recovery, g.kinds} {
 		if err := add(); err != nil {
 			return Fixtures{}, err
 		}
@@ -46,7 +46,7 @@ type generator struct {
 }
 
 func newGenerator(now time.Time) (*generator, error) {
-	w, err := newWorld(now)
+	w, err := newWorld(now, vault.Workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -206,6 +206,38 @@ func (g *generator) witnessed(entries []vault.FeedEntry, override map[int64]vaul
 		h[e] = head
 	}
 	return h
+}
+
+// kinds serves a vault of one kind to a device that opens it as the other. The vault is genuine and
+// the account is a member, so nothing else is wrong with it.
+func (g *generator) kinds() error {
+	w, err := newWorld(g.now, vault.People)
+	if err != nil {
+		return err
+	}
+	e, err := w.change(w.tree, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: uuid.NewString(), Name: "Receipts"})
+	if err != nil {
+		return err
+	}
+	if err := w.push(e); err != nil {
+		return err
+	}
+	for _, c := range []struct {
+		name    string
+		w       *world
+		as      vault.Kind
+		entries []vault.FeedEntry
+	}{{"a-people-folder-as-a-workspace", w, vault.Workspace, w.entries}, {"a-workspace-as-a-people-folder", g.world, vault.People, g.full}} {
+		for _, user := range []string{editorUser, managerUser} {
+			cfg := c.w.config(user)
+			cfg.Kind = c.as
+			steps := g.open(withSeen(c.w.honest(c.entries), c.w.noRecord()), refusal(Refused, nil))
+			steps = append(steps, Step{Action: ActionRestore, Served: withSeen(c.w.honest(c.entries), c.w.noRecord()), Want: refusal(Refused, nil)})
+			g.add(Scenario{Name: "kind/" + c.name + "-" + map[string]string{editorUser: "editor", managerUser: "manager"}[user], Spec: "HistoryInput.Kind: a vault opens only as what its founder signed it for; else nothing is shown, stored, recorded or signed",
+				Config: cfg, Steps: steps})
+		}
+	}
+	return nil
 }
 
 func (g *generator) feed() error {

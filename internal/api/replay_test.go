@@ -416,7 +416,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 		must(witness.Advance(t.Context(), latest.Log, receipts))
 	}
 	cp := rewindVaultForReplay(t, testdb.Open(t, cfg.Database), create.Vault, snapshot, witness)
-	if _, err := lateSession.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
+	if _, err := lateSession.OpenHistory(vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true,
 		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: pin(manager, mgrKey.PublicKey())},
 		Records: records, Keys: map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), member: lateKey.PublicKey()},
 		Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()),
@@ -533,7 +533,7 @@ func TestVaultReplayErasedRekey(t *testing.T) {
 	}
 	db := testdb.Open(t, cfg.Database)
 	cp := rewindVaultForReplay(t, db, create.Vault, snapshot, witness)
-	if _, err := session.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
+	if _, err := session.OpenHistory(vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true,
 		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: owner},
 		Records: []vault.Record{create, add, rekey}, Keys: keys, Recovery: chains,
 		Checkpoint: cp, WitnessKey: f.wkey,

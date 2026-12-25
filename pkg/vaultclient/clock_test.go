@@ -38,7 +38,7 @@ func newClockScene(t *testing.T) *clockScene {
 	s.members, _ = v.mgr.Head()
 	s.feed = must(v.mgr.FeedHead(v.tree))
 	first := v.records[0]
-	s.in = HistoryInput{FirstOpen: true, Invite: Invitation{Vault: first.Vault, Owner: MemberPin{User: first.Signer, Fingerprint: first.State.Members[0].Fingerprint}},
+	s.in = HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: Invitation{Vault: first.Vault, Owner: MemberPin{User: first.Signer, Fingerprint: first.State.Members[0].Fingerprint}},
 		Records: v.records, Keys: v.keys, WitnessKey: base64.StdEncoding.EncodeToString(s.key.Public().Bytes())}
 	s.seen = newSeenServer(t, s.seenID)
 	s.seen.put(must(StartSeen(s.seenID, s.seen.org, s.seen.user, s.seen.device, 0, []SeenSlot{{Vault: first.Vault, Membership: s.members, Feed: s.feed}}, nil, 0, false)))
