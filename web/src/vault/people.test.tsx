@@ -827,6 +827,10 @@ describe('people folders: the pages', () => {
     fireEvent.click((await screen.findAllByRole('button', { name: 'Budget' }))[0]);
     expect(await screen.findByRole('heading', { name: 'Budget', level: 1 })).toBeTruthy();
     expect(screen.getAllByText('Shared folders').length).toBeGreaterThan(0);
+    // What one can take home includes them.
+    fireEvent.click(await screen.findByRole('button', { name: 'Download all my files' }));
+    expect(await screen.findByRole('checkbox', { name: 'Budget' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     // The button works from another page too: the drive opens with the dialog on it.
     fireEvent.click(screen.getAllByRole('button', { name: 'Shared with me' })[0]);
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'Budget', level: 1 })).toBeNull());

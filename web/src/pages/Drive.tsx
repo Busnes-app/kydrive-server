@@ -26,7 +26,7 @@ import { names } from '../brand';
 import { EncryptedDrive } from '../vault/EncryptedDrive';
 import { OtherVault } from '../vault/OtherVault';
 import { knownVault, vaultConfigFrom } from '../vault/client';
-import { DeletedFolder, NewFolder, loadFolders, titleOf } from '../vault/people';
+import { DeletedFolder, NewFolder, asWorkspace, loadFolders, titleOf } from '../vault/people';
 import type { PeopleFolder, VaultConfig, VaultSession } from '../vault/client';
 
 export type { Workspace } from './drive/client';
@@ -408,14 +408,14 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
       <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>{title}</h3><p>{body}</p></div></section>;
   }
-  const shownWorkspace: Workspace | undefined = shared ? { id: shared.id, vault: shared.id, name: titleOf(shared), role: shared.role, kind: 'shared', quota: 0, used: 0, trash_days: 0, keep_versions: 0, editors_share: false }
+  const shownWorkspace: Workspace | undefined = shared ? asWorkspace(shared)
     : current?.role && (hosted || userId && encrypted) ? current : undefined;
   if (shownWorkspace) {
     if (!vaultConfig || !userId) return <section className="page drive-page"><p role="status">Loading…</p></section>;
     return <>
       {farewell && <div style={{ marginBottom: '1rem' }}><Alert tone="info">{farewell} <button className="btn-link" onClick={() => setFarewell('')}>Close</button></Alert></div>}
       {shared?.deleted && vault ? <DeletedFolder session={vault} folder={shared} onRestored={() => { setFarewell(''); void loadShared().catch(() => {}); }} />
-        : <EncryptedDrive workspace={shownWorkspace} workspaces={workspaces} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === shownWorkspace.id} onUnlocked={unlocked}
+        : <EncryptedDrive workspace={shownWorkspace} workspaces={[...workspaces, ...(people?.folders ?? []).filter(f => !f.deleted).map(asWorkspace)]} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === shownWorkspace.id} onUnlocked={unlocked}
           shared={shared && { folder: shared, joined: () => { const at = joined.current; joined.current = null; return at?.id === shared.id ? at.names : []; }, reload: loadShared, onNewFolder: make ? () => onMakingFolder?.(true) : undefined,
             onOut: note => { opened.current = null; setFarewell(note); onSelectWorkspace(''); void loadShared().catch(() => {}); } }}
           onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}

@@ -4,7 +4,7 @@ import { FolderOpen, RotateCcw, UserPlus } from 'lucide-react';
 import { Alert } from '../components/Alert';
 import { Dialog, useConfirm } from '../components/Dialog';
 import { HttpError, list, person } from '../pages/drive/client';
-import type { Person } from '../pages/drive/client';
+import type { Person, Workspace } from '../pages/drive/client';
 import { DeviceWiped, isGone, otherKey } from './client';
 import type { Candidate, Checked, FolderMember, Invite, PeopleFolder, VaultSession } from './client';
 import { serial } from './serial';
@@ -14,6 +14,8 @@ import { serial } from './serial';
 
 export const FOLDER = 'Shared folder';
 export const titleOf = (f: PeopleFolder) => f.name || FOLDER;
+// asWorkspace shows a folder to what works with workspaces: its ID is its vault's.
+export const asWorkspace = (f: PeopleFolder): Workspace => ({ id: f.id, vault: f.id, name: titleOf(f), role: f.role, kind: 'shared', quota: 0, used: 0, trash_days: 0, keep_versions: 0, editors_share: false });
 const words = (names: string[]) => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
 // short is the start of a key's fingerprint, enough to notice that it changed, not to prove whose it is.
 const short = (fingerprint: string) => `key ${fingerprint.slice(0, 4)} ${fingerprint.slice(4, 8)}`.toUpperCase().replace('KEY', 'key');

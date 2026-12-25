@@ -8,6 +8,7 @@ import { knownVault, vaultConfigFrom, vaultSession } from '../vault/client';
 import type { VaultSession } from '../vault/client';
 import { DownloadAll, lostNote } from '../vault/DownloadAll';
 import { saveAs } from '../vault/EncryptedDrive';
+import { loadFolders, titleOf } from '../vault/people';
 import { currentKek, keyringScope, startSignIn, wrapFor } from '../vault/keyring';
 import { signInAfresh } from '../vault/signin';
 
@@ -40,6 +41,8 @@ export function ExportOnly({ user, onLogout }: { user: string; onLogout: () => v
       const s = await vaultSession(user, { ...config, read_only: true });
       s.useKeyring(wrapFor(kek));
       if (!s.isUnlocked()) await s.unlockReading(body => change('/api/devices/approve', 'POST', body));
+      // The server knows the folders people share only without their names. One whose name can't be read is listed too.
+      if (found.some(w => w.id === w.vault)) await loadFolders(s, folders => { if (live) setPlaces(found.map(w => { const f = folders.find(f => f.id === w.id); return f ? { ...w, name: titleOf(f) } : w; })); });
       if (live) setSession(s);
     })().catch(e => { if (live) fail(e); });
     return () => { live = false; };
