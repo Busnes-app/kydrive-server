@@ -73,6 +73,9 @@ func TestEraseKeepsFoundedVaults(t *testing.T) {
 	if !slices.Contains(blobs, drive.OrgBlob{Org: "org-a", ID: soloBlob}) {
 		t.Fatalf("blobs %v miss the sole-member vault's", blobs)
 	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_erasure_blobs WHERE subject='sub-a1' AND blob=?`, soloBlob) != 1 {
+		t.Fatal("the sole-member vault's blob is not on record")
+	}
 	if o.count(t, `SELECT COUNT(*) FROM drive_vault_user_keys WHERE user_id='a2'`) != 1 {
 		t.Fatal("erasing a1 took a2's vault key")
 	}
