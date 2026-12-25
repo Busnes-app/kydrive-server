@@ -615,6 +615,8 @@ func (s *Server) driveFileInfo(w http.ResponseWriter, r *http.Request) {
 		"name":      f.Name,
 		"size":      f.Size,
 		"revision":  f.Revision,
+		"digest":    f.Digest,
+		"modified":  f.Modified,
 		"mtime":     f.Mtime,
 		"editable":  canEdit,
 	})

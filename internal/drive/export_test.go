@@ -20,6 +20,9 @@ import (
 	"github.com/google/uuid"
 )
 
+// GrantingMembers is what counts as membership in a server (not test) binary.
+func GrantingMembers() string { return grantingMembers(false) }
+
 func PurgeFileUnauthorized(ctx context.Context, s *Store, id string) ([]string, error) {
 	var blobs []string
 	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
