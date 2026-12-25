@@ -1915,7 +1915,7 @@ export class VaultSession {
   // next call with the same kept. Only another key, or a session that is gone, has the file sealed
   // and uploaded anew, once by itself (Anew). A refusal starts over.
   async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean, why?: string) => void = () => {}, turn: (work: () => Promise<void>) => Promise<void> = work => work(), kept: Kept = {}): Promise<void> {
-    let resealed = false, waiting = false, checks = 0, races = 0, id = '';
+    let resealed = false, reopen = false, waiting = false, checks = 0, races = 0, id = '';
     const went = () => { if (waiting) { waiting = false; paused(false); } };
     // drop forgets what was sealed, and frees the room of its session.
     const drop = async () => {
@@ -1930,7 +1930,7 @@ export class VaultSession {
           return await turn(async () => {
             if (this.active) this.need(target);
             // An open that was cut short, by a stop, the clock or a lost connection, leaves no vault open.
-            if (!this.active) await this.reopen(target);
+            if (reopen || !this.active) { await this.reopen(target); reopen = false; }
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
             this.repeating.delete(id);
             this.repeating.add(id = sending.id);
@@ -1939,10 +1939,12 @@ export class VaultSession {
           });
         } catch (e) {
           const s = kept.sending, maybe = !!s && (s.asked || s.saved);
-          if (e instanceof Anew) { await drop(); if (resealed) throw e.why ?? e; resealed = true; continue; }
+          // Opening it again tells the witness of a new list of members that nobody told it of yet: without
+          // that every check here goes on with the old one, and the server refuses what is signed for it.
+          if (e instanceof Anew) { await drop(); if (resealed) throw e.why ?? e; resealed = true; reopen = !!e.why; continue; }
           if (e instanceof Raced) {
             if (++races === RACES) throw e;
-            if (races > 1) s!.counted = false;
+            if (races > 1) { s!.counted = false; reopen = true; }
             await pause(Math.random() * RACE_MS * races);
             continue;
           }
