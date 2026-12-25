@@ -371,7 +371,19 @@ func TestBrowserVaultActions(t *testing.T) {
 	if _, e := transfer("sealWrite", 3, []byte("x")); e != "" {
 		t.Fatal(e)
 	}
+	// What was verified of a feed stays for the next opening of the same vault, and for no other.
+	kept := uuid.NewString()
+	for _, next := range []string{kept, uuid.NewString()} {
+		b.kept, b.treeVault = vaultclient.NewTree(kept), kept
+		must(t, "closeVault", map[string]string{"Keep": next}, nil)
+		if (b.kept != nil) != (next == kept) || b.tree != nil {
+			t.Fatalf("closed for %v: kept %v", next == kept, b.kept != nil)
+		}
+	}
 	must(t, "closeVault", nil, nil)
+	if b.kept != nil {
+		t.Fatal("closeVault left the feed")
+	}
 	if _, e := transfer("sealWrite", 3, []byte("x")); e == "" || len(b.streams) != 0 {
 		t.Fatal("closeVault left handles open")
 	}

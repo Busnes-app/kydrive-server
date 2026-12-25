@@ -77,18 +77,21 @@ it('leaves the browser\'s other tabs alone while it waits', async () => {
   expect(request).toHaveBeenCalled();
 });
 
-it.each<[string, () => void]>([
-  ['an older server knows no turns', () => { fake.turns = null; }],
-  ['the server fails', () => { answer = (_, path) => path.includes('/turns/') ? new Response('{"error":"x"}', { status: 500 }) : undefined; }],
-  ['the answer is lost', () => { answer = (_, path) => path.includes('/turns/') ? Promise.reject(new TypeError('network')) : undefined; }],
-  ['the answer makes no sense', () => { answer = (_, path) => path.includes('/turns/') ? new Response('<html>') : undefined; }],
-])('saves without a turn when %s', async (_, set) => {
+// given: how many of its two requests it gives back; one that was refused has none, and after a lost answer nobody knows.
+it.each<[string, number, () => void]>([
+  ['an older server knows no turns', 0, () => { fake.turns = null; }],
+  ['the server fails', 0, () => { answer = (_, path) => path.includes('/turns/') ? new Response('{"error":"x"}', { status: 500 }) : undefined; }],
+  ['the answer is lost', 2, () => { answer = (_, path) => path.includes('/turns/') ? Promise.reject(new TypeError('network')) : undefined; }],
+  ['the answer makes no sense', 2, () => { answer = (_, path) => path.includes('/turns/') ? new Response('<html>') : undefined; }],
+])('saves without a turn when %s', async (_, given, set) => {
   const { s, vault, add } = await ready();
   set();
   await add();
   await s.upload(vault, '', new File(['x'], 'x.txt'), 'x.txt', () => {});
   expect(names(s)).toEqual(['folder', 'x.txt']);
   expect(sent.filter(r => r.startsWith('PUT') && isTurn(r))).toHaveLength(2);
+  await settle();
+  expect(sent.filter(r => r.startsWith('DELETE'))).toHaveLength(given);
 });
 
 it('says how many come first once it has waited a while, and saves without a turn after a minute', async () => {
@@ -160,6 +163,39 @@ it('gives the turn back when the page is closed, with a request that outlives it
   dispatchEvent(new Event('pagehide')); // nothing left to give back
   await settle();
   expect(fake.turnAsks).toHaveLength(asked);
+});
+
+it('renews no turn it was not given', async () => {
+  const { add } = await ready();
+  fake.turns = null;
+  let go = () => {};
+  const held = new Promise<void>(r => { go = r; });
+  answer = (_, path) => path.includes('/items/') ? held.then(() => undefined) as unknown as Promise<never> : undefined;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearInterval'] });
+  const saving = add();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(fake.turnAsks).toHaveLength(1);
+  go();
+  await vi.advanceTimersByTimeAsync(100);
+  await saving;
+  expect(fake.turnAsks).toHaveLength(1);
+});
+
+it('stops waiting when another workspace is opened, and lets the others go on', async () => {
+  const { s, vault, add } = await ready();
+  const other = await s.createWorkspaceVault('w2');
+  await s.open(vault);
+  await s.loadTree();
+  sent = []; fake.turnAsks = [];
+  fake.turns = Array<number>(200).fill(3);
+  const saving = add();
+  saving.catch(() => {});
+  await settle();
+  await s.open(other);
+  const asked = fake.turnAsks.length;
+  await expect(saving).rejects.toThrow('You switched workspaces');
+  await settle();
+  expect(fake.turnAsks.slice(asked).map(a => a.split(' ')[0])).toEqual(['DELETE']);
 });
 
 it('saves nothing in another workspace that was opened while it waited', async () => {

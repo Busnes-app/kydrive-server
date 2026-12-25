@@ -17,7 +17,8 @@ import { signInAfresh } from '../vault/signin';
 // organization stopped, and they may still take their files out. Encrypted workspaces are opened
 // and saved by DownloadAll over a read-only session; files that were never encrypted come from
 // GET /api/export, which holds only the person's own My files.
-export function ExportOnly({ user, onLogout }: { user: string; onLogout: () => void }) {
+// until is when the organization is deleted, if KyIdentity named a day.
+export function ExportOnly({ user, until, onLogout }: { user: string; until?: string; onLogout: () => void }) {
   const [places, setPlaces] = useState<Workspace[] | null>(null);
   const [session, setSession] = useState<VaultSession | null>(null);
   const [locked, setLocked] = useState(false);
@@ -52,6 +53,7 @@ export function ExportOnly({ user, onLogout }: { user: string; onLogout: () => v
   const unlock = () => void startSignIn('/', keyringScope()?.[0] ?? '', true).catch(fail);
   return <><SignInNotice title="Download your files" notice={encrypted.length > 0}>
     <p>{names.drive} is no longer active for your organization. You can still download your files here, but you can’t change them.</p>
+    {until && <p className="alert alert-warn">Everything your organization stored here is deleted on {new Date(until).toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' })}. Download your files before then.</p>}
     {message && <Alert>{message}</Alert>}
     {!places && !message && <p role="status">Looking for your files…</p>}
     {places && !encrypted.length && !plain && !other.length && !lost.length && <p role="status">There are no files to download.</p>}
@@ -63,7 +65,7 @@ export function ExportOnly({ user, onLogout }: { user: string; onLogout: () => v
       <a className="btn-secondary" href="/api/export">Download My files as a zip</a></>}
     {lost.length > 0 && <Alert>{lostNote(lost)}</Alert>}
     {other.length > 0 && <p>Not included, because their files are not end-to-end encrypted: {other.map(w => w.name).join(', ')}. Write to support if you need them.</p>}
-    {encrypted.length > 0 && <p>This sign-in ends after one hour. If a download stops because of that, sign in again and start it again: it goes on where it stopped.</p>}
+    {encrypted.length > 0 && <p>This sign-in ends after one hour at most. If a download stops because of that, sign in again and start it again: it goes on where it stopped.</p>}
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.6rem' }}>
       <button type="button" className="btn-secondary" onClick={() => void signInAfresh().catch(fail)}>Sign in again</button>
       <button type="button" className="btn-secondary" onClick={onLogout}>Sign out</button>

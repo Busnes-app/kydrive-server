@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +54,10 @@ func newExportVault(t *testing.T) *exportVault {
 	f.org = org
 	f.seen = func(w http.ResponseWriter, r *http.Request) {
 		v.seen = append(v.seen, r.Method+" "+r.Header.Get("Authorization"))
+		if r.Method != http.MethodGet && r.Header.Get("Authorization") == "Bearer export-token" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized) // KyIdentity's docs/SEEN-HEADS.md
+			return
+		}
 		_, _ = io.WriteString(w, `{"entries":[]}`)
 	}
 	m.srv = api.NewServer(m.cfg, m.st)
@@ -78,7 +84,7 @@ func (v *exportVault) session(name string) *http.Cookie {
 // stop gives the org a status, with KyIdentity's permission to export or without.
 func (v *exportVault) stop(status string, export bool) {
 	v.t.Helper()
-	if _, err := v.m.db.Exec(`UPDATE drive_orgs SET status=?,enabled=1,export_allowed=? WHERE id=?`, status, map[bool]int{true: 1}[export], v.org); err != nil {
+	if _, err := v.m.db.Exec(`UPDATE drive_orgs SET status=?,enabled=1,export_allowed=revision*? WHERE id=?`, status, map[bool]int{true: 1}[export], v.org); err != nil {
 		v.t.Fatal(err)
 	}
 }
@@ -273,7 +279,7 @@ func TestExportOnlyBrowserReadsEncryptedFiles(t *testing.T) {
 	}
 	v.call(b, "GET", v.version(), nil, 401, "Origin", b.origin)
 	v.stop("suspended", true)
-	v.call(b, "GET", v.version(), nil, 403, "Origin", b.origin)
+	v.call(b, "GET", v.version(), nil, 401, "Origin", b.origin)
 
 	// It opens only what the person is a member of.
 	v.stop("active", false)
@@ -281,6 +287,131 @@ func TestExportOnlyBrowserReadsEncryptedFiles(t *testing.T) {
 	v.stop("suspended", true)
 	left := v.browser(v.exporter("upzed", 900))
 	v.call(left, "GET", v.version(), nil, 404, "Origin", left.origin)
+}
+
+// TestStoppedOrgLogoutEndsExportSignIns: a logout because the org is stopped ends the export-only sign-ins
+// it names and what their browsers read, also while the org list here still allows the export, and one that
+// is just being made. Ordinary sign-ins only pause.
+func TestStoppedOrgLogoutEndsExportSignIns(t *testing.T) {
+	v := newExportVault(t)
+	me := func(c *http.Cookie) *httptest.ResponseRecorder {
+		return do(t, v.srv, "GET", "/api/export/workspaces", c)
+	}
+	read := func(b *signer) int {
+		return serve(v.srv, b.request("GET", v.version(), nil, "Origin", b.origin)).Code
+	}
+	ordinary := sessionCookie(ssoLogin(t, v.srv, v.f, "upmgr", "sid-ordinary"))
+	at := func(sid string, iat time.Time) *http.Cookie {
+		v.f.exportOnly = true
+		defer func() { v.f.exportOnly = false }()
+		return sessionCookie(ssoLoginAt(t, v.srv, v.f, "upmgr", sid, iat))
+	}
+	v.stop("suspended", true)
+	for i, sid := range []string{"sid-0", ""} {
+		t.Run("sid "+sid, func(t *testing.T) {
+			old, own := time.Now().Add(-30*time.Second), "sid-"+strconv.Itoa(i)
+			mine, other := at(own, old), at("sid-other", old)
+			b := v.browser(mine)
+			if got := me(mine).Code; got != 200 || me(other).Code != 200 || read(b) != 200 {
+				t.Fatalf("before: %d", got)
+			}
+			paused, release := make(chan struct{}), make(chan struct{})
+			api.SetAfterSSOLogoutFenceForTest(v.srv, sync.OnceFunc(func() { close(paused); <-release }))
+			defer api.SetAfterSSOLogoutFenceForTest(v.srv, nil)
+			done := make(chan int)
+			go func() {
+				done <- postLogout(v.srv, v.f.reasonToken(t, "upmgr", sid, "j"+strconv.Itoa(i), "org_not_active")).Code
+			}()
+			<-paused // the fence alone ends it already
+			if me(mine).Code != 401 || read(b) != 401 {
+				t.Fatal("still open behind the fence")
+			}
+			close(release)
+			if code := <-done; code != 200 {
+				t.Fatal(code)
+			}
+			if me(mine).Code != 401 || read(b) != 401 {
+				t.Fatal("the export-only sign-in outlived the logout")
+			}
+			if n := v.count(`SELECT COUNT(*) FROM drive_devices WHERE export_only=1 AND wipe<>0`); n != 0 {
+				t.Fatal("its browser was told to erase")
+			}
+			want := map[string]int{"sid-0": 200, "": 401}[sid]
+			if got := me(other).Code; got != want {
+				t.Fatalf("another export-only sign-in: %d, want %d", got, want)
+			}
+			// A sign-in whose callback comes late is refused; a new one is not.
+			if at(own, old) != nil {
+				t.Fatal("a sign-in from before the logout was let in after it")
+			}
+			if c := at("sid-new", time.Now().Add(2*time.Second)); c == nil || me(c).Code != 200 {
+				t.Fatal("a new export-only sign-in was refused")
+			}
+			if n := v.count(`SELECT COUNT(*) FROM sessions WHERE sso_sid='sid-ordinary'`); n != 1 {
+				t.Fatal("the ordinary sign-in ended")
+			}
+			orgNotActive(t, "ordinary sign-in", do(t, v.srv, "GET", "/api/drive/workspaces", ordinary))
+		})
+	}
+	v.stop("active", false)
+	if w := do(t, v.srv, "GET", "/api/drive/workspaces", ordinary); w.Code != 200 {
+		t.Fatalf("the ordinary sign-in after the stop: %d %s", w.Code, w.Body)
+	}
+}
+
+// TestLeftoverExportSessionGoesWithItsFence: one a server left behind when it died between making it and
+// looking for a logout stays refused, and goes with the fence.
+func TestLeftoverExportSessionGoesWithItsFence(t *testing.T) {
+	v := newExportVault(t)
+	v.stop("suspended", true)
+	for _, sid := range []string{"sid-x", ""} {
+		c := v.exporter("upmgr", 900)
+		hash := crypto.SHA256Hex([]byte(c.Value))
+		if _, err := v.m.db.Exec(`UPDATE sessions SET sso_sid='sid-x' WHERE token_hash=?`, hash); err != nil {
+			t.Fatal(err)
+		}
+		fence := func(until time.Time) {
+			t.Helper()
+			q, args := `INSERT INTO sso_logouts(sid,org_id,expires_at) VALUES(?,?,?) ON CONFLICT(sid,org_id) DO UPDATE SET expires_at=excluded.expires_at`, []any{drive.ExportFence(sid, v.org), v.org, until.UTC()}
+			if sid == "" {
+				q, args = `INSERT INTO sso_subject_logouts(provider,subject,cutoff,expires_at) VALUES(?,'upmgr',?,?) ON CONFLICT(provider,subject) DO UPDATE SET expires_at=excluded.expires_at`, []any{drive.ExportFence("", v.org), time.Now().Add(time.Minute).UTC(), until.UTC()}
+			}
+			if _, err := v.m.db.Exec(q, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fence(time.Now().Add(time.Hour))
+		if w := do(t, v.srv, "GET", "/api/export/workspaces", c); w.Code != 401 {
+			t.Fatalf("behind the fence: %d", w.Code)
+		}
+		fence(time.Now().Add(-time.Hour))
+		if err := v.st.Drive().PruneDevices(t.Context(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if n := v.count(`SELECT COUNT(*) FROM sessions WHERE token_hash='` + hash + `'`); n != 0 {
+			t.Fatal("it is open again once the fence is gone")
+		}
+	}
+}
+
+// TestExportAllowedOnlyAtItsRevision: the permission is that of one entry of KyIdentity's list. An older
+// server that writes a newer entry without it ends it.
+func TestExportAllowedOnlyAtItsRevision(t *testing.T) {
+	v := newExportVault(t)
+	v.f.orgs = strings.Replace(orgList(v.org, "suspended", 900, `{}`), `"enabled"`, `"export":true,"enabled"`, 1)
+	c := v.exporter("upmgr", 900)
+	if n := v.count(`SELECT export_allowed-revision FROM drive_orgs WHERE id='` + v.org + `'`); n != 0 {
+		t.Fatalf("kept as another revision: %d", n)
+	}
+	if w := do(t, v.srv, "GET", "/api/export/workspaces", c); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if _, err := v.m.db.Exec(`UPDATE drive_orgs SET revision=901 WHERE id=?`, v.org); err != nil {
+		t.Fatal(err)
+	}
+	if w := do(t, v.srv, "GET", "/api/export/workspaces", c); w.Code != 403 {
+		t.Fatalf("a newer entry without the permission: %d", w.Code)
+	}
 }
 
 // TestExportOnlyBrowserRoutes: of every route a device may call, an export-only browser gets the
@@ -293,14 +424,14 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 	id, item := v.head.Vault, "/api/vaults/"+v.head.Vault+"/files/"+v.file
 	reads := []string{
 		"GET /api/vault-keys/usr_upmgr", "GET /api/vaults/" + id + "/records", "GET " + item + "/versions/1",
-		"GET /api/vaults/" + id + "/feed", "GET /api/vaults/" + id + "/feed/receipts?epoch=1&after=0", "GET /api/vaults/" + id + "/notices",
+		"GET /api/vaults/" + id + "/feed", "GET /api/vaults/" + id + "/feed/receipts?epoch=1&after=0", "GET /api/vaults/" + id + "/notices", "GET /api/vaults/" + id + "/purged",
 		"GET /api/vault-recovery", "GET /api/vault-recovery/usr_upmgr/records",
 		"GET /api/vault-witness/" + v.receipts[0].Log, "POST /api/vault-witness/" + v.receipts[0].Log,
 		"GET /api/vault-seen-heads/token", "GET /api/vault-seen-heads?log=0&after=0", "GET /api/drive/people-folders",
 	}
 	refused := []string{
 		"GET /api/vault/account", "PUT /api/vault-keys", "POST /api/vaults/" + id + "/records", "POST /api/vaults/" + id + "/replay", "POST /api/vaults/" + id + "/check",
-		"PUT " + item + "/versions/2", "POST " + item + "/uploads", "POST " + item + "/deletions", "GET /api/vaults/" + id + "/deletions", "GET /api/vaults/" + id + "/purged",
+		"PUT " + item + "/versions/2", "POST " + item + "/uploads", "POST " + item + "/deletions", "GET /api/vaults/" + id + "/deletions",
 		"GET /api/vault-uploads/x", "PUT /api/vault-uploads/x", "POST /api/vault-uploads/x/complete", "DELETE /api/vault-uploads/x",
 		"POST /api/vaults/" + id + "/items/" + v.file, "POST /api/vaults/" + id + "/feed/restart", "POST /api/vaults/" + id + "/feed/confirm",
 		"POST /api/vaults/" + id + "/intents/x/cancel", "PUT /api/vaults/" + id + "/turns/x", "DELETE /api/vaults/" + id + "/turns/x",
@@ -322,6 +453,12 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 	for _, route := range reads {
 		if w := call(route); strings.Contains(w.Body.String(), exportRefusal) || w.Code == 401 {
 			t.Errorf("%s: %d %s", route, w.Code, w.Body)
+		}
+	}
+	// The page checks the members and each feed epoch against the witness before it shows a file.
+	for _, log := range []string{v.receipts[0].Log, vault.FeedLog(v.receipts[0].Log, 0)} {
+		if w := call("GET /api/vault-witness/" + log); w.Code != 200 {
+			t.Errorf("a witness log of the folder: %d %s", w.Code, w.Body)
 		}
 	}
 	for _, route := range refused {
@@ -421,6 +558,7 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 		"browser: GET /api/vaults/{id}/feed/receipts 200",
 		"browser: GET /api/vaults/{id}/files/{file}/versions/{revision} 200",
 		"browser: GET /api/vaults/{id}/notices 200",
+		"browser: GET /api/vaults/{id}/purged 200",
 		"browser: GET /api/vaults/{id}/records 200",
 		"browser: POST /api/vault-browser/token 400", // trades the code of an approved link
 		"browser: POST /api/vault-witness/{log} 200",

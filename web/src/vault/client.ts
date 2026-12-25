@@ -5,9 +5,9 @@ import type { Bridge, Transport } from './bridge';
 import type { Wrap } from './keyring';
 import { histories } from './history';
 import type { Histories, History } from './history';
-import { freeName } from '../pages/drive/upload';
+import { fitName, freeName } from '../pages/drive/upload';
 import { SeenRecord } from './seen';
-import { forget, forgetAll, mark, store, stored } from './stored';
+import { forget, forgetAll, isMark, mark, store, stored } from './stored';
 import type { SeenPin, SeenToken } from './seen';
 
 // The browser's vault client: every vault request is signed by the browser's linked device key
@@ -33,6 +33,12 @@ export function vaultConfigFrom(v: unknown): VaultConfig | null {
 }
 // name_error marks an item whose sealed name did not verify; it lists without a usable name.
 export type Item = { id: string; kind: 'file' | 'folder'; parent: string; state: string; latest: number; size?: number; name: string; name_error?: boolean };
+// openFolders are the folders that show in Files: not in the trash, nor inside a folder that is.
+export function openFolders(items: Item[]): Item[] {
+  const live = new Map(items.filter(i => i.kind === 'folder' && i.state === 'live').map(f => [f.id, f.parent]));
+  const open = (id: string, n: number): boolean => id === '' || n <= live.size && live.has(id) && open(live.get(id)!, n + 1);
+  return items.filter(i => live.has(i.id) && open(i.parent, 1));
+}
 export type Version = { number: number; size: number };
 export type Entitled = { user_id: string; name: string; role: string };
 // Undecided is somebody whom a restored workspace lists with a role that a later change took away;
@@ -75,7 +81,7 @@ const NO_NOTICE = '0'.repeat(64);
 const noticed = (r: Restart | undefined) => !!r?.notice && r.notice !== NO_NOTICE;
 // Outcome is the rollback device's answer (pkg/vaultclient/vaulttest Result): a code, the feed
 // head it shows, and the marks the view shows with it.
-type Outcome = { code: string; shown?: Head; reduced?: boolean; not_recorded?: boolean; held?: boolean; ack?: string; restart?: unknown; acknowledge?: Restart; late?: string };
+type Outcome = { code: string; shown?: Head; reduced?: boolean; not_recorded?: boolean; held?: boolean; ack?: string; restart?: unknown; acknowledge?: Restart; late?: string; late_intent?: string };
 type Intent = { id: string; key: string; intent: string; header: string };
 type Notice = { restore_id: string; from: Head; lost: Head; epoch: number; checkpoint: Checkpoint; expires_ms: number };
 // Assurance is what the view shows with the files (§4.4, §4.5).
@@ -168,6 +174,8 @@ const sameCheckpoint = (a: Checkpoint | null, b: Checkpoint | null) => a?.head.h
 const invalid = () => new Error('Invalid vault response');
 const digest = async (data: string | ArrayBuffer) => toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', typeof data === 'string' ? new TextEncoder().encode(data) : data)));
 
+// OtherKey: the account has another key by now than this browser.
+class OtherKey extends Error { constructor() { super('The enrolled encryption key does not match this browser.'); } }
 // Anew is an upload that has to be sealed and sent again: the workspace has another key by now, or the
 // server's session with the parts is gone (why is its answer).
 class Anew extends Error { constructor(readonly why?: unknown) { super('The encrypted workspace changed while this was prepared. Try again.'); } }
@@ -180,12 +188,12 @@ class Already extends Error {}
 // version was ever sent, was sent and is not known to be saved or not (asked), or is saved. sealed goes
 // once the server has all of it: what is left needs the manifest only, which is signed for the feed's
 // head anew each time it is sent. counted is false while offset is not what the server confirmed.
-// note is where this browser remembers a new file's place (remind).
-type Sending = { id: string; manifest: Manifest; sealed?: Blob; url: string; offset: number; counted: boolean; sent: boolean; asked: boolean; saved: boolean; note?: string };
-// Unplaced is a finished upload whose file is in no folder and can't go where it belongs (finishUploads).
-// gone: the server deleted it, as it does after 30 days in no folder. again: the page closed before the
+// note is where this browser remembers a new file's place, and reminded that it does (remind).
+type Sending = { id: string; manifest: Manifest; sealed?: Blob; url: string; offset: number; counted: boolean; sent: boolean; asked: boolean; saved: boolean; looked: boolean; intents: Set<string>; note?: string; reminded?: boolean };
+// Unplaced is a finished upload whose file is in no folder of its vault and can't go where it belongs
+// (finishUploads). gone: the server no longer has it. again: the page closed before the
 // file was saved, and this browser no longer has it.
-export type Unplaced = { note: string; id: string; parent: string; name: string; gone?: boolean; again?: boolean };
+export type Unplaced = { note: string; vault: string; id: string; parent: string; name: string; gone?: boolean; again?: boolean };
 // Kept is what a retry of the same upload goes on with (upload). content is a digest of the file as it
 // was read first: sealed again, it has to be the same.
 export type Kept = { sending?: Sending; content?: string; note?: string };
@@ -251,6 +259,8 @@ const MEMBERS_OLDER = 'This workspace\'s list of members is older than this brow
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
 // RESTORE_CLOSED: a hosted server gives out nothing of a restored vault before that (409).
 export const RESTORE_CLOSED = 'This workspace was restored from a backup. It stays closed until a manager of the workspace opens it. Then it opens here too.';
+// EXPORT_CLOSED is the same to an export-only sign-in: nobody can open it again while the organization is stopped.
+export const EXPORT_CLOSED = 'This folder is closed after a restore. Write to us; your files are still there.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
 // TOO_MANY: the cancelled list or the record's evidence for this vault is full (rollback spec
@@ -388,7 +398,7 @@ export const removedDevice = (e: unknown): boolean => e instanceof DeviceWiped |
   && (e.message === 'device_wipe_pending' || e.message === 'device_revoked' && e.wipe !== false);
 
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
-export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
+export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string, readonly fingerprint = '') { super(message); } }
 
 // founderOf is who signed a history's first record, with the key it names.
 const founderOf = (genesis: VaultRecord): Pin => ({ user: genesis.signer, fingerprint: genesis.state.members.find(m => m.user === genesis.signer)?.fingerprint ?? '' });
@@ -498,15 +508,15 @@ export class VaultSession {
   // stops counts the answers of a stopped org (org_not_active): a paused upload tells by it that
   // its step failed for that reason, also where a check turned the answer into another refusal.
   private stops = 0;
-  // busy counts the answers of a KyDrive or KyIdentity with too much to do, whatever a check made of
-  // them: the download of all files (export.ts) waits and goes on after one.
+  // busy counts the answers of a KyDrive or KyIdentity that is away or has too much to do, and those
+  // that never came, whatever a check made of them: the download of all files (export.ts) waits and goes on after one.
   busy = 0;
 
   // request signs method, path and body with the device key and sends them without cookies.
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
-    const r = await this.requestOnce(method, path, body, extra, stop);
+    const r = await this.requestOnce(method, path, body, extra, stop).catch(e => { if (e instanceof TypeError) this.busy++; throw e; });
     if (await orgStopped(r)) this.stops++;
-    if (r.status === 429 || r.status === 503) this.busy++;
+    if (r.status === 429 || r.status >= 500) this.busy++;
     return r;
   }
   // stop ends the request unless it has answered 401, which may be a wipe and is always read.
@@ -537,6 +547,7 @@ export class VaultSession {
       }
       if (record(v) && (v.error === 'device_revoked' || v.error === 'device_wipe_pending')) {
         void forgetAll();
+        dropUploads(this.user);
         if (this.keys && v.error === 'device_revoked' && v.wipe === true) { this.wipeLocal(); throw new DeviceWiped(); }
       }
     }
@@ -653,7 +664,7 @@ export class VaultSession {
 
   private async checkEnrolled(key: Key) {
     const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
-    if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new Error('The enrolled encryption key does not match this browser.');
+    if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new OtherKey();
   }
 
   // unlock opens the sealed key for this page; it returns a recovery key to show when registering one
@@ -695,7 +706,12 @@ export class VaultSession {
     this.lock();
     if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
     const kept = await this.keptHosted();
-    if (kept) try { await this.keep('existing', kept); return; } catch (e) { if (e instanceof HttpError) throw e; }
+    if (kept) try { await this.keep('existing', kept); return; } catch (e) {
+      if (!(e instanceof OtherKey)) throw e;
+      // The key was replaced since. The WebAssembly holds the old one now and takes another only on a new link.
+      this.lock();
+      if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
+    }
     await this.restoreHosted();
   }
 
@@ -877,7 +893,7 @@ export class VaultSession {
   private savePins(p: Pins) { localStorage.setItem(pinName(this.user), JSON.stringify(p)); }
   private pinKey(user: string, fp: string) {
     const p = this.pins();
-    if (p.keys[user] && p.keys[user] !== fp) throw new PinChanged(`The encryption key of account ${user} is not the one this browser saw before. Someone may be trying to read these files. Continue only if that person told you they reset their key.`, 'key', user);
+    if (p.keys[user] && p.keys[user] !== fp) throw new PinChanged(`The encryption key of account ${user} is not the one this browser saw before. Someone may be trying to read these files. Continue only if that person told you they reset their key.`, 'key', user, fp);
     p.keys[user] = fp;
     this.savePins(p);
   }
@@ -906,8 +922,9 @@ export class VaultSession {
     localStorage.setItem(verifiedName(this.user), JSON.stringify({ ...this.verifiedKeys(), [m.user]: m.fingerprint }));
   }
 
-  // forgetPin drops a changed pin after the user confirmed the change out of band.
-  forgetPin(kind: 'vault' | 'key', id: string) { const p = this.pins(); if (kind === 'vault') delete p.vaults[id]; else delete p.keys[id]; this.savePins(p); }
+  // acceptKey pins the one key of an account that the user confirmed out of band (PinChanged): any
+  // other key is asked about again, also when the next opening fails.
+  acceptKey(id: string, fingerprint: string) { const p = this.pins(); p.keys[id] = fingerprint; this.savePins(p); }
 
   private witnessPath(log: string) { return `/api/vault-witness/${encodeURIComponent(log)}`; }
   // about names the vault a witness request is for: the server passes on only its logs.
@@ -1226,19 +1243,21 @@ export class VaultSession {
     if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
   }
 
-  close() { this.b.call('closeVault'); this.active = undefined; this.verified = this.checked = ''; }
+  // keep is the vault that is opened again at once: what was verified of its feed is continued.
+  close(keep = '') { this.b.call('closeVault', { Keep: keep }); this.active = undefined; this.verified = this.checked = ''; }
 
   // open verifies the vault's whole signed history from its pinned founder, gets the witness
   // a checkpoint of its head and opens it at that checkpoint.
   // open reads and verifies the vault's history under the vault's Web Lock: it saves the
   // membership floor the device's checks save too, so another tab never lowers it.
-  async open(vault: string): Promise<State> { this.identityOrigin(); return this.locked(vault, () => this.openHistory(vault)); }
+  // keep: it is opened again, so its feed need not be read again from the start (close).
+  async open(vault: string, keep = false): Promise<State> { this.identityOrigin(); return this.locked(vault, () => this.openHistory(vault, false, keep)); }
 
   // Records only this browser still holds, because the server was restored from a backup, take the
   // place of the server's shorter history, and the server gets them back (giveBack). retried: the
   // history was read a second time, because another device may have changed it since the first.
-  private async openHistory(vault: string, retried = false): Promise<State> {
-    this.close();
+  private async openHistory(vault: string, retried = false, keep = false): Promise<State> {
+    this.close(keep ? vault : '');
     const read = await this.readRecords(vault), { receipts, head } = read;
     let records = read.records;
     this.pending.membership = read.restored;
@@ -1291,7 +1310,7 @@ export class VaultSession {
     const records: VaultRecord[] = [], receipts: Receipt[] = [];
     for (;;) {
       const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`)
-        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : e; });
+        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : this.config.read_only && e instanceof HttpError && e.status === 409 ? this.closedByRestore() : e; });
       if (!record(page) || !Array.isArray(page.records) || !page.records.length || !Array.isArray(page.receipts) || page.receipts.length !== page.records.length || !record(page.head) || records.length > 4096) throw new Error('Invalid vault history page');
       records.push(...page.records as VaultRecord[]);
       receipts.push(...page.receipts as Receipt[]);
@@ -1358,7 +1377,7 @@ export class VaultSession {
   }
 
   // lock forgets the account, its keys and the open vault on this page (sign-out).
-  lock() { this.linking = false; this.made.clear(); this.mine.clear(); this.given.clear(); this.place = null; this.mark = ''; this.b.call('lock'); this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; }
+  lock() { this.linking = false; this.made.clear(); this.mine.clear(); this.given.clear(); this.place = null; this.mark = ''; this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; this.b.call('lock'); }
 
   private enter() { this.unlocked = true; this.linking = false; this.mark = mark(); }
 
@@ -1415,15 +1434,21 @@ export class VaultSession {
   private async inLine<T>(vault: string, work: () => Promise<T>): Promise<T> {
     if (this.holding === vault) return work(); // part of a save that asked already
     const path = `/api/vaults/${vault}/turns/${crypto.randomUUID()}`, since = Date.now();
+    // given: it has the turn. placed: the server has it in the line; undefined while nobody can say,
+    // as after a lost answer. A server that refused the first request has nothing to give back.
+    let given = false, placed: boolean | undefined;
     // ahead is how many save before this page: 0 once it is its turn, or nobody can say.
     const ask = async () => {
       try {
         const r = await this.request('PUT', path, undefined, {}, AbortSignal.timeout(LINE_ANSWER));
-        const v: unknown = r.ok ? await r.json() : null;
+        if (!r.ok) { placed ??= false; return 0; }
+        const v: unknown = await r.json();
+        placed = true;
+        given = record(v) && v.yours === true;
         return record(v) && v.yours === false && typeof v.ahead === 'number' ? Math.max(1, v.ahead) : 0;
       } catch { return 0; }
     };
-    const back = () => this.request('DELETE', path).catch(() => {});
+    const back = () => placed === false ? undefined : this.request('DELETE', path).catch(() => {});
     // A page that is closed gives it back too; only after a crash do the others wait until it ends.
     addEventListener('pagehide', back);
     let shown = false, asking: Promise<unknown> | undefined, renew: ReturnType<typeof setInterval> | undefined;
@@ -1432,11 +1457,12 @@ export class VaultSession {
         if (Date.now() - since >= LINE_SHOWN) { shown = true; this.tell(ahead); }
         await pause(wait * (0.75 + Math.random() / 4));
         wait = Math.min(wait * 1.5, LINE_MOST);
+        this.need(vault); // the person left the workspace: nothing is saved, and others go on
       }
       if (shown) { shown = false; this.tell(0); }
       if (this.isWiped()) throw new DeviceWiped();
       this.need(vault);
-      renew = setInterval(() => { asking = ask(); }, LINE_RENEW);
+      if (given) renew = setInterval(() => { asking = ask(); }, LINE_RENEW);
       return await work();
     } finally {
       if (shown) this.tell(0);
@@ -1540,7 +1566,7 @@ export class VaultSession {
 
   // reopen reads the vault and its tree again: after a 409 the server's head may be one the
   // witness has not seen (a restored witness), which open forwards, or a newer generation.
-  private async reopen(vault: string) { await this.open(vault); await this.loadTree(); }
+  private async reopen(vault: string) { await this.open(vault, true); await this.loadTree(); }
 
   // loadTree and sync check the whole feed against every floor (rollback spec §4.3, §4.4): nothing
   // is listed or signed on the tree until the device confirmed and published it.
@@ -1613,6 +1639,8 @@ export class VaultSession {
     const kept = <T,>(work: (arg: string) => Promise<T>) => async (arg: string) => {
       try { return JSON.stringify(await work(arg)); } catch (e) { this.failure = e; throw e; }
     };
+    // The record's own answers are never failures, but for a page that KyDrive takes nothing from.
+    const noted = <A extends unknown[],>(work: (...arg: A) => Promise<string>) => (...arg: A) => work(...arg).catch(e => { this.failure = e; throw e; });
     let rest: AsyncGenerator<unknown[]> | undefined, first: { members?: ReturnType<VaultSession['membership']>; feed?: ReturnType<VaultSession['feed']> } = {};
     // Asked before the run: during it the device has the kept feed.
     const from = run?.early ? this.b.call<FeedFrom | null>('treeKept') : null;
@@ -1639,16 +1667,16 @@ export class VaultSession {
           return record(v) && typeof v.state === 'string' ? { state: v.state } : {};
         } catch (e) { if (e instanceof DeviceWiped || e instanceof ClockWrong || e instanceof HttpError && e.status === 401) throw e; return {}; }
       }),
-      seenHeads: arg => {
+      seenHeads: noted(arg => {
         if (run?.early && !run.asked.length) {
           first = { members: this.membership(vault, run.stop), feed: this.feed(vault, from, run) };
           run.asked.push(first.members!, first.feed!);
           void Promise.allSettled(run.asked); // a failure is the device's to meet, when it asks
         }
         return seen.heads(arg);
-      },
-      seenCheckpoint: arg => seen.checkpoint(arg),
-      putSeen: arg => { this.newest.clear(); return seen.put(arg); },
+      }),
+      seenCheckpoint: noted(arg => seen.checkpoint(arg)),
+      putSeen: noted(arg => { this.newest.clear(); return seen.put(arg); }),
       notice: async () => JSON.stringify({ notice: this.offered }),
     };
   }
@@ -1744,10 +1772,12 @@ export class VaultSession {
     }
   }
 
+  private closedByRestore() { return new VaultRefused(this.config.read_only ? EXPORT_CLOSED : RESTORE_CLOSED); }
+
   // feedPage reads one page; next is where the following one starts, null after the last.
   private async feedPage(vault: string, after: number, stop?: AbortSignal): Promise<{ entries: unknown[]; next: number | null; pending: Pending }> {
     const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop)
-      .catch(e => { throw e instanceof HttpError && e.status === 409 ? new VaultRefused(RESTORE_CLOSED) : e; });
+      .catch(e => { throw e instanceof HttpError && e.status === 409 ? this.closedByRestore() : e; });
     if (!record(page) || !Array.isArray(page.entries)) throw invalid();
     const pending = { feed: page.restored === true, membership: page.membership_restored === true };
     if (!page.entries.length || page.more !== true) return { entries: page.entries, next: null, pending };
@@ -1827,6 +1857,8 @@ export class VaultSession {
         throw why;
       }
       await settled();
+      // This run saved that it is over, so no later one names it again, whatever comes now.
+      if (r.late && r.late_intent && !this.told.has(r.late_intent)) { this.told.add(r.late_intent); this.late.set(r.late_intent, { vault, item: r.late }); }
       // Another device's write between two of the early answers can look like a rollback. Only
       // answers asked for in order, with the whole feed, are believed when they refuse or ask to
       // acknowledge a restart, also the last that is behind. An unrecorded vault is one whose record had no answer,
@@ -1852,7 +1884,6 @@ export class VaultSession {
         continue;
       }
       if (r.code !== 'ack_required') this.acked = null;
-      if (r.late && !this.repeating.has(r.late)) this.late = { vault, item: r.late };
       await this.settle(vault, r, seen.full, seen.signInAgain);
       this.markReduced(vault, r, first);
       for (const [w, v] of this.made) if (v === vault) this.made.delete(w);
@@ -1969,7 +2000,7 @@ export class VaultSession {
   // in the last 30 seconds, else a new one. The server could give an older one again anyway
   // (unmoved), so this proves no less. Only entry asks for it: a new one can open the vault again, and
   // that check would cancel an intent already stored.
-  private async write<T>(vault: string, entry: (members: () => Promise<Checkpoint>) => Promise<Record<string, unknown>>, send: (header: string) => Promise<T>): Promise<T> {
+  private async write<T>(vault: string, entry: (members: () => Promise<Checkpoint>) => Promise<Record<string, unknown>>, send: (header: string) => Promise<T>, sent: Set<string>): Promise<T> {
     return this.saved(() => this.locked(vault, async () => {
       if (this.verified !== vault) await this.check();
       this.verified = '';
@@ -1980,12 +2011,15 @@ export class VaultSession {
       this.settled(); // members may have checked again
       const intent = this.b.call<Intent>('intentCreate', { Vault: vault, ...signed });
       localStorage.setItem(intent.key, intent.intent);
+      sent.add(intent.id);
       try { return await send(intent.header); } finally { await this.check(); }
     }));
   }
 
   // settled refuses while the last check left an intent of this browser without an answer.
+  // The server takes nothing either from a workspace that waits for its manager after a restore.
   private settled() {
+    if (this.notice) throw new Error(this.notice);
     if (!this.assured.held) return;
     const why = this.assured.warning || this.assured.signIn && SIGN_IN_AGAIN;
     throw why ? new Error(why) : new Held();
@@ -2067,16 +2101,25 @@ export class VaultSession {
     this.pending.membership = false;
   }
 
-  // repeating are the items this page sends a change of again right now: whoever asked for it is told
-  // that one is saved. late is one of another change that the server called cancelled and kept.
-  private readonly repeating = new Set<string>();
-  private late: { vault: string; item: string } | null = null;
-  // takeLate is the sentence about it, once ('' for none).
+  // late are the changes that the server called cancelled and kept, by their intents; told are all this
+  // page ever had. asking holds the intents each running change sent: whoever asked for that very change
+  // is told that it is saved (saidSaved), or else, once it has failed, that it is there after all.
+  private readonly late = new Map<string, { vault: string; item: string }>();
+  private readonly told = new Set<string>();
+  private readonly asking = new Set<Set<string>>();
+  private saidSaved(sent: Set<string>) { for (const id of sent) this.late.delete(id); }
+  // takeLate is the sentence about them, once ('' for none).
   takeLate(): string {
-    if (!this.late || !this.isChecked(this.late.vault)) return '';
-    const item = this.all().find(i => i.id === this.late!.item);
-    this.late = null;
-    return item && !item.name_error ? `${LATE}: ${item.name}` : `${LATE}.`;
+    const names: string[] = [];
+    let any = false;
+    for (const [id, { vault, item }] of this.late) {
+      if (!this.isChecked(vault) || [...this.asking].some(sent => sent.has(id))) continue;
+      this.late.delete(id);
+      any = true;
+      const name = this.b.call<string>('treeName', { Item: item });
+      if (name) names.push(name);
+    }
+    return !any ? '' : names.length ? `${LATE}: ${names.join(', ')}` : `${LATE}.`;
   }
 
   // restoreNotice is shown above the files while a restore waits for a manager ('' when none).
@@ -2150,8 +2193,16 @@ export class VaultSession {
   // purged names what the server's trash age deleted: the signed history still has it in the trash.
   // It only shortens the trash's list, so a wrong answer hides nothing that a refusal could not.
   async purged(vault: string): Promise<Set<string>> {
-    const v = await this.api('GET', `/api/vaults/${vault}/purged`);
-    return new Set(record(v) && Array.isArray(v.items) ? v.items as string[] : []);
+    const out = new Set<string>();
+    for (let after = '', more = true; more;) {
+      const v = await this.api('GET', `/api/vaults/${vault}/purged?after=${encodeURIComponent(after)}`);
+      const items = record(v) && Array.isArray(v.items) ? v.items as string[] : [];
+      for (const id of items) out.add(id);
+      const last = items.at(-1);
+      more = record(v) && v.more === true && typeof last === 'string' && last > after; // each page moves on
+      if (more) after = last!;
+    }
+    return out;
   }
 
   // all lists every item that is not purged, folders before what they hold.
@@ -2174,14 +2225,15 @@ export class VaultSession {
   // and a lost one not that it isn't: the check that ends the write does, by the very statements
   // that were signed. One that is not there can be sent again: each fits only one place. After a
   // refusal it is sent again as a version is (RACES).
-  async change(input: TreeChange, expect?: string): Promise<void> {
+  // sent takes the intents it sends: an upload's belong to the upload.
+  async change(input: TreeChange, expect?: string, sent = new Set<string>()): Promise<void> {
     const { vault } = this.need(expect);
-    return this.saved(() => this.inLine(vault, () => this.changeNow(vault, input)));
+    return this.saved(() => this.inLine(vault, () => this.changeNow(vault, input, sent)));
   }
-  private async changeNow(vault: string, input: TreeChange): Promise<void> {
-    const signed: unknown[] = [], own = !this.repeating.has(input.Item);
+  private async changeNow(vault: string, input: TreeChange, sent: Set<string>, name?: () => string): Promise<void> {
+    const signed: unknown[] = [], own = !this.asking.has(sent);
     const held = () => signed.some(op => this.b.call<boolean>('treeHoldsOp', op));
-    this.repeating.add(input.Item);
+    this.asking.add(sent);
     try {
       for (let attempt = 0; ; attempt++) {
         let checkpoint: Checkpoint | undefined, op: unknown, lost: unknown;
@@ -2191,16 +2243,16 @@ export class VaultSession {
             // Sign on the newest verified checkpoint: the statement and the checkpoint sent match.
             checkpoint = await members();
             if (held()) throw new Already();
-            signed.push(op = this.b.call('treeChange', input));
+            signed.push(op = this.b.call('treeChange', name ? { ...input, Name: name() } : input));
             return { Op: op };
-          }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; }));
+          }, header => this.request('POST', `/api/vaults/${vault}/items/${input.Item}`, { op, checkpoint }, { 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; }), sent);
           if (held()) return null;
           this.settled();
           if (!r) throw lost;
           if (r.ok) throw new TypeError(NOT_THERE);
           return r;
         }).catch(e => { if (e instanceof Already) return null; throw e; });
-        if (!r) return;
+        if (!r) { this.saidSaved(sent); return; }
         if (await isKeyChange(r)) throw new KeyChange();
         if (r.status === 409 && attempt + 1 < RACES) {
           if (attempt) await pause(Math.random() * RACE_MS * attempt);
@@ -2210,7 +2262,7 @@ export class VaultSession {
         await response(r);
         return;
       }
-    } finally { if (own) this.repeating.delete(input.Item); }
+    } finally { if (own) this.asking.delete(sent); }
   }
 
   // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
@@ -2225,14 +2277,18 @@ export class VaultSession {
   // next call with the same kept. Only another key, or a session that is gone, has the file sealed
   // and uploaded anew, once by itself (Anew). A refusal starts over.
   async upload(target: string, parent: string, file: File, name: string, progress: (fraction: number) => void, replace?: Item, paused: (paused: boolean, why?: string) => void = () => {}, turn: (work: () => Promise<void>) => Promise<void> = work => work(), kept: Kept = {}): Promise<void> {
-    let resealed = -1, reopen = false, waiting = false, checks = 0, races = 0, keys = 0, id = '';
+    let resealed = -1, reopen = false, waiting = false, checks = 0, races = 0, keys = 0, asking: Set<string> | undefined;
     const went = () => { if (waiting) { waiting = false; paused(false); } };
     // drop forgets what was sealed, and frees the room of its session.
     const drop = async () => {
       const url = kept.sending?.url;
       kept.sending = undefined;
+      this.asking.delete(asking!);
       if (url) await this.endSession(url);
     };
+    // told: the person hears that it is not saved, so the next opening has nothing to ask. A retry of
+    // it is noted again.
+    const told = () => { localStorage.removeItem(kept.note!); if (kept.sending) kept.sending.reminded = false; };
     return this.saved(() => this.noted(target, kept, async () => {
       for (;;) {
         const stops = this.stops;
@@ -2242,17 +2298,18 @@ export class VaultSession {
             // An open that was cut short, by a stop, the clock or a lost connection, leaves no vault open.
             if (reopen || !this.active) { await this.reopen(target); reopen = false; }
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
-            this.repeating.delete(id);
-            this.repeating.add(id = sending.id);
+            this.asking.add(asking = sending.intents);
             await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name }, replace ?? { parent, name });
+            this.saidSaved(sending.intents);
             kept.sending = undefined;
           });
         } catch (e) {
           const s = kept.sending, maybe = !!s && (s.asked || s.saved);
           // Sealed for a key that is going: once there is a new one the file is sealed again, from the
-          // original. A version that was saved before stays, and only its place is still to come.
+          // original. A version that was saved before stays, and only its place is still to come; one that
+          // may be saved is looked for first.
           if (e instanceof KeyChange && keys++ < 5) {
-            if (!s?.saved) await drop();
+            if (!maybe) await drop();
             reopen = waiting = true;
             paused(true, KEY_CHANGE);
             await turn(async () => { if (this.active) { this.need(target); await this.removeGone(); } });
@@ -2262,9 +2319,12 @@ export class VaultSession {
           // Sealed again once by itself for each key: people taken out one after another are as many new keys.
           // Opening it again tells the witness of a new list of members that nobody told it of yet: without
           // that every check here goes on with the old one, and the server refuses what is signed for it.
-          if (e instanceof Anew) { const key = s!.manifest.generation; await drop(); if (resealed === key) throw e.why ?? e; resealed = key; reopen = !!e.why; continue; }
+          // A session that is gone may have gone into the very version it was for, after the last look at the
+          // feed: that is read once more before anything is made anew.
+          if (e instanceof Anew && s?.sent && !s.saved && !s.looked) { s.looked = s.asked = true; continue; }
+          if (e instanceof Anew) { const key = s!.manifest.generation; await drop(); if (resealed === key) { told(); throw e.why ?? e; } resealed = key; reopen = !!e.why; continue; }
           if (e instanceof Raced) {
-            if (++races === RACES) throw e;
+            if (++races === RACES) { told(); throw e; }
             if (races > 1) { s!.counted = false; reopen = true; }
             await pause(Math.random() * RACE_MS * races);
             continue;
@@ -2274,9 +2334,10 @@ export class VaultSession {
             if (!unanswered(e) || !maybe && !s?.sent) {
               if (!maybe) await drop();
               // Told and refused: nothing is left to ask for at the next opening.
-              if (!maybe && !unanswered(e)) localStorage.removeItem(kept.note!);
+              if (!maybe && !unanswered(e)) told();
               throw e;
             }
+            if (checks === CHECK_AGAIN.length && !maybe) told();
             if (checks === CHECK_AGAIN.length) throw new Error(maybe ? MAYBE_SAVED : (e as Error).message === NOT_THERE ? NOT_THERE : NOT_SAVED);
             if (!maybe) s!.counted = false;
             waiting = true;
@@ -2289,7 +2350,7 @@ export class VaultSession {
         paused(true);
         await pause(ORG_PAUSE);
       }
-    })).finally(() => { this.repeating.delete(id); went(); });
+    })).finally(() => { this.asking.delete(asking!); went(); });
   }
 
   // keyChanged waits until a manager's browser made the folder's new key.
@@ -2326,7 +2387,7 @@ export class VaultSession {
     parts.push(new Blob([fromBase64(end.tail ?? '')]));
     const sealed = new Blob(parts);
     if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
-    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, sent: false, asked: false, saved: false, note: kept.note };
+    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, sent: false, asked: false, saved: false, looked: false, intents: new Set(), note: kept.note };
   }
 
   // sign signs a sealed version for the verified head. A tree that has it needs no other.
@@ -2346,17 +2407,16 @@ export class VaultSession {
   // came: a paused upload is sent again from there.
   private async send(vault: string, s: Sending, progress: (done: number) => void, place: { parent: string; name: string } | undefined, about: { parent: string; name: string }) {
     const { number, size, digest } = s.manifest;
-    if (s.asked) { await this.sync(); this.landed(s); }
+    if (s.asked || s.sent && !s.saved && !s.counted) { await this.sync(); this.landed(s); }
     if (!s.url && !s.saved) {
       // Nothing is signed yet: the version takes its place only when all of it is there.
       const begun = await this.request('POST', `/api/vaults/${vault}/files/${s.id}/uploads`, { number, size, digest });
       if (await isKeyChange(begun)) throw new KeyChange();
-      if (begun.status === 409) { await this.sync(); this.sign(s.manifest); throw new Raced(); } // sign says what is wrong, if this file is
+      if (begun.status === 409) { await this.sync(); this.settled(); this.sign(s.manifest); throw new Raced(); } // sign says what is wrong, if this file is
       const start = await response(begun);
       if (!record(start) || typeof start.id !== 'string' || typeof start.received !== 'number') throw invalid();
       s.url = `/api/vault-uploads/${start.id}`;
       s.offset = start.received;
-      this.remind(vault, s, about); // a page that closes from here on says which file to choose again
       progress(s.offset);
     } else if (!s.saved && !s.counted) {
       const at = await this.session(s);
@@ -2365,6 +2425,7 @@ export class VaultSession {
       s.offset = at.received; s.counted = true;
       progress(s.offset);
     }
+    if (!s.saved) this.remind(vault, s, about); // a page that closes from here on says which file to choose again
     let failures = 0;
     const put = async (until: number) => { while (s.offset < until) {
       const end = Math.min(s.offset + CHUNK, size);
@@ -2405,7 +2466,7 @@ export class VaultSession {
           s.sent = s.asked = true;
           if (s.offset === size && s.counted) s.sealed = undefined; // the server confirmed every part
           return this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(signed), 'KyDrive-Vault-Checkpoint': checkpoint, 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; });
-        }).catch(e => { if (e instanceof Already) return null; throw e; });
+        }, s.intents).catch(e => { if (e instanceof Already) return null; throw e; });
         // The check that ends the write has passed: only what it found makes the answer a success or a refusal.
         this.landed(s);
         if (!s.saved) {
@@ -2416,19 +2477,22 @@ export class VaultSession {
         }
       }
       // An earlier try, or another tab by the note, may have placed it.
-      if (place && !this.all().some(i => i.id === s.id)) await this.change({ Action: 'create', Kind: 'file', Item: s.id, Parent: place.parent, Name: place.name }, vault);
+      if (place && !this.all().some(i => i.id === s.id)) await this.change({ Action: 'create', Kind: 'file', Item: s.id, Parent: place.parent, Name: place.name }, vault, s.intents);
       if (s.note) localStorage.removeItem(s.note);
     }));
   }
 
   // remind notes where a file belongs, sealed, before its bytes are sent: a page that closes before they
   // all are leaves only that, and one that closes between saving the version and placing a new file would
-  // leave it in no folder, where nobody finds it. An upload does not depend on the note.
+  // leave it in no folder, where nobody finds it. An upload does not depend on the note. After a sign-out,
+  // in any tab, there is none.
   private remind(vault: string, s: Sending, place: { parent: string; name: string }) {
+    if (s.reminded || !isMark(this.mark)) return;
     const note = s.note ?? uploadName(this.user, vault) + crypto.randomUUID();
     try {
       localStorage.setItem(note, this.b.call<string>('localSeal', { Vault: vault, Device: this.deviceId(), Note: JSON.stringify({ manifest: s.manifest, ...place }) }));
       s.note = note;
+      s.reminded = true;
     } catch { /* no room */ }
   }
 
@@ -2448,8 +2512,7 @@ export class VaultSession {
         const u = this.reminded(vault, note);
         if (!u) { localStorage.removeItem(note); continue; }
         if (u.again) { if (await this.abandoned(note)) left.push(u); continue; }
-        const there = u.parent === '' || this.all().some(i => i.id === u.parent && i.kind === 'folder' && i.state === 'live');
-        if (!there || !this.canWrite()) { left.push(await this.cleared(vault, u)); continue; }
+        if (!this.isOpen(u.parent) || !this.canWrite()) { left.push(await this.cleared(vault, u)); continue; }
         try { await this.placeUpload(u, u.parent); } catch (e) {
           if (e instanceof DeviceWiped) throw e;
           // Refused, or no answer: the file is as it was, and the workspace opens without it.
@@ -2462,11 +2525,14 @@ export class VaultSession {
     })));
   }
 
+  // isOpen is false for a folder that is in the trash, or in a folder that is.
+  private isOpen(folder: string): boolean { return folder === '' || openFolders(this.all()).some(f => f.id === folder); }
+
   // cleared marks an upload whose version the server has no more. The signed history can't tell: nobody
-  // signs that deletion.
+  // signs that deletion. One byte is enough to ask.
   private async cleared(vault: string, u: Unplaced): Promise<Unplaced> {
     try {
-      const r = await this.request('GET', `/api/vaults/${vault}/files/${u.id}/versions/1`);
+      const r = await this.request('GET', `/api/vaults/${vault}/files/${u.id}/versions/1`, undefined, { Range: 'bytes=0-0' });
       void r.body?.cancel().catch(() => {});
       return { ...u, gone: r.status === 404 };
     } catch (e) { if (e instanceof DeviceWiped) throw e; return u; }
@@ -2474,7 +2540,8 @@ export class VaultSession {
 
   private canWrite(): boolean { return this.role() === 'editor' || this.role() === 'manager'; }
 
-  // reminded is the upload a note is about until its version is saved and its file placed.
+  // reminded is the upload a note is about until its version is saved and its file placed. One that was
+  // ever in a folder is done, also when it was deleted for good since.
   private reminded(vault: string, note: string): Unplaced | null {
     const sealed = localStorage.getItem(note);
     if (sealed === null) return null;
@@ -2482,28 +2549,53 @@ export class VaultSession {
     try { v = JSON.parse(this.b.call<string>('localOpen', { Vault: vault, Device: this.deviceId(), Sealed: sealed })); } catch { return null; }
     if (!record(v) || !record(v.manifest) || typeof v.manifest.file !== 'string' || typeof v.parent !== 'string' || typeof v.name !== 'string') return null;
     const id = v.manifest.file;
-    if (!this.b.call<boolean>('treeHolds', v.manifest)) return { note, id, parent: v.parent, name: v.name, again: true };
-    return this.all().some(i => i.id === id) ? null : { note, id, parent: v.parent, name: v.name };
+    if (!this.b.call<boolean>('treeHolds', v.manifest)) return { note, vault, id, parent: v.parent, name: v.name, again: true };
+    return this.wasPlaced(id) ? null : { note, vault, id, parent: v.parent, name: v.name };
   }
+
+  private wasPlaced(id: string): boolean { return this.all().some(i => i.id === id) || this.b.call<string>('treeName', { Item: id }) !== ''; }
 
   // abandoned is true for the note of an upload that no open page is still sending (noted).
   private abandoned(note: string): Promise<boolean> { return navigator.locks.request(note, { ifAvailable: true }, async lock => lock !== null); }
   forgetUpload(u: Unplaced) { localStorage.removeItem(u.note); }
 
-  // placeUpload puts a finished upload into a folder ('' is the top), under a free name.
+  // placeUpload puts a finished upload into a folder of its vault ('' is the top), under a free name.
   async placeUpload(u: Unplaced, parent: string): Promise<void> {
-    const { vault } = this.need();
-    const taken = new Set(this.list(parent).filter(i => i.state === 'live').map(i => i.name));
-    await this.change({ Action: 'create', Kind: 'file', Item: u.id, Parent: parent, Name: taken.has(u.name) ? freeName(u.name, taken) : u.name }, vault);
-    localStorage.removeItem(u.note);
+    await this.decide(u, async () => {
+      if (!this.isOpen(parent)) throw new Error('This folder is gone. Choose another one.');
+      await this.create(u, parent);
+    });
   }
 
-  // discardUpload moves a finished upload to the trash, or only forgets it if it is gone or this user may not write.
+  // discardUpload moves a finished upload to the trash, or only forgets it if it is gone or this user
+  // may not write. The trash takes only what is in a folder.
   async discardUpload(u: Unplaced): Promise<void> {
-    if (!u.gone && this.canWrite()) {
-      await this.placeUpload(u, '');
-      await this.change({ Action: 'trash', Kind: 'file', Item: u.id });
-    } else localStorage.removeItem(u.note);
+    await this.decide(u, async () => {
+      if (u.gone || !this.canWrite()) return;
+      await this.create(u, '');
+      if (this.all().some(i => i.id === u.id && i.state === 'live')) await this.changeNow(u.vault, { Action: 'trash', Kind: 'file', Item: u.id }, new Set());
+    });
+  }
+
+  // decide settles one upload in one hold of its vault's lock. The note goes last: what was cut
+  // short is asked again.
+  private async decide(u: Unplaced, work: () => Promise<void>): Promise<void> {
+    const { vault } = this.need(u.vault);
+    await this.saved(() => this.inLine(vault, () => this.locked(vault, async () => {
+      if (this.verified !== vault) await this.check();
+      await work();
+      this.forgetUpload(u);
+    })));
+  }
+
+  // create places it unless something did since. The name is picked for each try, on the tree it is
+  // signed for.
+  private async create(u: Unplaced, parent: string): Promise<void> {
+    if (this.wasPlaced(u.id)) return;
+    await this.changeNow(u.vault, { Action: 'create', Kind: 'file', Item: u.id, Parent: parent }, new Set(), () => {
+      const taken = new Set(this.list(parent).filter(i => i.state === 'live').map(i => i.name)), name = fitName(u.name);
+      return taken.has(name) ? freeName(name, taken) : name;
+    });
   }
 
   // session is what the server has of an upload, and there the same of an answer about it: with a 404
@@ -2542,6 +2634,7 @@ export class VaultSession {
     const { vault } = this.need(target);
     if (!Number.isSafeInteger(item.latest) || item.latest < 1) throw new Error('This file has no version yet.');
     const r = await this.request('GET', `/api/vaults/${vault}/files/${item.id}/versions/${item.latest}`);
+    if (r.status === 409) throw this.closedByRestore();
     if (!r.ok) await response(r);
     const header = r.headers.get('KyDrive-Vault-Revision');
     if (!header) throw invalid();
@@ -2589,18 +2682,23 @@ export function vaultSession(user: string, config: VaultConfig, load: () => Prom
 // resetVaultSession is a page reload for tests: it also forgets which accounts were wiped.
 export function resetVaultSession() { shared = undefined; wipedAccounts.clear(); bindings.clear(); }
 
-// dropUploads forgets one account's notes of unfinished uploads and of people not let in yet, or every account's.
-function dropUploads(user?: string) {
-  for (const k of Object.keys(localStorage)) if ([UPLOADS, INVITED].some(p => k.startsWith(user === undefined ? p : `${p}${user}:`))) localStorage.removeItem(k);
+// dropUploads forgets the places of one account's unfinished uploads and the notes of
+// people not let in yet, or every account's.
+export function dropUploads(user?: string) {
+  try {
+    for (const k of Object.keys(localStorage)) if ([UPLOADS, INVITED].some(p => k.startsWith(user === undefined ? p : `${p}${user}:`))) localStorage.removeItem(k);
+  } catch { /* no storage, so none is in it */ }
 }
 
 // lockVaultSession locks this page's session at sign-out: the WebAssembly forgets the account,
 // device key and identity, so nothing signs or decrypts until the passphrase unlocks it again.
+// Nothing here stops the sign-out.
 export async function lockVaultSession(): Promise<void> {
   const current = shared;
   shared = undefined;
   bindings.clear();
-  if (current) await current.session.then(s => s.lock(), () => {});
+  if (current) await current.session.then(s => s.lock()).catch(() => {});
+  const swept = forgetAll(); // first: from here on no tab notes another upload (remind)
   dropUploads();
-  await forgetAll();
+  await swept.catch(() => {});
 }

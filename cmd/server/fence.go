@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -133,7 +134,7 @@ func fenceOn(ctx context.Context, cfg *config.Config, in fenceRequest, out io.Wr
 		fmt.Fprintln(out, "Already done by another run. Nothing was changed.")
 		return nil
 	}
-	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists from the start. Then have KyIdentity\nsend KyDrive every account again (resync). Until then offline devices wait, and for up to a day so does\nthe erasure of somebody who shared files.\nFiles and folders shared with a person are shared as at the time of the backup again, also where that was\nwithdrawn or lowered since. Before you start KyDrive, tell the owners to check their shares and take back\nwhat they had changed (docs/RESTORE.md, \"What to tell the people\").")
+	fmt.Fprintln(out, "\nDone. Everyone signs in again and links their devices again. Each encrypted folder stays closed\nuntil the browser of one of its managers has opened it. Now run missing-files to the end, then start\nKyDrive. It serves customers once it has read KyIdentity's lists from the start. Then have KyIdentity\nsend KyDrive every account again (resync). Until then offline devices wait, and for up to a day so does\nthe erasure of somebody who shared files.\nFiles and folders shared with a person are shared as at the time of the backup again, also where that was\nwithdrawn or lowered since. Before you start KyDrive, tell the owners to check their shares and take back\nwhat they had changed (docs/RESTORE.md, \"What to tell the people\").\nFiles that were saved after the backup stay in storage until you run release-file-clean-up (step 7).")
 	return nil
 }
 
@@ -301,7 +302,7 @@ func inBucket(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	defer db.Close()
-	has, _, err := storedLookup(cfg)
+	files, err := storedFiles(cfg)
 	if err != nil {
 		return err
 	}
@@ -309,21 +310,21 @@ func inBucket(ctx context.Context, cfg *config.Config) error {
 	defer stop()
 	asked, found := 0, 0
 	var failed error
-	_, err = drive.FindMissing(ctx, db, cfg.Database.Driver != "sqlite", time.Millisecond, func(ctx context.Context, s drive.Stored) (bool, error) {
-		ok, err := has(ctx, s)
-		if err != nil {
+	_, err = drive.FindMissing(ctx, db, cfg.Database.Driver != "sqlite", time.Millisecond, 1, func(ctx context.Context, s drive.Stored) (int64, error) {
+		disk, err := files.size(ctx, s)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			failed = err
 			stop()
-			return false, err
+			return 0, err
 		}
-		if asked++; ok {
+		if asked++; err == nil {
 			found++
 		}
 		if asked == bucketSample {
 			stop()
 		}
-		return true, nil
-	}, func(drive.Stored) {}, func(drive.Stored, error) {})
+		return disk, err
+	}, func(drive.Stored, int64) {}, func(drive.Stored, error) {})
 	switch {
 	case failed != nil:
 		return errors.New("cannot look into the file storage: " + qmark.LogText(failed))

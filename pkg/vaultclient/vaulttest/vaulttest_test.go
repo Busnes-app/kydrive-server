@@ -1397,3 +1397,83 @@ func TestKeptFeedAsksAfterARestoreThatEndsAlike(t *testing.T) {
 		t.Fatalf("accepted: %+v %v", res, err)
 	}
 }
+
+type noPut struct{ *ServedTransport }
+
+func (noPut) PutSeen(vaultclient.SeenWrite, int64, string) (string, error) { return "", errPart }
+
+// A write refused and saved all the same is named by the open that ends, not lost to one that stores
+// the next refusal and stops.
+func TestLateWriteOutlivesAnOpenThatStops(t *testing.T) {
+	w, err := newWorld(time.Now(), vault.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.placed = true
+	refused := func(name string) (vault.FeedEntry, vaultclient.WriteIntent) {
+		e, err := w.change(w.tree, vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: uuid.NewString(), Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := vaultclient.NewIntentID(w.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e, vaultclient.WriteIntent{ID: id, Vault: w.vaultID(), Base: w.headOf(w.entries), Records: []string{e.Record()}, Head: w.headOf(join(w.entries, []vault.FeedEntry{e})), Item: e.Op.File}
+	}
+	before := w.headOf(w.entries)
+	first, one := refused("one")
+	if err := w.push(first); err != nil {
+		t.Fatal(err)
+	}
+	_, two := refused("two")
+	record, err := w.recordAt(before, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := withSeen(w.honest(w.entries), record.served())
+	served.Cancel = map[string]string{two.ID: vaultclient.CancelCancelled}
+	tr, err := NewServedTransport(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewReference(w.config(editorUser), NewMemoryStorage())
+	if err := r.Seed(State{MembershipPin: &w.membership, FeedPin: &before, Refused: []string{string(one.Encode())}, Intents: map[string]string{two.ID: string(two.Encode())}}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.Open(noPut{tr}, false); err != nil || res.Shown != nil {
+		t.Fatalf("an open without its record: %+v %v", res, err)
+	}
+	if s, err := r.Snapshot(); err != nil || len(s.Refused) != 2 || len(s.Intents) != 0 {
+		t.Fatalf("kept %+v %v", s, err)
+	}
+	if res, err := r.Open(tr, false); err != nil || res.Code != OK || res.Late != one.Item || res.LateIntent != one.ID {
+		t.Fatalf("the next open: %+v %v", res, err)
+	}
+	if s, err := r.Snapshot(); err != nil || len(s.Refused) != 1 {
+		t.Fatalf("kept after it %+v %v", s, err)
+	}
+	if res, err := r.Open(tr, false); err != nil || res.Late != "" {
+		t.Fatalf("said again: %+v %v", res, err)
+	}
+}
+
+// One item tried again and again takes no place from another's refused change.
+func TestAsideKeepsEveryItem(t *testing.T) {
+	r := NewReference(Config{}, NewMemoryStorage())
+	aside, late := []vaultclient.WriteIntent{{ID: "deletion", Item: "a"}}, vaultclient.WriteIntent{ID: "late", Item: "c"}
+	for i := range maxAside + 5 {
+		aside = append(aside, vaultclient.WriteIntent{ID: strconv.Itoa(i), Item: "b"})
+	}
+	set, remove := r.asideWrite(aside, late)
+	var kept []string
+	if err := json.Unmarshal(set[r.key("refused")], &kept); err != nil || len(kept) != maxAside || len(remove) != 0 {
+		t.Fatalf("%d kept, %v removed, %v", len(kept), remove, err)
+	}
+	for i, id := range map[int]string{0: "deletion", 1: "7", maxAside - 1: "late"} {
+		var in vaultclient.WriteIntent
+		if err := json.Unmarshal([]byte(kept[i]), &in); err != nil || in.ID != id {
+			t.Errorf("place %d holds %q, want %q (%v)", i, in.ID, id, err)
+		}
+	}
+}

@@ -24,9 +24,10 @@ import './ky-ui/appearance.css';
 import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
-import { lockVaultSession } from './vault/client';
+import { dropUploads, lockVaultSession } from './vault/client';
 import { finishForgetting } from './vault/stored';
-import { clearKeyring, setKeyringScope } from './vault/keyring';
+import { clearKeyring, keyringScope, setKeyringScope } from './vault/keyring';
+import { forgetDone } from './vault/export';
 import { Alert } from './components/Alert';
 import { names, profile } from './brand';
 
@@ -54,6 +55,7 @@ export const App: React.FC = () => {
   const [paused, setPaused] = useState(false);
   // The organization stopped and this sign-in may only take the person's files out.
   const [exportOnly, setExportOnly] = useState(false);
+  const [exportUntil, setExportUntil] = useState('');
   const [loading, setLoading] = useState<boolean>(true);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
@@ -97,12 +99,15 @@ export const App: React.FC = () => {
         const scope = a.keyring_scope;
         setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
         setExportOnly(a.export_only === true);
+        setExportUntil(typeof a.export_until === 'string' ? a.export_until : '');
         setUser(a.user);
         if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
         if (typeof a.version === 'string') setVersion(a.version);
         await loadSettings();
       } else if (isRecord(a) && a.authenticated === false) {
-        // A session that ended elsewhere (back-channel logout) takes the cached key with it.
+        // A session that ended elsewhere (back-channel logout) takes the cached key with it, and what
+        // this browser noted of unfinished uploads.
+        dropUploads();
         const open = await loadSettings(true);
         if (typeof open?.keyring_issuer === 'string') await clearKeyring();
       }
@@ -158,7 +163,8 @@ export const App: React.FC = () => {
   const handleLogout = async () => {
     // Lock the browser vault first: signing and decryption end with the session.
     await lockVaultSession();
-    if (typeof settings?.keyring_issuer === 'string') await clearKeyring();
+    if (typeof settings?.keyring_issuer === 'string' || keyringScope()) await clearKeyring();
+    if (user) await forgetDone(user.id);
     const signOut = async () => (await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null))?.ok === true;
     let done = await signOut();
     if (!done) {
@@ -239,7 +245,7 @@ export const App: React.FC = () => {
     }} /></>;
   }
 
-  if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} onLogout={() => void handleLogout()} /></>;
+  if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} until={exportUntil} onLogout={() => void handleLogout()} /></>;
 
   if (linking) return <LinkDevice onClose={() => setLinking(false)} />;
 

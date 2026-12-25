@@ -51,10 +51,10 @@ CREATE INDEX drive_people_members_user ON drive_people_members(org_id,user_id);
 var ErrLastManager = fmt.Errorf("%w: choose another manager first", ErrConflict)
 
 // keyChangeDue is true for the folder of row $F (org_id, vault_id) while a member in its head has
-// left or has no account any more. A paused or disabled member has one.
+// left or has no account any more, as goneMembers says. A paused or disabled member has one.
 func keyChangeDue(f string) string {
 	return `EXISTS(SELECT 1 FROM drive_people_members km WHERE km.org_id=` + f + `.org_id AND km.vault_id=` + f + `.vault_id
- AND (km.left_at<>0 OR NOT EXISTS(SELECT 1 FROM users ku WHERE ku.id=km.user_id AND ku.org_id=km.org_id)))`
+ AND (km.left_at<>0 OR NOT EXISTS(SELECT 1 FROM users ku WHERE ku.id=km.user_id AND ku.org_id=km.org_id AND ` + notErased("ku") + `)))`
 }
 
 // peopleMember reads what the head cannot say about user in vault id. In a people folder it is
@@ -105,10 +105,15 @@ func followHead(ctx context.Context, tx *sql.Tx, record vault.Record, newKey boo
 	return endVaultUploads(ctx, tx, record.Org, record.Vault)
 }
 
+// leftFolder are the people who left people folder id and are in its head until a manager signs them out.
+func leftFolder(ctx context.Context, q RowsQueryer, org, id string) ([]string, error) {
+	return column(ctx, q, `SELECT user_id FROM drive_people_members WHERE org_id=? AND vault_id=? AND left_at<>0`, org, id)
+}
+
 // forgetRemoved drops the rows of those who had left and whom a replayed record after sequence took
 // out: if the new head names them, they were added again.
 func forgetRemoved(ctx context.Context, tx *sql.Tx, org, id string, sequence int64) error {
-	left, err := column(ctx, tx, `SELECT user_id FROM drive_people_members WHERE org_id=? AND vault_id=? AND left_at<>0`, org, id)
+	left, err := leftFolder(ctx, tx, org, id)
 	if err != nil || len(left) == 0 {
 		return err
 	}
@@ -155,7 +160,7 @@ func (s *Store) PeopleFolders(ctx context.Context, user string) ([]PeopleFolder,
 	out := []PeopleFolder{}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out = out[:0]
-		org, err := vaultPrincipal(ctx, tx, user)
+		org, err := vaultViewer(ctx, tx, user)
 		if err != nil {
 			return err
 		}
@@ -201,7 +206,7 @@ func (s *Store) PeopleFolderMembers(ctx context.Context, user, id string) ([]Peo
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT m.user_id,COALESCE(NULLIF(u.display_name,''),u.username,''),COALESCE(NULLIF(u.email,''),u.username,''),m.role,
  CASE WHEN u.id IS NULL THEN 'gone' WHEN m.left_at<>0 THEN 'left' WHEN u.status IN ('active','`+UserPaused+`') THEN u.status ELSE 'off' END
- FROM drive_people_members m LEFT JOIN users u ON u.id=m.user_id AND u.org_id=m.org_id WHERE m.org_id=? AND m.vault_id=? ORDER BY m.user_id`, record.Org, id)
+ FROM drive_people_members m LEFT JOIN users u ON u.id=m.user_id AND u.org_id=m.org_id AND `+notErased("u")+` WHERE m.org_id=? AND m.vault_id=? ORDER BY m.user_id`, record.Org, id)
 		if err != nil {
 			return err
 		}
@@ -293,7 +298,7 @@ func (s *Store) LeavePeopleFolder(ctx context.Context, user, id string) (deleted
 		// Of the others: who still has a place, and which of them can manage the folder today.
 		var stay, managers int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN m.role='manager' AND u.status='active' THEN 1 ELSE 0 END),0) FROM drive_people_members m JOIN users u ON u.id=m.user_id AND u.org_id=m.org_id
- WHERE m.org_id=? AND m.vault_id=? AND m.user_id<>? AND m.left_at=0`, org, id, user).Scan(&stay, &managers); err != nil {
+ WHERE m.org_id=? AND m.vault_id=? AND m.user_id<>? AND m.left_at=0 AND `+notErased("u"), org, id, user).Scan(&stay, &managers); err != nil {
 			return err
 		}
 		ctx := WithOrg(ctx, org)

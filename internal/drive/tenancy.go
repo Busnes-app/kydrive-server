@@ -660,18 +660,18 @@ func (s *Store) ReleaseOrgs(ctx context.Context, holds []string) error {
 // transaction. The cursor never moves backwards, including across replicas. An older revision
 // than the row's changes nothing. The seeded staff org is never
 // changed; staffNotActive reports that the directory listed it as anything but active.
-func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, paid ...FirstPayments) (staffNotActive bool, err error) {
-	return s.applyOrgs(ctx, orgs, next, true, paid)
+func (s *Store) ApplyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, dates ...OrgDates) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, true, dates)
 }
 
 // ApplyOrgPage is ApplyOrgs for a page a restore's replay has not yet caught up past: the
 // mirror is not made fresh, so no customer org is served on it until the replay reaches the
 // feed's head and calls ApplyOrgs, which also ends the replay (RestoreReplaySetting).
-func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64, paid ...FirstPayments) (staffNotActive bool, err error) {
-	return s.applyOrgs(ctx, orgs, next, false, paid)
+func (s *Store) ApplyOrgPage(ctx context.Context, orgs []suitedir.Org, next int64, dates ...OrgDates) (staffNotActive bool, err error) {
+	return s.applyOrgs(ctx, orgs, next, false, dates)
 }
 
-func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool, paid []FirstPayments) (staffNotActive bool, err error) {
+func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, fresh bool, dates []OrgDates) (staffNotActive bool, err error) {
 	if !s.Multi() {
 		return false, ErrNotFound
 	}
@@ -709,17 +709,20 @@ func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, 
 				}
 				continue
 			}
-			exported := 0
+			exported, until := int64(0), int64(0)
 			if o.Export {
-				exported = 1
+				exported = o.Revision
+				for _, d := range dates {
+					until = max(until, d.Deleted[o.ID])
+				}
 			}
 			// A deleted org stays deleted: no later answer brings it back. An org that is new here can be one
 			// that a restore of this database lost, so its report numbers start from the clock too
 			// (advanceReportSeqs).
-			res, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region,report_seq,export_allowed) VALUES(?,?,?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET status=excluded.status,export_allowed=excluded.export_allowed,revision=excluded.revision,enabled=excluded.enabled,storage_bytes=excluded.storage_bytes,home_region=CASE WHEN drive_orgs.home_region='' THEN excluded.home_region ELSE drive_orgs.home_region END,report_due=1,
+			res, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region,report_seq,export_allowed,export_until) VALUES(?,?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET status=excluded.status,export_allowed=excluded.export_allowed,export_until=excluded.export_until,revision=excluded.revision,enabled=excluded.enabled,storage_bytes=excluded.storage_bytes,home_region=CASE WHEN drive_orgs.home_region='' THEN excluded.home_region ELSE drive_orgs.home_region END,report_due=1,
 resync_since=CASE WHEN drive_orgs.resync_since>0 AND NOT(drive_orgs.status='active' AND drive_orgs.enabled=1) THEN ? ELSE drive_orgs.resync_since END
-WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion, s.nowTime().UnixMilli(), exported, s.nowTime().Unix())
+WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion, s.nowTime().UnixMilli(), exported, until, s.nowTime().Unix())
 			if err != nil {
 				return err
 			}
@@ -735,8 +738,8 @@ WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revisi
 			}
 			// In this transaction: once the cursor is past o, it may never be listed again. An answer
 			// without o's state, from an older KyIdentity, may hide a payment: all are read again.
-			for _, p := range paid {
-				if known, err := p.record(ctx, tx, o.ID); err != nil {
+			for _, d := range dates {
+				if known, err := d.Paid.record(ctx, tx, o.ID); err != nil {
 					return err
 				} else if !known {
 					if _, err := tx.ExecContext(ctx, `DELETE FROM server_settings WHERE key=?`, firstPaymentsRead); err != nil {

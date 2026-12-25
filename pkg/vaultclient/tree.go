@@ -127,6 +127,15 @@ func (t *Tree) Item(id string) (vault.TreeItem, bool) {
 	return *it, true
 }
 
+// Known returns an item the tree was ever told of, purged ones too: what it was is still signed.
+func (t *Tree) Known(id string) (vault.TreeItem, bool) {
+	it, ok := t.items[id]
+	if !ok {
+		return vault.TreeItem{}, false
+	}
+	return *it, true
+}
+
 // Children lists the unpurged items placed directly under parent ("" is the root).
 func (t *Tree) Children(parent string) []vault.TreeItem {
 	var out []vault.TreeItem
