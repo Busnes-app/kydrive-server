@@ -2191,7 +2191,11 @@ export class VaultSession {
         }).catch(e => { if (e instanceof Already) return null; throw e; });
         if (!r) return;
         if (await isKeyChange(r)) throw new KeyChange();
-        if (r.status === 409 && attempt < 1) { await this.reopen(vault); continue; }
+        if (r.status === 409 && attempt + 1 < RACES) {
+          if (attempt) await pause(Math.random() * RACE_MS * attempt);
+          await this.reopen(vault);
+          continue;
+        }
         await response(r);
         return;
       }
