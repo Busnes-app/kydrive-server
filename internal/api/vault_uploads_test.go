@@ -1149,3 +1149,68 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 		t.Fatalf("after the first answer: %d %s", w.Code, w.Body)
 	}
 }
+
+// TestVaultUploadBeginsOnlyWhileAccessLasts: the session is opened only for a device that is still
+// linked and an account that may still edit once its locks have come, however long they took.
+func TestVaultUploadBeginsOnlyWhileAccessLasts(t *testing.T) {
+	v := newUploadVault(t)
+	db, d := testdbOpen(v), v.st.Drive()
+	device := func(user string) (id string) {
+		if err := db.QueryRow(`SELECT id FROM drive_devices WHERE user_id=? AND revoked_at=0 ORDER BY id LIMIT 1`, user).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	begin := func(user, device string) error {
+		r := vault.Revision{Document: vault.Document{Vault: v.head.Vault, File: uuid.NewString()}, Number: 1, Digest: strings.Repeat("a", 64), Size: 4}
+		_, err := d.StartVaultUpload(t.Context(), user, device, r, 1<<20)
+		return err
+	}
+	mgr, ed := device("usr_upmgr"), device("usr_upzed")
+	if err := begin("usr_upmgr", mgr); err != nil {
+		t.Fatal(err)
+	}
+	if err := begin("usr_upmgr", ed); !errors.Is(err, vault.ErrDenied) {
+		t.Fatalf("another account's device: %v", err)
+	}
+	revoke := `UPDATE drive_devices SET revoked_at=1 WHERE id=?`
+	if !testdb.Postgres() {
+		if _, err := db.Exec(revoke, mgr); err != nil {
+			t.Fatal(err)
+		}
+		if err := begin("usr_upmgr", mgr); !errors.Is(err, vault.ErrDenied) {
+			t.Fatalf("a revoked device: %v", err)
+		}
+		return
+	}
+	for user, end := range map[string]func() error{
+		"usr_upmgr": func() error { _, err := db.Exec(revoke, mgr); return err },
+		"usr_upzed": func() error { _, err := db.Exec(`UPDATE users SET status='inactive' WHERE id=?`, "usr_upzed"); return err },
+	} {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		var pid int
+		if err := tx.QueryRow(`SELECT pg_backend_pid() FROM (SELECT pg_advisory_xact_lock(hashtextextended('kydrive vault uploads '||?,0))) held`, user).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- begin(user, map[string]string{"usr_upmgr": mgr, "usr_upzed": ed}[user]) }()
+		for blocked, stop := false, time.Now().Add(time.Minute); !blocked; time.Sleep(5 * time.Millisecond) {
+			if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid)))`, pid).Scan(&blocked); err != nil || time.Now().After(stop) {
+				t.Fatalf("%s never waited: %v", user, err)
+			}
+		}
+		if err := end(); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err == nil || !errors.Is(err, vault.ErrDenied) && !errors.Is(err, drive.ErrDenied) && !errors.Is(err, vault.ErrMissing) {
+			t.Errorf("%s, whose access ended while it waited: %v", user, err)
+		}
+	}
+}

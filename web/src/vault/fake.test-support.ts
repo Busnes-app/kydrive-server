@@ -67,6 +67,7 @@ export class FakeVault {
   closed: number[] = [];
   private tree = new Map<string, Node>();
   private purgedVersions = new Set<string>();
+  private named = new Map<string, string>(); // the last sealed name of every item, deleted ones too
   private cursor = 0;
   private said = new Set<string>(); // every statement in the verified feed
   // confirmed: as the adapter, nothing is listed or signed until the device showed the feed.
@@ -288,7 +289,7 @@ export class FakeVault {
     }
     // As a read-only device: it asks for no cancellation and pins and records nothing.
     const reading = (input.Config as { read_only?: boolean }).read_only === true;
-    if (this.readSeen) await t.seenHeads('null');
+    if (this.readSeen) await t.seenHeads('{"pin":null,"floor":0}');
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
     if (scripted) { this.confirmed = scripted.code === 'ok' || ['too_many_cancelled', 'account_too_many_cancelled', 'record_full', 'vault_held'].includes(String(scripted.code)) && !!scripted.shown; return scripted; }
@@ -297,13 +298,13 @@ export class FakeVault {
     type Aside = { intent_id: string; item: string; base: string };
     const asideKey = `kydrive-vault-refused:${this.user}:${v}`, here = place(entries.length), holds = (id: string) => entries.some(e => e.intent === id);
     const before = JSON.parse(localStorage.getItem(asideKey) ?? '[]') as Aside[], aside = before.filter(a => a.base === here);
-    let late = before.find(a => holds(a.intent_id))?.item;
+    const late = before.find(a => holds(a.intent_id));
     let held = false;
     for (const key of reading ? [] : Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
       const id = key.split(':').at(-1)!;
       let intent: Aside;
       try { intent = JSON.parse(localStorage.getItem(key)!) as Aside; if (intent.intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
-      if (holds(id)) { localStorage.removeItem(key); if (intent.item === late) late = undefined; continue; }
+      if (holds(id)) { localStorage.removeItem(key); continue; }
       // Another head: no feed can hold it any more, so the server is not asked.
       if (intent.base === here) {
         if ((JSON.parse(await t.cancel(JSON.stringify(id))) as { state?: string }).state !== 'cancelled') { held = true; continue; }
@@ -321,7 +322,7 @@ export class FakeVault {
     if (!reading) localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
     if (this.crashAfterFloor && !pin) { this.crashAfterFloor = false; throw new Error('the page stopped'); }
     this.confirmed = true;
-    return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...late && { late }, ...this.reduceUnfloored && !pin && { reduced: true } };
+    return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...late && { late: late.item, late_intent: late.intent_id }, ...this.reduceUnfloored && !pin && { reduced: true } };
   }
 
   // held is the version the verified tree has of a file; generation counts the vault's keys, which all
@@ -363,7 +364,7 @@ export class FakeVault {
         if (this.restoreAs) this.foreign.set(sealed, this.restoreAs);
         return sealed;
       }
-      case 'closeVault': this.active = undefined; this.kept = null; return null;
+      case 'closeVault': this.active = undefined; if (!input?.Keep || this.kept?.vault !== input.Keep) this.kept = null; return null;
       case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
       case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
@@ -416,6 +417,7 @@ export class FakeVault {
           else if (op.action === 'restore' && node) node.state = 'live';
           else if (op.action === 'purge' && op.revision) this.purgedVersions.add(`${op.file}:${op.revision}`);
           else if (op.action === 'purge') this.tree.delete(op.file);
+          if (op.name) this.named.set(op.file, op.name);
         }
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
@@ -434,6 +436,7 @@ export class FakeVault {
         return { manifest: { ...input, after: place(this.cursor), signature: crypto.randomUUID() } };
       }
       case 'treeHoldsOp': if (!this.confirmed) throw new Error('unconfirmed tree'); return this.said.has(JSON.stringify(input));
+      case 'treeName': { if (!this.confirmed) throw new Error('unconfirmed tree'); const sealed = this.named.get(String(input.Item)); return sealed ? open(sealed) : ''; }
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
       case 'treeVersions': { if (!this.confirmed) throw new Error('unconfirmed tree'); const f = String(input.File), n = this.tree.get(f)?.latest ?? 0; return Array.from({ length: n }, (_, i) => ({ number: n - i, size: 1536 })).filter(v => !this.purgedVersions.has(`${f}:${v.number}`)); }
       case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, revision: input.Revision, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID(), after: place(this.cursor) };
@@ -556,7 +559,7 @@ export class FakeVault {
       const signed = () => { const cp = this.checkpoints.get(log)!; return json({ ...cp, issued_ms: cp.issued_ms + this.clock }); };
       if (method === 'GET') return this.checkpoints.has(log) ? signed() : json({ error: 'Not found' }, 404);
       const receipts = text() as { link: { sequence: number } }[];
-      this.checkpoints.set(log, { head: { log, sequence: receipts[receipts.length - 1].link.sequence, hash: 'h' }, issued_ms: Date.now(), signature: 'c2ln' });
+      this.checkpoints.set(log, { head: { log, sequence: receipts[receipts.length - 1].link.sequence, hash: 'h' + receipts[receipts.length - 1].link.sequence }, issued_ms: Date.now(), signature: 'c2ln' });
       return signed();
     }
     if ((m = path.match(/^\/api\/vaults\/([^/]+)\/(.+)$/))) {

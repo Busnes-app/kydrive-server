@@ -242,7 +242,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setItems(inTrash ? all.filter(i => i.state === 'trashed' && !purged.current.has(i.id)) : s.list(place).filter(i => i.state === 'live'));
     setPeople(s.members());
     const l = s.takeLate();
-    if (l) setLate(l);
+    if (l) setLate(was => was ? `${was} ${l}` : l);
     const a = s.assurance();
     setAssurance(a);
     // Reduced assurance is asked before use on every path: a refresh or a write whose check

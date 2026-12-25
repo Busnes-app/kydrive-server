@@ -230,7 +230,7 @@ it.each([
   ['the feed', (vault: string) => other(vault, 'theirs'), ['first', 'theirs']],
   ['the members', (vault: string) => { const r = fake.records.get(vault)!; r.push({ ...r[r.length - 1], sequence: r.length + 1 }); ahead(`log-${vault}`, r.length); }, ['first']],
   ['the record', () => { fake.seenHead++; void fake.fetch('/api/vault-seen-witness/seen-0', { method: 'POST', body: JSON.stringify([{ link: { sequence: fake.seenHead } }]) }); }, ['first']],
-  ['the feed\'s last entry', (vault: string) => { const log = `feed-${vault}`; ahead(log, fake.checkpoints.get(log)!.head.sequence); }, ['first']],
+  ['the feed\'s last entry', (vault: string) => { const log = `feed-${vault}`; const cp = fake.checkpoints.get(log)!; fake.checkpoints.set(log, { ...cp, head: { ...cp.head, hash: 'other' } }); }, ['first']],
   // A witness restored meanwhile signs the same head with a new stamp, which the device must judge.
   ['the feed\'s witness was restored: it', (vault: string) => restored(`feed-${vault}`), ['first']],
   ['the members\' witness was restored: it', (vault: string) => restored(`log-${vault}`), ['first']],
