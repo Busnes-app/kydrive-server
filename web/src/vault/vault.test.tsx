@@ -1498,11 +1498,21 @@ describe('vault client', () => {
     expect(refused).toHaveLength(1);
     expect([fake.cancels, keysOf('kydrive-vault-cancelled:'), keysOf('kydrive-vault-refused:'), keysOf('kydrive-vault-intent:')]).toEqual([[], [], [], []]);
     expect(s.list('').map(i => i.name).filter(n => n === 'mine')).toEqual(['mine']);
-    // It is sent again by itself once; a second refusal is told.
-    conflicts = 2;
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'other' }, vault)).rejects.toThrow('Vault state changed');
-    expect(refused).toHaveLength(3);
-    expect(s.list('').map(i => i.name)).not.toContain('other');
+    // It is sent again by itself seven times, each time a while later; the eighth refusal is told.
+    const other = () => s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'other' }, vault);
+    const settled = async (work: Promise<void>) => { const all = work.then(() => 'saved', (e: Error) => e.message); await elapse(all, 500, 200); return all; };
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      conflicts = 8;
+      expect(await settled(other())).toBe('Vault state changed');
+      expect(refused).toHaveLength(9);
+      expect(s.list('').map(i => i.name)).not.toContain('other');
+      conflicts = 7;
+      expect(await settled(other())).toBe('saved');
+    } finally { vi.useRealTimers(); }
+    expect(refused).toHaveLength(16);
+    expect(new Set(refused).size).toBe(16); // each was signed anew
+    expect(s.list('').map(i => i.name).filter(n => n === 'other')).toEqual(['other']);
   });
 
   it('a server that answers 409 but committed the write: the write is published as committed, not cancelled', async () => {
