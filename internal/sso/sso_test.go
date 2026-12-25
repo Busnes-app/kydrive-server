@@ -292,6 +292,48 @@ func TestKySignOnWebhookMFAResetSignsOut(t *testing.T) {
 	}
 }
 
+// The reset counts from when KyIdentity signed it, and once for an event's ID, though each delivery is
+// signed anew: with an account and for a first sign-in.
+func TestKySignOnWebhookMFAResetRepeats(t *testing.T) {
+	t.Parallel()
+	client, st := webhookClient(t)
+	ctx := context.Background()
+	body, _ := json.Marshal(scimUser("sub-r", "gina", true, 1))
+	reset := func(at time.Time, id string) {
+		t.Helper()
+		h, err := syncauth.Sign([]byte(hmacSecret), at, "user.mfa_reset", id, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = client.HandleSyncWebhook(ctx, h, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Now().Add(-2 * time.Minute) // this server is ahead
+	reset(at, "evt-first")
+	u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "kysignon", Subject: "sub-r", Username: "gina", Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := func(hash string, issued time.Time) error {
+		return st.Sessions().CreateSession(ctx, &store.Session{TokenHash: hash, UserID: u.ID, CreatedAt: issued, ExpiresAt: time.Now().Add(time.Hour)}, "", false)
+	}
+	if err = login("old", at.Add(-time.Second)); !errors.Is(err, store.ErrSSOSessionEnded) {
+		t.Fatalf("issued before: %v", err)
+	}
+	if err = login("new", at.Add(2*time.Second)); err != nil {
+		t.Fatalf("issued after: %v", err)
+	}
+	reset(at.Add(time.Minute), "evt-first")
+	if _, err = st.Sessions().GetSession(ctx, "new"); err != nil {
+		t.Fatalf("after the repeat: %v", err)
+	}
+	reset(at.Add(time.Minute), "evt-second")
+	if _, err = st.Sessions().GetSession(ctx, "new"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("after another reset: %v", err)
+	}
+}
+
 func TestHasFactor(t *testing.T) {
 	const mfa, pw = "urn:kysignon:acr:mfa", "urn:kysignon:acr:password"
 	for name, c := range map[string]struct {

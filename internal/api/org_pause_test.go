@@ -233,15 +233,17 @@ func TestAccountUpdateReason(t *testing.T) {
 			}
 		}
 	}
-	// revoked also checks what every device route says about the files: wipe them, or not.
-	revoked := func(t *testing.T, when string, c *credentials, wipe bool) {
+	// revoked also checks what every device route says: wipe the files, keep them, or no more than
+	// to an unknown device.
+	const wiped, kept, expired = `{"error":"device_revoked","wipe":true}`, `{"error":"device_revoked","wipe":false}`, `{"error":"Invalid device credential"}`
+	revoked := func(t *testing.T, when string, c *credentials, want string) {
 		t.Helper()
 		for what, got := range c.answers() {
 			body := got.Body.String()
 			switch {
 			case strings.HasPrefix(what, "device"):
-				if got.Code != http.StatusUnauthorized || strings.TrimSpace(body) != fmt.Sprintf(`{"error":"device_revoked","wipe":%v}`, wipe) {
-					t.Fatalf("%s, %s: %d %s, want device_revoked, wipe %v", when, what, got.Code, body, wipe)
+				if got.Code != http.StatusUnauthorized || strings.TrimSpace(body) != want {
+					t.Fatalf("%s, %s: %d %s, want %s", when, what, got.Code, body, want)
 				}
 			case got.Code != http.StatusUnauthorized && !strings.Contains(body, `"authenticated":false`):
 				t.Fatalf("%s, %s: %d %s, want ended", when, what, got.Code, body)
@@ -288,25 +290,38 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.updated", true, 5, "")
 		c.work("its own org's return")
 	})
+	told := func(reason string) string {
+		if reason == `"sign_in_again"` {
+			return expired
+		}
+		return wiped
+	}
 	for name, reason := range map[string]string{"access ended": `"access_ended"`, "no reason": "", "unknown reason": `"new_reason"`, "wrong type": `7`, "null": `null`, "sign in again": `"sign_in_again"`} {
 		t.Run(name, func(t *testing.T) {
 			_, c, send := setup(t)
 			send("user.updated", false, 2, reason)
-			revoked(t, name, c, name != "sign in again")
+			revoked(t, name, c, told(reason))
 		})
 		t.Run(name+" while paused", func(t *testing.T) {
 			_, c, send := setup(t)
 			send("user.updated", false, 2, `"org_not_active"`)
 			c.paused("app off")
 			send("user.updated", false, 3, reason)
-			revoked(t, name, c, name != "sign in again")
+			revoked(t, name, c, told(reason))
 		})
 	}
+	t.Run("two-step reset", func(t *testing.T) {
+		_, c, send := setup(t)
+		send("user.mfa_reset", true, 1, "")
+		revoked(t, "two-step reset", c, expired)
+		send("user.updated", false, 2, `"access_ended"`)
+		revoked(t, "disabled later", c, wiped)
+	})
 	t.Run("deleted while paused", func(t *testing.T) {
 		_, c, send := setup(t)
 		send("user.updated", false, 2, `"org_not_active"`)
 		send("user.deleted", false, 3, `"org_not_active"`) // never has one; it would change nothing
-		revoked(t, "deleted", c, true)
+		revoked(t, "deleted", c, wiped)
 	})
 	t.Run("erased", func(t *testing.T) { // more in TestPhoneOfAnErasedMember
 		m, c, send := setup(t)
@@ -314,7 +329,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		if err := api.PollOrgsForTest(m.srv, t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		revoked(t, "erased", c, true)
+		revoked(t, "erased", c, wiped)
 	})
 	// Offline through both, the phone hears only that it must be linked again. The person reaches their
 	// files (encrypted ones: TestEditorIsBackAfterBeingDisabled) and links it.
@@ -331,7 +346,7 @@ func TestAccountUpdateReason(t *testing.T) {
 				t.Fatalf("active %v: %d %s", active, w.Code, w.Body)
 			}
 		}
-		revoked(t, "enabled again", c, false)
+		revoked(t, "enabled again", c, kept)
 		f.org = "org-a"
 		cookie := sessionCookie(ssoLogin(t, m.srv, f, "sub-a1", "sid-2"))
 		if cookie == nil {
@@ -362,7 +377,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		m.exec(t, `UPDATE server_settings SET value='1' WHERE key=?`, drive.OrgsFreshUntil)
 		held("the cell is held")
 		m.exec(t, `UPDATE server_settings SET value=? WHERE key=?`, polledNow(), drive.OrgsFreshUntil)
-		revoked(t, "read again", c, true)
+		revoked(t, "read again", c, wiped)
 		d := m.st.Drive()
 		if err := d.HoldOrg(t.Context(), "org-a"); err != nil {
 			t.Fatal(err)
@@ -375,7 +390,7 @@ func TestAccountUpdateReason(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		revoked(t, "the org's status read again", c, true)
+		revoked(t, "the org's status read again", c, wiped)
 	})
 	t.Run("ended stays ended", func(t *testing.T) {
 		m, c, send := setup(t)
@@ -383,12 +398,12 @@ func TestAccountUpdateReason(t *testing.T) {
 		// The person is back while the app is off: what was revoked stays so, and the account is
 		// served once the app is on.
 		send("user.updated", false, 3, `"org_not_active"`)
-		revoked(t, "app off after access ended", c, true)
+		revoked(t, "app off after access ended", c, wiped)
 		if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='inactive'`); n != 1 {
 			t.Fatal("a pause replaced an ended access")
 		}
 		send("user.updated", true, 4, "")
-		revoked(t, "active again", c, false)
+		revoked(t, "active again", c, kept)
 		if n := m.count(t, `SELECT COUNT(*) FROM users WHERE id='a1' AND status='active'`); n != 1 {
 			t.Fatal("the account is not active again")
 		}

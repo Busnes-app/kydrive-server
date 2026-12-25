@@ -295,9 +295,27 @@ func issuedRows(ctx context.Context, tx *sql.Tx, query string, args ...any) (out
 	return out, errors.Join(err, rows.Err(), rows.Close())
 }
 
+// InDeletedOrg reports whether user's org is deleted, until its purge: it takes no more log rows.
+func InDeletedOrg(ctx context.Context, tx *sql.Tx, user string) (gone bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=? AND o.status='deleted')`, user).Scan(&gone)
+	return gone, err
+}
+
 // issuedEvents records action for each of list, eventBatch rows to a statement; detail follows the ID.
+// What belongs to somebody of a deleted org is left out.
 func issuedEvents(ctx context.Context, tx *sql.Tx, action, detail string, list []issued) error {
-	const eventBatch = 500 // times 7 values, far below what either database takes
+	const eventBatch = 500    // times 7 values, far below what either database takes
+	gone := map[string]bool{} // by user, of whom a list has one or two
+	for _, i := range list {
+		if _, asked := gone[i.user]; asked {
+			continue
+		}
+		var err error
+		if gone[i.user], err = InDeletedOrg(ctx, tx, i.user); err != nil {
+			return err
+		}
+	}
+	list = slices.DeleteFunc(list, func(i issued) bool { return gone[i.user] })
 	org, _ := ctx.Value(orgKey{}).(string)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for part := range slices.Chunk(list, eventBatch) {
@@ -397,8 +415,8 @@ func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.T
 	return len(hashes) == fenceBatch || len(sids) == fenceBatch || len(subjects) == fenceBatch, nil
 }
 
-// RevokeUserCredentials ends, in the caller's transaction, the credentials user issued that
-// outlive a password: pending computer links are deleted,
+// RevokeUserCredentials ends, in the caller's transaction, everything that a user whose access ends
+// had given out: pending computer links are deleted,
 // linked computers revoked (no wipe), and service tokens, guest links and public links revoked. Nil (no
 // drive store) is a no-op.
 func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user string) error {
@@ -424,4 +442,35 @@ func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user stri
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE user_id=? AND revoked_at=0`, s.nowTime().Unix(), user)
 	return err
+}
+
+// RequireSignInAgain ends, in the caller's transaction, what user must set up anew after signing in
+// again, and deletes nothing: a changed or reset local password, or KyIdentity's word that an account
+// only has to sign in again. Computers and phones end as expired and waiting codes and service tokens
+// go, as when a password changes in KyIdentity (RevokeLinkedDevices), which a two-step reset there uses.
+// Guest and public links stay: they end with the account (EndUserAccess), and serve nothing while it
+// isn't active. Nil (no drive store) is a no-op.
+func (s *Store) RequireSignInAgain(ctx context.Context, tx *sql.Tx, user string) error {
+	if s == nil {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE user_id=?`, user); err != nil {
+		return err
+	}
+	now := s.nowTime().Unix()
+	if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE user_id=? AND platform=? AND revoked_at=0`, now, wipeNone, user, VaultBrowserPlatform); err != nil {
+		return err
+	}
+	devices, err := issuedRows(ctx, tx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE user_id=? AND revoked_at=0 RETURNING id,user_id`, now, linkExpired, user)
+	if err != nil {
+		return err
+	}
+	if err = issuedEvents(ctx, tx, "device.expired", "", devices); err != nil {
+		return err
+	}
+	tokens, err := issuedRows(ctx, tx, `UPDATE drive_service_tokens SET revoked=true WHERE user_id=? AND revoked=false RETURNING id,user_id`, user)
+	if err != nil {
+		return err
+	}
+	return issuedEvents(ctx, tx, "service.token_revoked", "", tokens)
 }

@@ -665,8 +665,8 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 // linkRestored answers so during a pause too, as the link would have been paused, but for 30 days at most
 // (revokedKeep).
 //
-// linkExpired is a link that ran out, or that a sign-out everywhere ended only to have the person sign in again
-// (RevokeLinkedDevices). It gets the plain refusal of an unknown token, for 365 days, so that a later sign-out
+// linkExpired is a link that ran out, or that ended only to have the person sign in again
+// (RevokeLinkedDevices, RequireSignInAgain). It gets the plain refusal of an unknown token, for 365 days, so that a later sign-out
 // everywhere, or the end of the account or org, still reaches the device: that makes it wipeNone first, as if
 // the link had been live. Nothing makes a revoked link an expired one.
 const (
