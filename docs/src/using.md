@@ -34,7 +34,7 @@ Shared workspaces belong to the workspace, so files survive employee offboarding
 
 ## Versions, trash and devices
 
-Use versions and trash to recover earlier content; both count toward quota. Linked desktop and Android clients have their own enrolment and revocation workflows. Confirm server/client compatibility before depending on automatic desktop saves.
+Use versions and trash to recover earlier content; both count toward quota. So does an encrypted file whose upload was cut off at the very end, for up to 30 days, although no folder shows it. Linked desktop and Android clients have their own enrolment and revocation workflows. Confirm server/client compatibility before depending on automatic desktop saves.
 
 Signing out everywhere (KyIdentity's Sign out other sessions, a password change or reset, a reset of your second factor, or an administrator revoking your sessions) disconnects every linked computer and phone, and each must be linked again. Files on a computer stay, unless an administrator chose **Revoke sessions**: that removes them, as if the account were disabled. It also ends the service tokens you made or renewed. An ordinary sign-out ends none of these.
 
