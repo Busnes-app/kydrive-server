@@ -22,10 +22,12 @@ import (
 // change to them, a fixed mistake in checking signatures above all: an entry is verified only
 // when it is first read, so a feed stored under older rules must not be used again.
 // TestStoredRulesVersion fails when they change and it does not.
-const StoredRules = 2
+const StoredRules = 3
 
 // MaxStoredFeed is the largest sealed feed SealFeed makes and OpenFeed reads.
 const MaxStoredFeed = 64 << 20
+
+var maxStoredFeed = MaxStoredFeed // tests lower it
 
 const (
 	localKeyInfo  = "kydrive-local-storage-key-v1"
@@ -35,6 +37,9 @@ const (
 // ErrStoredFeed: the stored feed is not one this device can continue. Read the whole feed.
 var ErrStoredFeed = errors.New("The stored vault history cannot be used")
 
+// ErrStoredFeedSize: the feed is larger than MaxStoredFeed, and only grows. Don't try again.
+var ErrStoredFeedSize = errors.New("The vault history is too large to store")
+
 type storedEntry struct {
 	vault.FeedEntry
 	Record string `json:"record"`
@@ -43,15 +48,24 @@ type storedEntry struct {
 // unsigned is e without the signature of its statement or manifest. A restart keeps its own: a
 // feed has few, and a client may hand one on.
 func (e storedEntry) unsigned() storedEntry {
-	if e.Op != nil {
+	if e.Op != nil && e.Op.Signature != nil {
 		op := *e.Op
 		op.Signature, e.Op = nil, &op
 	}
-	if e.Revision != nil {
+	if e.Revision != nil && e.Revision.Signature != nil {
 		r := *e.Revision
 		r.Signature, e.Revision = nil, &r
 	}
 	return e
+}
+
+// recorded reports whether a stored entry's Record can be its own. Of a restart, which keeps its
+// signature, it is computed again; of the others the feed's last link vouches for it (OpenFeed).
+func (e storedEntry) recorded() bool {
+	if e.Restart != nil {
+		return e.Record == e.FeedEntry.Record()
+	}
+	return vault.ValidDigest(e.Record)
 }
 
 type storedFeed struct {
@@ -62,10 +76,10 @@ type storedFeed struct {
 	Entries []storedEntry  `json:"entries"`
 }
 
-// SealFeed seals t for this device to store. t must be confirmed and of the open vault, at its
-// current members.
-func (b *Session) SealFeed(t *Tree, device string) ([]byte, error) {
-	if !b.Continues(t) || !t.confirmed || device == "" {
+// SealFeed seals t for this device to store. t must be Storable, confirmed and of the open vault,
+// which vaultID names, at its current members.
+func (b *Session) SealFeed(vaultID, device string, t *Tree) ([]byte, error) {
+	if !b.Continues(t) || !t.keep || !t.confirmed || t.vault != vaultID || device == "" {
 		return nil, ErrStoredFeed
 	}
 	data, err := json.Marshal(storedFeed{Members: t.members, Feed: t.feed, Epoch: t.epoch, Tree: t.head, Entries: t.log})
@@ -73,8 +87,11 @@ func (b *Session) SealFeed(t *Tree, device string) ([]byte, error) {
 		return nil, err
 	}
 	aead, err := b.localCipher()
-	if err != nil || len(data)+aead.Overhead() > MaxStoredFeed {
-		return nil, errors.Join(ErrStoredFeed, err)
+	if err != nil {
+		return nil, err
+	}
+	if len(data)+aead.Overhead() > maxStoredFeed {
+		return nil, ErrStoredFeedSize
 	}
 	return aead.Seal(nil, nil, data, b.storedAuth(t.vault, device)), nil
 }
@@ -83,7 +100,7 @@ func (b *Session) SealFeed(t *Tree, device string) ([]byte, error) {
 // members. The tree is unconfirmed, and may be older than one the device had since: only a check
 // of what follows it, with the witness's current checkpoint, says what it is worth.
 func (b *Session) OpenFeed(vaultID, device string, sealed []byte) (*Tree, error) {
-	if b.active == nil || device == "" || len(sealed) > MaxStoredFeed {
+	if b.active == nil || vaultID != b.active.records[0].Vault || device == "" || len(sealed) > maxStoredFeed {
 		return nil, ErrStoredFeed
 	}
 	aead, err := b.localCipher()
@@ -95,14 +112,14 @@ func (b *Session) OpenFeed(vaultID, device string, sealed []byte) (*Tree, error)
 		return nil, ErrStoredFeed
 	}
 	var in storedFeed
-	if json.Unmarshal(data, &in) != nil || in.Members != b.active.head {
+	if json.Unmarshal(data, &in) != nil || in.Members != b.active.head || len(in.Entries) == 0 {
 		return nil, ErrStoredFeed
 	}
-	t := NewTree(vaultID)
+	t := NewTree(vaultID).Storable()
 	if err := b.addFeed(t, in.Entries, true); err != nil {
 		return nil, errors.Join(ErrStoredFeed, err)
 	}
-	if t.feed != in.Feed || t.epoch != in.Epoch || t.head.Sequence != in.Tree.Sequence {
+	if t.feed != in.Feed || t.epoch != in.Epoch || t.head.Sequence != in.Tree.Sequence || in.Tree.Sequence > 0 && !vault.ValidDigest(in.Tree.Hash) || in.Tree.Sequence == 0 && in.Tree != (vault.TreeHead{}) {
 		return nil, ErrStoredFeed
 	}
 	t.head = in.Tree

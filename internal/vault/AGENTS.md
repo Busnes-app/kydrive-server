@@ -12,6 +12,10 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   `Workspace` records.
 - Witness checkpoints bind the exact log ID, sequence, hash and issue time. A delayed response
   must not renew a superseded head. The witness signs only extensions or the exact current head.
+- `Checkpoint.CheckAge` is the only copy of the time rule (less than `MaxCheckpointAge` old, at most
+  `MaxCheckpointAhead` ahead; why: native clients spec §4.3); never compare `issued_ms` with a clock
+  by hand. `VerifyCheckpoint` checks the time last, so `ErrClock` means that head and signature
+  are right. `ErrClock` still refuses: it only lets a caller say what is wrong.
 - The witness receives opaque hashes and keeps its own durable state and distinct signing key.
 - Every head change bumps `witness_counter` in the same transaction. No checkpoint is answered
   (`Advance`, retries included, or `Current`) until the marker file outside the database holds
@@ -59,6 +63,9 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
 - A `vault.Deletion` with a `kind` is a tree statement (S2): it also signs `create` and
   `move` with a parent, sealed name and tag, and chains by `sequence` and `previous`
   (`Hash`). Its tree fields are `omitempty`, so S1 statements keep their signed bytes.
+- `After` in a tree statement and in a `Revision` is the hash of the feed head it was signed for
+  (`FeedEntry.After`): the entry is valid directly after that head and nowhere else, so a refused one
+  can never be added later. Entries from before it was signed name none and keep their bytes.
 
 - The feed log (`feed.go`): one witness log per restart epoch, anchored by
   `FeedAnchor(membership log, epoch)`; an entry's `Record` is SHA-256 of its JSON without the

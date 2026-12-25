@@ -25,6 +25,16 @@ func vaultDocumentScope(ctx context.Context, q queryer, user, id string, editabl
 	return vaultAccess(ctx, q, user, id, need)
 }
 
+// vaultContentScope is vaultDocumentScope for whoever reads what the vault holds, which a restored
+// vault does not give out yet (vaultReadable).
+func (s *Store) vaultContentScope(ctx context.Context, q queryer, user, id string) (vault.Record, vault.Head, error) {
+	record, head, err := vaultDocumentScope(ctx, q, user, id, false)
+	if err == nil {
+		err = s.vaultReadable(ctx, q, record.Org, id)
+	}
+	return record, head, err
+}
+
 // vaultAccess is where every ciphertext, tree and editor route resolves vault access: user is
 // an active member whose role, capped by their workspace role while the vault is bound
 // (vaultCeiling), ranks at least need. A member without workspace access is refused here, so
@@ -57,6 +67,35 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 	return state, head, nil
 }
 
+// VaultWitnessLog lets user ask the witness about log as one of vault id: the log of its members,
+// which every member reads, or one of its feed's epochs, for those who reach its files. The epoch
+// after the last can be asked for, as a device checks that no restart is hidden from it.
+func (s *Store) VaultWitnessLog(ctx context.Context, user, id, log string) error {
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		org, err := vaultPrincipal(ctx, tx, user)
+		if err != nil {
+			return err
+		}
+		head, state, err := vaultHead(ctx, tx, org, id)
+		if err != nil {
+			return err
+		}
+		if _, ok := state.State.Member(user); !ok {
+			return vault.ErrMissing
+		}
+		if log == head.Log {
+			return nil
+		}
+		for epoch := range int64(vault.MaxFeedEpochs + 1) {
+			if log == vault.FeedLog(head.Log, epoch) {
+				_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
+				return err
+			}
+		}
+		return vault.ErrMissing
+	})
+}
+
 // verifiedVaultRevision records cryptographic proofs already verified for an immutable
 // (revision, checkpoint, witness) tuple during preflight so publishVaultRow only re-checks
 // live DB state, head equality, checkpoint freshness, and signer key fingerprint.
@@ -82,8 +121,7 @@ func vaultDocumentSignerChecked(ctx context.Context, q queryer, user string, doc
 		return nil, "", vault.ErrConflict
 	}
 	if pre != nil && pre.checkpointVerified {
-		age := clock().Sub(time.UnixMilli(cp.IssuedMS))
-		if witness == nil || cp.Head != head || age < 0 || age >= vault.MaxCheckpointAge {
+		if witness == nil || cp.Head != head || cp.CheckAge(clock()) != nil {
 			return nil, "", vault.ErrConflict
 		}
 	} else if vault.VerifyCheckpoint(witness, cp, head, clock()) != nil {
@@ -113,13 +151,36 @@ func vaultLatest(ctx context.Context, q queryer, org, id, file string) (int64, e
 	return revision, err
 }
 
+// vaultRevisionReady: r is its file's next version and names the open editor's rooms, if any.
 func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error {
+	if err := vaultNumberReady(ctx, q, r); err != nil {
+		return err
+	}
+	var active string
+	err := q.QueryRowContext(ctx, `SELECT binding_id FROM drive_vault_bindings WHERE org_id=? AND vault_id=? AND file_id=? AND head_hash=?`,
+		r.Org, r.Vault, r.File, r.Head.Hash).Scan(&active)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if active != r.Binding {
+		return vault.ErrConflict
+	}
+	return nil
+}
+
+// vaultNumberReady: the file takes a version with this number now.
+func vaultNumberReady(ctx context.Context, q queryer, r vault.Revision) error {
 	current, err := vaultLatest(ctx, q, r.Org, r.Vault, r.File)
 	if err != nil {
 		return err
 	}
 	if current != r.Number-1 {
 		return vault.ErrConflict
+	}
+	if r.Number == 1 {
+		if gone, err := cleanedUp(ctx, q, r.Org, r.Vault, r.File); err != nil || gone {
+			return cmp.Or(err, vault.ErrConflict)
+		}
 	}
 	// A trashed or purged file, or one inside a trashed folder, takes no new version until it
 	// is restored. A folder takes none.
@@ -129,15 +190,6 @@ func vaultRevisionReady(ctx context.Context, q queryer, r vault.Revision) error 
 	}
 	if live, _, err := vaultPath(ctx, q, r.Org, r.Vault, item.parent, r.File); err != nil || !live {
 		return cmp.Or(err, vault.ErrConflict)
-	}
-	var active string
-	err = q.QueryRowContext(ctx, `SELECT binding_id FROM drive_vault_bindings WHERE org_id=? AND vault_id=? AND file_id=? AND head_hash=?`,
-		r.Org, r.Vault, r.File, r.Head.Hash).Scan(&active)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if active != r.Binding {
-		return vault.ErrConflict
 	}
 	return nil
 }
@@ -180,20 +232,18 @@ func vaultCommitted(ctx context.Context, q queryer, r vault.Revision) (bool, err
 	return true, nil
 }
 
-// preflightVaultRevision checks a signed revision before any byte is stored: rights, freshness,
-// order, max (the file size limit) and quota. then, when set, runs in the same transaction.
-// When addsBytes is true (StartVaultUpload reserving bytes), vaultFits acquires the quota
-// serialization lock for exact admission; when false (single-request preflight), it checks
-// quota without locking. stored reports a retry of the committed revision.
-func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, max int64, addsBytes bool, then func(*sql.Tx) error) (stored bool, verified verifiedVaultRevision, err error) {
-	if r.Size > max {
-		return false, verifiedVaultRevision{}, ErrQuota
-	}
+// preflightVaultRevision checks a signed revision and its write intent before its file is stored:
+// rights, freshness, its place and its number. then runs in the same transaction, unless stored
+// reports a retry of the committed revision.
+func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time, then func(*sql.Tx) error) (stored bool, verified verifiedVaultRevision, err error) {
 	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		stored = false
 		verified = verifiedVaultRevision{}
 		var err error
 		if verified, err = verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, nil); err != nil {
+			return err
+		}
+		if err := vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock()); err != nil {
 			return err
 		}
 		if stored, err = vaultCommitted(ctx, tx, r); err != nil || stored {
@@ -207,16 +257,14 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 		if d := time.UnixMilli(r.TimeMS).Sub(clock()); r.TimeMS != 0 && (d > vault.MaxCheckpointAge || d < -vault.MaxCheckpointAge) {
 			return vault.ErrInvalid
 		}
+		if err := vaultPlaceOpen(ctx, tx, r.Org, r.Vault, vault.FeedEntry{Revision: &r}); err != nil {
+			return err
+		}
+		// A file trashed since its upload started would refuse the commit after a full blob write.
 		if err := vaultRevisionReady(ctx, tx, r); err != nil {
 			return err
 		}
-		if err := s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, addsBytes); err != nil {
-			return err
-		}
-		if then != nil {
-			return then(tx)
-		}
-		return nil
+		return then(tx)
 	})
 	return stored, verified, err
 }
@@ -225,52 +273,73 @@ func (s *Store) preflightVaultRevision(ctx context.Context, user string, r vault
 // vault.MaxDocumentBytes; larger ones use a resumable upload (vault_uploads.go). With a write
 // intent it commits only on the intent's base feed head (vault_intents.go).
 func (s *Store) WriteVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, body io.Reader, clock func() time.Time) error {
-	stored, verified, err := s.preflightVaultRevision(ctx, user, r, cp, witness, clock, vault.MaxDocumentBytes, false, func(tx *sql.Tx) error {
-		return vaultIntentOpen(ctx, tx, r.Org, r.Vault, in, clock())
+	if r.Size > vault.MaxDocumentBytes {
+		return ErrQuota
+	}
+	var stored bool
+	var verified verifiedVaultRevision
+	asked := time.Now()
+	err := RetryPool(ctx, func() (err error) {
+		stored, verified, err = s.preflightVaultRevision(ctx, user, r, in, cp, witness, clock, func(tx *sql.Tx) error {
+			return s.vaultFits(ctx, tx, r.Org, r.Vault, r.Size, s.pg, false)
+		})
+		return err
 	})
+	if err != nil || stored {
+		return err
+	}
+	wait := poolRetryCap - time.Since(asked) // for a storage report, before the body and after it together
+	blob, st, err := s.sealVaultVersion(ctx, st, user, r, body)
 	if err != nil {
 		return err
 	}
-	if stored {
-		return vaultIntentOpen(ctx, s.db, r.Org, r.Vault, in, clock())
-	}
-	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, &verified, body, clock, nil)
+	return s.publishVaultVersion(ctx, st, user, r, in, cp, witness, &verified, blob, wait, clock, nil)
 }
 
-// publishVaultVersion streams age ciphertext into the normal sealed blob store and commits it
-// only when its streamed SHA-256 and size match the signed revision and the signed state still
-// holds. consume runs first in the commit, so an upload session's own reservation leaves the
-// quota sum it is checked against, and a session commits at most once.
-func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, body io.Reader, clock func() time.Time, consume func(*sql.Tx) error) error {
+// sealVaultVersion streams age ciphertext into the normal sealed blob store. It keeps it only when its
+// streamed SHA-256 and size match the signed revision, and returns the organization's store it is in.
+func (s *Store) sealVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, body io.Reader) (Version, objects.Store, error) {
 	const header = "age-encryption.org/v1\n"
 	buffer := bufio.NewReader(body)
 	if prefix, err := buffer.Peek(len(header)); err != nil || string(prefix) != header {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return err
+			return Version{}, nil, err
 		}
-		return vault.ErrInvalid
+		return Version{}, nil, vault.ErrInvalid
 	}
 	keys, err := s.UserKeys(ctx, user)
 	if err != nil {
-		return err
+		return Version{}, nil, err
 	}
 	blob, err := writeBlob(ctx, st, keys, buffer, r.Size)
 	if errors.Is(err, ErrTooLarge) {
-		return vault.ErrInvalid
+		return Version{}, nil, vault.ErrInvalid
 	}
 	if err != nil {
-		return err
+		return Version{}, nil, err
 	}
+	st = objects.Scope(st, keys.org)
 	if blob.Digest != r.Digest || blob.Size != r.Size {
 		// No commit was attempted, so nothing can name this blob.
-		DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, vault.ErrInvalid)
-		return vault.ErrInvalid
+		DiscardUnsaved(ctx, st, blob.Blob, vault.ErrInvalid)
+		return Version{}, nil, vault.ErrInvalid
 	}
+	return blob, st, nil
+}
+
+// publishVaultVersion commits a version sealed into st if the signed state still holds, and waits for a storage
+// report at most wait. consume runs first in the commit, so an upload session's own reservation leaves
+// the quota sum it is checked against, and a session commits at most once.
+func (s *Store) publishVaultVersion(ctx context.Context, st objects.Store, user string, r vault.Revision, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, pre *verifiedVaultRevision, blob Version, wait time.Duration, clock func() time.Time, consume func(*sql.Tx) error) error {
 	manifest, _ := json.Marshal(r)
-	err = s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
+	// A refused attempt leaves nothing behind, and each one checks everything again: the version, the
+	// intent and its place in the feed, and the checkpoint's age.
+	err := retryPool(ctx, wait, func() error {
+		return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+			return s.publishVaultRow(ctx, tx, user, r, in, cp, witness, pre, clock, consume, blob, string(manifest))
+		})
 	})
-	DiscardUnsaved(ctx, objects.Scope(st, keys.org), blob.Blob, err)
+	DiscardUnsaved(ctx, st, blob.Blob, err)
 	return err
 }
 
@@ -334,6 +403,11 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 	if err != nil {
 		return err
 	}
+	if r.Number == 1 {
+		if err := markUnplaced(ctx, tx, r.Org, r.Vault, r.File, clock()); err != nil {
+			return err
+		}
+	}
 	if err := s.appendVaultFeed(ctx, tx, r.Org, r.Vault, user, "version", manifest, &vault.FeedEntry{Revision: &r}, in, clock()); err != nil {
 		return err
 	}
@@ -356,7 +430,7 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_workspaces WHERE id=? AND org_id=?`, ws.String, org).Scan(&n); err != nil || n == 1 {
 			return ws.String, err
 		}
-		return rehomeVault(ctx, tx, org, id, "") // F9: its My files went with its owner
+		return rehomeVault(ctx, tx, org, id, "", activePrincipal("u.id")) // F9: its My files went with its owner
 	}
 	var data []byte
 	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=1`, org, id).Scan(&data); err != nil {
@@ -369,9 +443,9 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_personal_workspaces WHERE owner=?`, genesis.Signer).Scan(&ws)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A paused founder keeps the charge: a move is for good, a pause is not.
-		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, "u.status IN ('active','"+UserPaused+"')")
+		ws.String, err = ensurePersonalIf(ctx, tx, genesis.Signer, keepsFiles)
 		if errors.Is(err, ErrDenied) {
-			return rehomeVault(ctx, tx, org, id, "") // the founder has no account to charge
+			return rehomeVault(ctx, tx, org, id, "", activePrincipal("u.id")) // the founder has no account to charge
 		}
 	}
 	if err != nil {
@@ -427,7 +501,7 @@ func (s *Store) ReadVaultVersion(ctx context.Context, st objects.Store, user, id
 	var size int64
 	if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		r, blob, size = vault.Revision{}, "", 0
-		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}
@@ -548,7 +622,7 @@ func (s *Store) VaultEditorBinding(ctx context.Context, user, id, file string) (
 	var binding vault.Binding
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		binding = vault.Binding{}
-		record, head, err := vaultDocumentScope(ctx, tx, user, id, false)
+		record, head, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}
@@ -580,7 +654,7 @@ func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device
 	// could see a bar that ended and answer a refusal.
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM drive_vault_bindings b
- JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0
+ JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0 AND v.feed_restored=0
  JOIN drive_devices d ON d.org_id=b.org_id AND d.user_id=? AND d.id=?
  WHERE b.org_id=? AND b.vault_id=? AND b.file_id=? AND b.binding_id=?
  AND (EXISTS(SELECT 1 FROM drive_vault_rooms r WHERE r.binding_id=b.binding_id AND r.room=?)

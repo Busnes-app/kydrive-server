@@ -12,7 +12,7 @@ A complete restore requires a sealed KyDrive `.kycap`, its independent Restic re
 
    Restore automatically invalidates every restored browser session and MFA challenge, DAV and AI-agent password, desktop device/link code, service credential, organisation/guest link and leftover editor row, and discards unfinished uploads. User accounts, file ownership, group membership, direct shares and file versions remain. Users sign in and recreate the access credentials and links they need. Scheduled KyRecovery deposits are turned off, so a copy started to check a backup never deposits over the history of the server still in service; once this server is the one in service, turn them back on in Backup & recovery.
 
-   Every link is gone. A device that asks gets the ordinary "sign in again" and keeps its files, with one exception: what was final when the backup was made is still told, so a device still erases its files if its removal with erasing was confirmed before the backup, or if its account or organization was deleted for good before it. Devices removed since the backup, and those of accounts that were only disabled, have to be linked and removed again.
+   Every link is gone. A device that asks gets the ordinary "sign in again" and keeps its files, with one exception: what was final when the backup was made is still told, so a device still erases its files if its removal with erasing was confirmed before the backup, or if its account or organization was deleted for good before it. Devices removed since the backup, and those of accounts that were only disabled, have to be linked and removed again. That is not possible for a lost or stolen one: an erasure that was confirmed after the backup is lost, so whoever removed such a device since then must treat its copies as still being there.
 
    If extraction succeeds but the access reset fails, the command exits with an error: keep the server stopped and repair the reported cause, then run `kydrive-server restore-reset -to /private/opened`. This command can be repeated and never generates a replacement deployment key or a missing database. Restore targets containing `?` or `#` are refused because SQLite interprets them as URI delimiters.
 
@@ -44,7 +44,8 @@ row. A future multi-mode startup records its effective configuration afresh.
 
 ## Vaults and documents after a restore
 
-The restore reset also marks every vault restored. Members can still read a restored vault,
+The restore reset also marks every vault restored. Members can still read a restored vault (not on
+a hosted server: "Restoring a hosted database in place" below),
 but it takes no new version, upload, deletion, membership change or editing session until a
 member's device replays the vault records written after the snapshot
 (`docs/VAULT-INTEGRATION.md`, "After a capsule restore"). A removal made after the snapshot is
@@ -152,13 +153,208 @@ answers the next reports `stale`; KyDrive keeps no grant for those orgs and stop
 them (logged `ALERT storage pool`). Never change a sequence by hand: list them with
 `kydrive-server storage-seq` (org, KyDrive's sequence, KyIdentity's), then run
 `kydrive-server storage-seq -org <org ID> -past <KyIdentity's sequence>` for each. The next
-report applies, and the org writes again once it is answered.
+report applies, and the org writes again once it is answered. To do it for every org at once,
+stop every KyDrive server and run `kydrive-server storage-seq -all`: each org's next report counts
+from the current time in milliseconds, which is past any number KyIdentity holds, and orgs that
+were already answered `stale` are reported again. It writes one line to the platform log. With `-all`
+the command waits until nobody else is connected to the database, and refuses if the database's clock
+is more than 5 seconds away from this computer's.
 
-The restore reset clears the bulk suite-group cursor and staged memberships. Before
-exposing the restored cell, let the elected worker scan KyIdentity's group feed from
-`since=0` through its tail and check that the staged changes applied. The scan does not
-archive a workspace whose group is absent rather than explicitly archived. Reconcile
-such workspaces and any restored permissions with the current directory before reopening.
+The restore reset clears the bulk suite-group cursor and staged memberships, and on a multi-tenant
+database who is in which group: that is as old as the backup, and somebody taken out of a group since
+must not reach its workspace again. The groups and their workspaces stay. On a self-hosted server let
+the elected worker scan KyIdentity's group feed from `since=0` through its tail before exposing the
+restored cell, and check that the staged changes applied. The scan does not archive a workspace whose
+group is absent rather than explicitly archived. Reconcile such workspaces and any restored permissions
+with the current directory before reopening.
+
+## Restoring a hosted database in place
+
+When the database service itself goes back to an earlier point in time, no capsule is opened and
+nothing resets the database. `kydrive-server fence-restored-database` does. **No KyDrive server may
+start on the restored database before this command has finished**: it would serve sign-ins, links
+and member lists from the time of the backup.
+
+1. Stop every KyDrive server of the cell, and keep whatever starts them (a deployment, a scaler)
+   from doing so. Then restore the database.
+2. Look first. This only reads, on a session that cannot write, and ends with exit status 1:
+
+   ```sh
+   /app/kydrive-server fence-restored-database
+   ```
+
+   Run it with the server's own settings, `KY_CELLS` included. It prints the cells, the schema, the
+   newest activity (is that the time you restored to?), what it would end, and, if the witness is
+   configured and the database has this release's schema, what the
+   witness says about each encrypted folder: `ahead` lists the folders that changed after the
+   backup, `conflict` those of which the witness has another history, `no answer` those it could not
+   check. Folders appear only as IDs. Only `ahead` shows that the database was restored. A `conflict`
+   can have other causes: find out before you go on.
+3. Do it:
+
+   ```sh
+   /app/kydrive-server fence-restored-database -confirm <cell> \
+     -restore-id <label of the backup> -reason "<why it was restored>"
+   ```
+
+   In one transaction it ends every session, linked computer and phone, app password, service token,
+   sharing link, public link, KyPost ticket and unfinished upload; keeps what an offline device must still be
+   told (below); marks every account as not yet sent by KyIdentity (step 6); empties the groups;
+   closes every encrypted folder; makes KyDrive read
+   KyIdentity's organizations and erasures again from the start; starts new numbers for the storage
+   reports of every organization (as `storage-seq -all` does); and records the restore in the
+   platform log. It is done completely or not at all. The same `-restore-id` a second time changes
+   nothing, so a run whose end you did not see can be repeated, until a KyDrive server has started on
+   the database: from then on the old label is refused, as a backup of a fenced database carries it
+   too. Give every restore a label of its own. A server from a release that doesn't know this command
+   leaves no trace of its start, so after one ran on the database, use a new label in any case.
+
+   While another session is connected to the database it waits, for up to 2 minutes, and prints which
+   database users are connected and how often. It needs that also when every server has stopped:
+   PgBouncer keeps connections open for a while after their owner has gone
+   (`server_idle_timeout`, 60 seconds in the cells' configuration). If they don't leave, it refuses. Then look who
+   they are (`SELECT pid, usename, application_name, state FROM pg_stat_activity WHERE datname =
+   current_database()`). End a session of monitoring or of a backup with `pg_terminate_backend(<pid>)`,
+   stop a KyDrive server instead, and run the command again.
+
+   It refuses, before it changes anything (the schema included), when somebody else stays connected to
+   the database, when the cells are not
+   the ones the database served, when none of the files it looks for is in the configured storage,
+   when the deployment key or the staff organization is not the database's, when a bulk restore has
+   superseded the database, when the database is from a newer release, and when the clock of the database or of the witness is
+   more than 5 seconds away from this computer's: set the clocks right first. If the witness is ahead of no folder, nothing shows
+   that this database was restored; add `-without-evidence` if you know that it was. The
+   platform log keeps that.
+4. Run `missing-files` to the end (below) and bring back what the database names.
+5. Send the people of the cell the message below ("What to tell the people"): some access is as old as the
+   backup again, and only they know what they had changed. Then start KyDrive. **Do steps 3 to 6 in one go:** if more than a few hours have passed since step 3, first run it
+   again with a new label. It serves customers once it has read both lists to their end. It logs its progress,
+   and alerts after 30 minutes.
+6. **Right after that**, have KyIdentity send KyDrive every account again: "Resync directory" at KyDrive under
+   the connected systems in KyIdentity's administration. Its lists of organizations and deleted accounts
+   don't say who is disabled, so this step can't be left out. Until it is done:
+
+   - An account that was disabled after the backup is still shown as active, in the lists of people and
+     members and to KyPost. Nobody gets in with it: step 3 ended its sign-ins, devices, tokens and links,
+     and a new sign-in goes through KyIdentity, which refuses it.
+   - Every computer and phone that was linked gets "try again" instead of being signed out.
+   - Who deleted their account loses their access at once, but their files are erased only when everybody
+     they had shared some of them with has been sent. **After 24 hours that is no longer waited for**, and
+     whoever has not been sent by then doesn't get those files. The 24 hours start when KyDrive has read
+     both lists to their end. They start again when it couldn't read them for more than an hour, and for an
+     organization that was stopped or had KyDrive turned off, when it comes back; but 30 days after
+     the restore all of this ends.
+   - Such an erasure also waits, for as long, while an encrypted folder that names the person is still closed
+     and isn't in their own My files. If they were its only member at the time of the backup, it is
+     deleted with their account after that, also when somebody was added since.
+
+   Six hours after step 3 the server logs `ALERT restore: KyIdentity has not sent … accounts`, with their
+   number and the time of the restore, once an hour until none is left. If accounts are left although the resync ran to
+   its end, KyIdentity doesn't know them at this connection, or couldn't deliver them. Look there for
+   failed deliveries and run it again. The rest ends by itself 30 days after the restore: nothing waits
+   for those accounts any more, their devices are signed out and keep their files, and the alert ends.
+   That holds also for an account that the backup has as disabled, because only the backup says so. If
+   KyIdentity sends it as disabled later, its devices still delete their copies, if less than a year has passed
+   since their link ended.
+   Accounts of people for whom KyDrive is turned off are not in the number, except those that the backup
+   has as disabled: that KyDrive is off doesn't say whether they still are.
+
+If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
+number above this computer's clock (the clock was ahead before the restore). It has refused one more
+report, and the number it holds is now recorded. Stop every KyDrive server, run
+`kydrive-server storage-seq -all`, which starts from that number, and start them. It is safe to
+repeat.
+
+**What offline devices are told.** A device that was linked at the time of the backup gets "try again"
+and keeps its files until step 6 has shown what its account is now, and is then only signed out if the
+account is active. While KyDrive is turned off for the person or the organization is stopped, it goes on
+getting "try again". 30 days after the restore it is signed out in any case. A device whose link an earlier
+restore had ended gets "try again" only until step 6, and the year in which it is still told of a later
+end of access goes on counting from that restore. One that was linked after
+the backup is not known any more: it is signed out and keeps its files.
+
+What else a device is told depends on what it was at the time of the backup:
+
+- **"Sign out and delete" (revoking a device and having its files removed) was confirmed for it, or its
+  account or organization was deleted for good.** It still deletes its copies, at its next contact. A
+  computer keeps them in the second case, unless its account was already disabled when that happened.
+- **Its account was disabled, then or earlier.** It deletes its copies once step 6 has shown that the
+  account is disabled now. Until then it gets "try again" and keeps its files. If the account is active,
+  or if KyIdentity hasn't sent it 30 days after the restore, the device is only signed out and keeps
+  them, unless KyIdentity still sends it as disabled within the year.
+- **"Sign out and delete" was asked for, but not confirmed.** It can still be confirmed, for as long as
+  without a restore. Whoever did so after the backup has to confirm it again.
+- **It had been signed out without that.** It deletes its copies only if the account turns out to be
+  disabled now, and not more than 30 days after it was signed out, as without a restore. Until step 6 has
+  shown that, it gets "try again" too.
+
+An account that was disabled or deleted after the backup is treated the same way once KyIdentity has sent
+it.
+
+**A "sign out and delete" that was asked for after the backup is lost.** The backup has that device as
+linked, or not at all, so it is only signed out and keeps its files, and nobody can ask for it again, as
+it is not linked any more. Whoever removed a lost or stolen device since that time must treat its copies
+as still being there. There is one way left for one that was linked at the time of the backup: revoking the person's
+access in KyIdentity, if its release sends that reason (`access_revoked`), still removes its files, for a
+year after the restore, together with those on all their other computers and phones.
+
+**Access that is as old as the backup.** KyIdentity doesn't hold what is decided in KyDrive itself, so
+step 6 corrects none of this, and from step 5 on it applies:
+
+- **Files and folders shared with a person.** Somebody whose access was withdrawn after the backup has it
+  again as soon as they sign in, and somebody whose role was lowered has the higher one. A share made after
+  the backup is gone. A file that was moved or deleted after the backup is back in its old place, for
+  everybody that place is shared with.
+- **Members of an encrypted folder and their roles.** Nobody reads it before one of its managers has
+  opened it (below). A manager who does so checks the list of members and removes again whoever had been
+  removed.
+- **Settings:** those of the server (guest links, public links, removing files from devices), of
+  workspaces (trash, versions, space), and each person's own for receiving files from KyPost. An
+  administrator checks the server's right after step 5.
+- **Strikes against public links.** One that was given after the backup is missing, and so is what it
+  suspended. Record it again (`docs/PUBLIC-LINKS.md`, "Staff routes").
+
+Access through a group is not among them on a hosted server: step 3 empties the groups.
+
+**What to tell the people**, before step 5:
+
+- KyDrive went back to <time>. Everyone signs in again and links their computers and phones again, and
+  sharing links have to be made again. Files uploaded after that time are gone from the lists, and
+  changes made after it are missing.
+- **Whoever revoked a lost or stolen device since that time and had its files removed**: open Devices in your
+  settings. If it is listed under "Revoked, files not removed yet", choose **Remove files** again. If not,
+  KyDrive can't have its files removed any more: treat the copies on it as still being there.
+- **Whoever shared files or folders checks first, right after signing in, with whom they are shared**, and
+  takes back again what they had withdrawn or lowered since that time. Until then those people
+  have the access they had then.
+- Files moved or deleted since that time are back in their old place. Look at those in shared folders first.
+- Managers of an encrypted folder open it, and check its members.
+
+**Encrypted folders on a hosted server stay closed after a restore**, also for reading, until a
+manager of the folder has opened it in the web app; until then the others see that a manager has to
+open it. If the folder's members changed after the backup, first someone who saw the last change
+opens it in the same browser as before ("Vaults and documents after a restore" above). On a
+self-hosted server restored folders can be read meanwhile.
+
+Meanwhile the server gives out only what a device needs to open the folder again, and only to people
+whose account and access to the workspace are live now:
+
+- **To every member in the restored list:** the list of members with their public keys and roles, the
+  folder's keys wrapped for each of them, and the hashes that the witness compares. Any member may
+  be the one who saw the last change.
+- **To the managers in the restored list:** also the file list, with encrypted names and the versions'
+  sizes and times, because only a manager can open the folder.
+- **To nobody:** file content, through any route.
+
+Somebody who was removed from the folder after the backup, but still has access to the workspace, is in
+the restored list too. They get what they could already read at the time of the backup, and nothing
+newer. This ends when the later records are back, or when the folder has been opened and they are removed again.
+
+**A workspace whose encrypted folder isn't in the backup** is refused in every browser that has shown the folder
+before: "This isn't the encrypted folder this browser knows". Find out first whether a later backup has it.
+If it is really lost, a manager starts a new one there by typing the workspace's name. The other members
+then clear this site's data in their browsers and sign in again; on a self-hosted server they need
+their recovery key for that.
 
 ## Finding and bringing back missing file content
 

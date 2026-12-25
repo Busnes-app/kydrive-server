@@ -62,17 +62,23 @@ func TestVaultRevisionAutoFlagIsSigned(t *testing.T) {
 	v.place(file)
 	body := v.seal([]byte("one"))
 	manual := v.revision("usr_upzed", v.edKey, file, 1, vault.Digest(body), int64(len(body)))
+	u := v.open(v.ed, manual, 201)
+	v.chunk(v.ed, u.ID, 0, body, u.Size, 204)
+	complete := func(r vault.Revision, want int) {
+		t.Helper()
+		v.call(v.ed, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, want, "KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp))
+	}
 	forged := manual
 	forged.Auto, forged.TimeMS = true, time.Now().UnixMilli()
-	v.open(v.ed, forged, 400)
+	complete(forged, 400)
 	stripped := v.autoRevision("usr_upzed", v.edKey, file, 1, body, time.Now())
 	stripped.Auto = false
-	v.open(v.ed, stripped, 400)
+	complete(stripped, 400)
 	for _, at := range []time.Time{time.Now().Add(-25 * time.Hour), time.Now().Add(time.Hour)} {
-		v.open(v.ed, v.autoRevision("usr_upzed", v.edKey, file, 1, body, at), 400)
+		complete(v.autoRevision("usr_upzed", v.edKey, file, 1, body, at), 400)
 	}
 	r := v.autoRevision("usr_upzed", v.edKey, file, 1, body, time.Now())
-	v.upload(v.ed, r, body)
+	complete(r, 204)
 	w := v.call(v.mgrB, "GET", "/api/vaults/"+r.Vault+"/feed", nil, 200)
 	var page vaultFeedPage
 	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {

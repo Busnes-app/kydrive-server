@@ -3,16 +3,20 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +25,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
@@ -337,7 +342,222 @@ func TestDisabledWhileTheCreateWaits(t *testing.T) {
 	}
 }
 
-// Whatever fails in the store is a 503, except a new account whose commit has no known outcome.
+// KyIdentity sends again what was not applied, so a person's create can come after their removal,
+// which found nobody. It makes no account; what is newer than the removal does.
+func TestCreateAfterTheRemoval(t *testing.T) {
+	for _, multi := range []bool{true, false} {
+		m, f, org := (*multiAPI)(nil), (*fakeKySignOn)(nil), "org-a"
+		if multi {
+			m, f = multiSSO(t)
+		} else {
+			_, st, cfg := setupTestServer(t)
+			f, org = newFakeKySignOn(t), ""
+			cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.AutoProvision, cfg.SSO.KySignOnHMACSecret = f.issuer, "client", true, webhookSecret
+			m = &multiAPI{srv: api.NewServer(cfg, st), st: st, db: testdb.Open(t, cfg.Database)}
+		}
+		f.org = org
+		send := func(event, sub string, active bool, rev int) {
+			t.Helper()
+			if w := hook(t, m.srv, event, scimBody(sub, active, rev, org)); w.Code != http.StatusOK {
+				t.Fatalf("%s of %s at %d: %d %s", event, sub, rev, w.Code, w.Body)
+			}
+		}
+		is := func(sub, want string) {
+			t.Helper()
+			got := "none"
+			if err := m.db.QueryRow(`SELECT status FROM users WHERE sso_subject=?`, sub).Scan(&got); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Fatalf("multi=%v: %s is %s, want %s", multi, sub, got, want)
+			}
+		}
+		send("user.updated", "dave", false, 5)
+		send("user.deleted", "erin", false, 5)
+		send("user.deleted", "dave", false, 3) // an older one, sent again: the newer goes on counting
+		for _, sub := range []string{"dave", "erin"} {
+			send("user.created", sub, true, 1)
+			send("user.updated", sub, true, 5)
+			is(sub, "none")
+			send("user.updated", sub, true, 6)
+			is(sub, "active")
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals`); n != 0 {
+			t.Fatalf("%d removals are kept beside an account", n)
+		}
+		// Back again, and in through a sign-in that comes before the update that says so.
+		send("user.updated", "fay", false, 5)
+		time.Sleep(1100 * time.Millisecond) // a token's time has whole seconds
+		if c := sessionCookie(ssoLogin(t, m.srv, f, "fay", "sid-1")); c == nil || !signedIn(t, m.srv, c) {
+			t.Fatal("cannot sign in after the access is back")
+		}
+		is("fay", "active")
+		// The account goes on from the removal: that one again, or one before it, is not for this account.
+		for _, rev := range []int{3, 5} {
+			send("user.updated", "fay", false, rev)
+			is("fay", "active")
+		}
+		send("user.updated", "fay", false, 6)
+		is("fay", "inactive")
+		// A sign-in that KyIdentity signed before the removal.
+		send("user.updated", "ivy", false, 5)
+		if w := ssoLoginAt(t, m.srv, f, "ivy", "sid-2", time.Now().Add(-time.Minute)); w.Code != http.StatusForbidden || sessionCookie(w) != nil {
+			t.Fatalf("a sign-in from before the removal: %d", w.Code)
+		}
+		is("ivy", "none")
+		// An account made over SCIM forgets the removal too.
+		if _, err := m.st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{Provider: "scim", Subject: "ivy", Username: "ivy", Active: true, OrgID: org}); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE subject=?`, subjectHash("ivy")); n != 0 {
+			t.Fatal("a removal is kept beside a SCIM account")
+		}
+		// Deleted with an account. Only a multi-tenant server keeps its row.
+		send("user.created", "gina", true, 1)
+		send("user.deleted", "gina", false, 2)
+		send("user.created", "gina", true, 1)
+		is("gina", map[bool]string{true: "inactive", false: "none"}[multi])
+		// Nothing names the person, and it ends.
+		send("user.updated", "hans", false, 5)
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE subject=? AND revision=5`, subjectHash("hans")); n != 1 {
+			t.Fatalf("%d removals of hans", n)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE subject='hans'`); n != 0 {
+			t.Fatal("a subject is stored")
+		}
+		soon := time.Now().Add(89 * 24 * time.Hour)
+		for i, want := range []string{"none", "active"} {
+			at := soon.Add(time.Duration(i) * 48 * time.Hour)
+			m.st.Drive().SetClock(func() time.Time { return at })
+			if i == 0 {
+				if err := m.st.Drive().PruneDevices(t.Context(), at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !multi { // a multi-tenant server refuses everybody without KyIdentity for so long
+				send("user.created", "hans", true, 1)
+				is("hans", want)
+			}
+		}
+		if err := m.st.Drive().PruneDevices(t.Context(), soon.Add(48*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals`); n != 0 {
+			t.Fatalf("%d removals are kept for good", n)
+		}
+	}
+}
+
+func subjectHash(subject string) string {
+	sum := sha256.Sum256([]byte(subject))
+	return hex.EncodeToString(sum[:])
+}
+
+// A removal and a sign-in are compared by KyIdentity's own times, whatever Drive's clock says. A sign-in
+// in the same second is refused. The removal sent again, with a new time, refuses nobody who has access
+// since; a newer removal does.
+func TestRemovalAndSignInOnOneClock(t *testing.T) {
+	for _, ahead := range []time.Duration{-time.Hour, 0, time.Hour} {
+		m, _ := multiSSO(t)
+		m.st.Drive().SetClock(func() time.Time { return time.Now().Add(ahead) })
+		users, end := m.st.Users(), time.Unix(time.Now().Unix(), 0)
+		signIn := func(sub string, at time.Time) error {
+			_, err := users.ApplyDirectoryUser(t.Context(), &store.DirectoryUser{Provider: "kysignon", Subject: sub, Username: sub, Active: true, OrgID: "org-a", SignedIn: at})
+			return err
+		}
+		remove := func(sub string, rev int64, at time.Time) {
+			t.Helper()
+			if err := users.RemoveBeforeCreate(t.Context(), sub, rev, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, sub := range []string{"dave", "erin"} {
+			remove(sub, 5, end.Add(700*time.Millisecond))
+			for _, before := range []time.Duration{2 * time.Second, time.Second, 0} {
+				if err := signIn(sub, end.Add(-before)); !errors.Is(err, store.ErrStale) {
+					t.Fatalf("Drive %s ahead: a sign-in %s before the end: %v", ahead, before, err)
+				}
+			}
+		}
+		remove("dave", 5, end.Add(time.Minute))
+		if err := signIn("dave", end.Add(time.Second)); err != nil {
+			t.Fatalf("Drive %s ahead: a sign-in after the end: %v", ahead, err)
+		}
+		remove("erin", 6, end.Add(time.Minute))
+		if err := signIn("erin", end.Add(time.Minute)); !errors.Is(err, store.ErrStale) {
+			t.Fatalf("Drive %s ahead: a sign-in before the newer end: %v", ahead, err)
+		}
+	}
+}
+
+// Ignored for its lower revision, an event leaves one line, with the opaque ID: with KyIdentity's
+// clock set back every event has one. An event that is only sent again leaves none.
+func TestLowerRevisionsAreLogged(t *testing.T) {
+	m, _ := multiSSO(t)
+	var logs syncBuffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	send := func(event, sub string, active bool, rev int) {
+		t.Helper()
+		if w := hook(t, m.srv, event, scimBody(sub, active, rev, "org-a")); w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", event, w.Code, w.Body)
+		}
+	}
+	send("user.created", "known", true, 5)
+	send("user.updated", "unknown", false, 5)
+	for _, sub := range []string{"known", "unknown"} {
+		send("user.updated", sub, sub == "known", 5)
+		if got := logs.String(); strings.Contains(got, "ignored") {
+			t.Fatalf("the same event again: %s", got)
+		}
+	}
+	for i, sub := range []string{"known", "unknown"} {
+		for j, active := range []bool{true, false} {
+			send("user.updated", sub, active, 3)
+			want := `ignored revision 3 of "` + sub + `", a higher one is applied`
+			if got := logs.String(); strings.Count(got, "ignored revision") != 2*i+j+1 || strings.Count(got, want) != j+1 {
+				t.Fatalf("active=%v: %s", active, got)
+			}
+		}
+	}
+}
+
+// The create and the removal at the same moment: whichever ends first, the removal holds. A sign-in
+// that KyIdentity signed before the removal makes no account either.
+func TestCreateBesideTheRemoval(t *testing.T) {
+	m, _ := multiSSO(t)
+	for i := range 12 {
+		sub, begin := fmt.Sprintf("sub-%d", i), make(chan struct{})
+		var both sync.WaitGroup
+		for _, active := range []bool{true, false} {
+			both.Go(func() {
+				<-begin
+				event, rev := "user.created", 1
+				if !active {
+					event, rev = []string{"user.updated", "user.deleted", "user.erased"}[i%3], 2
+				}
+				if w := hook(t, m.srv, event, scimBody(sub, active, rev, "org-a")); w.Code != http.StatusOK {
+					t.Errorf("%s: %d %s", event, w.Code, w.Body)
+				}
+			})
+		}
+		close(begin)
+		both.Wait()
+		if n := m.count(t, `SELECT COUNT(*) FROM users WHERE sso_subject=? AND status<>'inactive'`, sub); n != 0 {
+			t.Fatalf("%s has access", sub)
+		}
+	}
+	signed := time.Now()
+	if w := hook(t, m.srv, "user.updated", scimBody("late", false, 2, "org-a")); w.Code != http.StatusOK {
+		t.Fatal(w.Code)
+	}
+	if _, err := m.st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{Provider: "kysignon", Subject: "late", Username: "late", Active: true, OrgID: "org-a", SignedIn: signed}); !errors.Is(err, store.ErrStale) {
+		t.Fatalf("a sign-in from before the removal: %v", err)
+	}
+}
+
+// Whatever fails in the store is a 503: every event may be sent again, or come late.
 func TestWebhookWhenTheDatabaseFails(t *testing.T) {
 	m, _ := multiSSO(t)
 	m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-'||id WHERE id IN ('a1','a2')`)
@@ -347,11 +567,11 @@ func TestWebhookWhenTheDatabaseFails(t *testing.T) {
 			t.Fatalf("%s: %d %s, want %d", when, w.Code, w.Body, code)
 		}
 	}
-	if !testdb.Postgres() { // there a refused commit proves the rollback (drive.CommitOutcome)
+	if !testdb.Postgres() { // the trigger is SQLite's
 		m.exec(t, `CREATE TABLE commit_fails(id TEXT REFERENCES groups(id) DEFERRABLE INITIALLY DEFERRED)`)
 		m.exec(t, `CREATE TRIGGER fail_insert AFTER INSERT ON users BEGIN INSERT INTO commit_fails VALUES('none'); END`)
 		m.exec(t, `CREATE TRIGGER fail_update AFTER UPDATE ON users BEGIN INSERT INTO commit_fails VALUES('none'); END`)
-		want("a create without an outcome", "user.created", scimBody("dave", true, 1, "org-a"), http.StatusInternalServerError)
+		want("a create without an outcome", "user.created", scimBody("dave", true, 1, "org-a"), http.StatusServiceUnavailable)
 		want("an update without an outcome", "user.updated", scimBody("sub-a1", true, 1, "org-a"), http.StatusServiceUnavailable)
 		want("a disabling without an outcome", "user.updated", scimBody("sub-a1", false, 2, "org-a"), http.StatusServiceUnavailable)
 		m.exec(t, `DROP TRIGGER fail_insert`)

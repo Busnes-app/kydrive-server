@@ -84,6 +84,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("vault retention blob cleanup: %s", qmark.LogText(err))
 		}
+		blobs, err = s.store.Drive().PurgeUnplaced(ctx, time.Now())
+		if err != nil && ctx.Err() == nil {
+			log.Printf("unplaced file cleanup: %s", qmark.LogText(err))
+		}
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
+			log.Printf("unplaced file blob cleanup: %s", qmark.LogText(err))
+		}
 		// Deleted workspaces wait the drive-wide trash age too; 0 keeps them until restored.
 		blobs, err = s.store.Drive().PurgeDeletedWorkspaces(ctx, time.Now(), days)
 		if err != nil && ctx.Err() == nil {
@@ -111,6 +118,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 			// Member erasures wait for this: it hides what an in-flight upload left (drive.WriteFence).
 			if err := s.store.Drive().RecordOrphanSweep(ctx, swept, drive.OrphanGrace()); err != nil && ctx.Err() == nil {
 				log.Printf("orphan sweep record: %s", qmark.LogText(err))
+			}
+		}
+		if s.bucket != nil {
+			if n, err := s.bucket.SweepSpool(time.Now().Add(-drive.WriteFence())); err != nil {
+				log.Printf("upload spool sweep: %s", qmark.LogText(err))
+			} else if n > 0 {
+				log.Printf("upload spool sweep: removed %d files", n)
 			}
 		}
 		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.

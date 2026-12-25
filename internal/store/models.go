@@ -43,13 +43,18 @@ type DirectoryUser struct {
 	// end. The account is refused (drive.ErrOrgNotActive) and nothing it holds is revoked. One
 	// whose access already ended stays ended.
 	Paused bool
-	// KeepFiles, with Active false: linked devices are unlinked but not told to wipe.
+	// KeepFiles, with Active false: the person only has to sign in again (drive.RequireSignInAgain).
 	KeepFiles bool
+	// Deleted, with Active false: the person is gone for good, so the row gives up its username
+	// (freeUsername).
+	Deleted bool
 	// KeepStatus: this update of an account says nothing about its access (Active and Paused are
 	// not read). Its status stays as the row has it, so an edit of a name never ends or lifts a
 	// pause, nor lifts a disablement, one that came in meanwhile included.
 	KeepStatus bool
 	Revision   int64
+	// SignedIn is when KyIdentity signed the sign-in that creates the account, which has no Revision.
+	SignedIn time.Time
 	// OrgID is the account's org on a multi-tenant drive, set at creation only; "" leaves the
 	// column default (the default org; refused on a multi-tenant database).
 	OrgID string

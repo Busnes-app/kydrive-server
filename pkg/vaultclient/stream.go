@@ -7,7 +7,6 @@ import (
 	"errors"
 	"hash"
 	"io"
-	"time"
 
 	"filippo.io/age"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -18,14 +17,13 @@ import (
 
 // RevisionSealer encrypts a revision's plaintext piece by piece.
 type RevisionSealer struct {
-	session *Session
-	doc     vault.Document
-	in      RevisionInput
-	out     bytes.Buffer
-	w       io.WriteCloser
-	hash    hash.Hash
-	size    int64
-	err     error
+	doc  vault.Document
+	in   RevisionInput
+	out  bytes.Buffer
+	w    io.WriteCloser
+	hash hash.Hash
+	size int64
+	err  error
 }
 
 // BeginSeal starts a revision of in.File (in.Body must be empty) to the current generation.
@@ -37,7 +35,7 @@ func (b *Session) BeginSeal(in RevisionInput) (*RevisionSealer, error) {
 	if in.Number < 1 || len(in.Body) != 0 {
 		return nil, errors.New("Invalid file revision")
 	}
-	s := &RevisionSealer{session: b, doc: doc, in: in, hash: sha256.New()}
+	s := &RevisionSealer{doc: doc, in: in, hash: sha256.New()}
 	if s.w, err = age.Encrypt(&s.out, b.active.identity.Recipient()); err != nil {
 		return nil, err
 	}
@@ -69,8 +67,7 @@ func (s *RevisionSealer) Write(p []byte) ([]byte, error) {
 	return s.drain()
 }
 
-// End returns the signed manifest over the whole ciphertext and the ciphertext's tail. It
-// refuses when the checkpoint went stale or the vault head moved since BeginSeal.
+// End returns the manifest over the whole ciphertext, for SignRevision, and the ciphertext's tail.
 func (s *RevisionSealer) End() (SealedRevision, error) {
 	if s.err != nil {
 		return SealedRevision{}, s.err
@@ -83,19 +80,7 @@ func (s *RevisionSealer) End() (SealedRevision, error) {
 	if err != nil {
 		return SealedRevision{}, err
 	}
-	doc, err := s.session.currentDocument(s.in.File, true)
-	if err != nil {
-		return SealedRevision{}, err
-	}
-	if doc != s.doc {
-		return SealedRevision{}, errors.New("The vault changed during the upload; seal the file again")
-	}
-	manifest := vault.Revision{Document: doc, Number: s.in.Number, Digest: hex.EncodeToString(s.hash.Sum(nil)), Size: s.size, Binding: s.in.Binding}
-	if s.in.Auto {
-		manifest.Auto, manifest.TimeMS = true, time.Now().UnixMilli()
-	}
-	manifest, err = manifest.Sign(s.session.signing)
-	return SealedRevision{manifest, tail}, err
+	return SealedRevision{vault.Revision{Document: s.doc, Number: s.in.Number, Digest: hex.EncodeToString(s.hash.Sum(nil)), Size: s.size, Binding: s.in.Binding, Auto: s.in.Auto}, tail}, nil
 }
 
 // Close abandons the revision.

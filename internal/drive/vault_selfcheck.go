@@ -338,6 +338,7 @@ func (s *Store) vaultFeedState(ctx context.Context, org, id string) (feedState, 
 
 type feedVerdict struct {
 	divergent, marked, skipped bool
+	later                      bool  // the witness signed a head after KyDrive's: this database lacks something
 	covered                    bool  // the whole future window was probed (or E+1 found a later epoch)
 	probes                     int64 // witness requests sent
 }
@@ -407,7 +408,7 @@ func (s *Store) checkVaultFeed(ctx context.Context, org, id string, in VaultSelf
 	}
 	// The witness knows a later epoch: KyDrive was restored to before a restart.
 	if later {
-		v.divergent = true
+		v.divergent, v.later = true, true
 		return v, nil
 	}
 	for e := int64(0); e <= st.epoch; e++ {
@@ -438,6 +439,7 @@ func (s *Store) checkVaultFeed(ctx context.Context, org, id string, in VaultSelf
 		}
 		if !agrees {
 			v.divergent = true
+			v.later = v.later || e == st.epoch && cp.Head.Sequence > st.head.Sequence
 		}
 	}
 	return v, nil

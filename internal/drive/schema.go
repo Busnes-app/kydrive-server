@@ -175,6 +175,13 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	endedDevicesSchema,
 	// Vault records given back after a restore (replay.go); drive schema 60.
 	vaultReplayedSchema,
+	removalsSchema,
+	unreadAccountsSchema,
+	orgExportSchema,
+	// Encrypted files nobody placed yet (vault_unplaced.go); drive schema 64.
+	vaultUnplacedSchema,
+	// The lines of who saves next (vault_turns.go); drive schema 65.
+	vaultTurnsSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser

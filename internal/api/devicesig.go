@@ -34,7 +34,7 @@ import (
 //  1. origin: the server's KY_APP_URL as scheme://host[:port], lowercased, default port dropped
 //  2. method
 //  3. request URI, exactly as sent on the request line
-//  4. KyDrive-Date: Unix milliseconds, within deviceSkew of the server's clock
+//  4. KyDrive-Date: Unix milliseconds, within deviceSkew of the server's clock, else 401 device_clock
 //  5. KyDrive-Nonce: 16 random bytes, base64url unpadded, once per device per window
 //  6. hex SHA-256 of "name:value\n" for each of signedHeaders present, in that order
 //  7. KyDrive-Content-SHA256: hex SHA-256 of the body, checked against the bytes received
@@ -58,6 +58,19 @@ var (
 	errDeviceKeyRequired = errors.New("device has no signing key")
 )
 
+// deviceDate says whether a request dated ms is within deviceSkew of this server's clock.
+func (s *Server) deviceDate(ms int64) bool {
+	d := s.now().Sub(time.UnixMilli(ms))
+	return d <= deviceSkew && d >= -deviceSkew
+}
+
+// deviceClockOff: r carries a date that is out of range, so no signature can make it count.
+// deviceAuth asks before it looks the token up: the answer says nothing about the token.
+func (s *Server) deviceClockOff(r *http.Request) bool {
+	ms, err := strconv.ParseInt(r.Header.Get("KyDrive-Date"), 10, 64)
+	return err == nil && !s.deviceDate(ms)
+}
+
 // verifyDeviceRequest checks a request from the device id against its enrolled key, then binds
 // the body to the signed digest. A device linked before signing has no key and is refused.
 func (s *Server) verifyDeviceRequest(r *http.Request, id string, key *drive.DeviceKey) error {
@@ -69,8 +82,7 @@ func (s *Server) verifyDeviceRequest(r *http.Request, id string, key *drive.Devi
 	if err != nil || strconv.FormatInt(ms, 10) != date {
 		return errDeviceSignature
 	}
-	at := time.UnixMilli(ms)
-	if d := s.now().Sub(at); d > deviceSkew || d < -deviceSkew {
+	if !s.deviceDate(ms) {
 		return errDeviceSignature
 	}
 	if n, err := base64.RawURLEncoding.DecodeString(nonce); err != nil || len(n) != 16 {

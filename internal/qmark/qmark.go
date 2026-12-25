@@ -28,8 +28,29 @@ import (
 // and never answers holds every slot queued behind it until TCP gives up, minutes later.
 const ConnectTimeout = 5 * time.Second
 
+type limitKey struct{}
+
+// WithStatementLimit has PostgreSQL end each statement run under ctx after limit (TimedOut): a request
+// nobody waits for any more must not keep a connection. 0 lifts it again. Without one there is no limit
+// of KyDrive's. It never ends a COMMIT, nor the time between two statements.
+func WithStatementLimit(ctx context.Context, limit time.Duration) context.Context {
+	return context.WithValue(ctx, limitKey{}, limit)
+}
+
+// TimedOut reports a statement that WithStatementLimit, or the server's own limit, ended: nothing of it was kept.
+func TimedOut(err error) bool { return strings.Contains(fmt.Sprint(err), "(SQLSTATE 57014)") }
+
 // Open opens dsn, rewriting each query's ? placeholders to $1, $2, ... before pgx sees it.
 func Open(dsn string) (*sql.DB, error) {
+	return open(dsn, `SET default_transaction_isolation='serializable'`)
+}
+
+// OpenReadOnly is Open with every transaction read-only, on each connection the handle ever makes.
+func OpenReadOnly(dsn string) (*sql.DB, error) {
+	return open(dsn, `SET default_transaction_isolation='serializable'; SET default_transaction_read_only=on`)
+}
+
+func open(dsn, settings string) (*sql.DB, error) {
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -39,9 +60,14 @@ func Open(dsn string) (*sql.DB, error) {
 	}
 	// Every transaction and statement is serializable, so concurrent writers keep the
 	// guarantee SQLite's one writer gives: a revocation and a grant cannot both act on what the
-	// other has not committed.
-	cfg.RuntimeParams["default_transaction_isolation"] = "serializable"
-	return sql.OpenDB(connector{stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(func(_ context.Context, c *pgx.Conn) error {
+	// other has not committed. It is set on the session, as PgBouncer doesn't pass it on as a startup
+	// parameter.
+	return sql.OpenDB(connector{stdlib.GetConnector(*cfg, stdlib.OptionAfterConnect(func(ctx context.Context, c *pgx.Conn) error {
+		ctx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+		defer cancel()
+		if _, err := c.PgConn().Exec(ctx, settings).ReadAll(); err != nil {
+			return err // pgx closes it
+		}
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "int8", OID: pgtype.Int8OID, Codec: intCodec{pgtype.Int8Codec{}}})
 		c.TypeMap().RegisterType(&pgtype.Type{Name: "int4", OID: pgtype.Int4OID, Codec: intCodec{pgtype.Int4Codec{}}})
 		return nil
@@ -86,18 +112,39 @@ func Retry(ctx context.Context, f func() error) error { return RetryN(ctx, MaxAt
 
 // RetryN is Retry with at most attempts runs, for a transaction too long to run MaxAttempts times.
 func RetryN(ctx context.Context, attempts int, f func() error) error {
+	return retry(ctx, f, func(attempt int) (time.Duration, bool) {
+		return time.Duration(min(attempt, 20)) * time.Millisecond, attempt < attempts
+	})
+}
+
+// RetryUntil is Retry for work nobody waits for. A long serializable transaction elsewhere on the
+// server can refuse every run until it ends, and Retry is through its runs in seconds. This one
+// pauses longer each time, up to a second, and goes on until the given time; a run then in its
+// first minAttempts is still repeated, so a list of such work gets through what is free.
+func RetryUntil(ctx context.Context, until time.Time, f func() error) error {
+	return retry(ctx, f, func(attempt int) (time.Duration, bool) {
+		return min(time.Duration(attempt*attempt)*time.Millisecond, time.Second), attempt < minAttempts || time.Now().Before(until)
+	})
+}
+
+const minAttempts = 20
+
+// retry runs f until next, asked after each interrupted run, says to stop; it also gives the
+// longest pause before the following run.
+func retry(ctx context.Context, f func() error, next func(attempt int) (time.Duration, bool)) error {
 	for attempt := 1; ; attempt++ {
 		err := f()
 		code := Interrupted(err)
 		if code == "" || ctx.Err() != nil {
 			return err
 		}
-		if attempt >= attempts {
+		pause, more := next(attempt)
+		if !more {
 			// Fixed text for an alert to match: nothing from the error, which can name data.
-			log.Printf("[DATABASE] category=transaction_retries_exhausted sqlstate=%s attempts=%d", code, attempts)
+			log.Printf("[DATABASE] category=transaction_retries_exhausted sqlstate=%s attempts=%d", code, attempt)
 			return err
 		}
-		timer := time.NewTimer(time.Duration(rand.Int64N(int64(min(attempt, 20)) * int64(time.Millisecond))))
+		timer := time.NewTimer(time.Duration(rand.Int64N(int64(pause))))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -178,8 +225,26 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 // conn is a pgx connection whose query entry points rebind; every other method is pgx's.
 type conn struct {
 	*stdlib.Conn
-	inTx bool
-	n    *atomic.Int64
+	inTx  bool
+	n     *atomic.Int64
+	limit time.Duration // the session's statement limit; 0 is the one it was opened with
+}
+
+// limited gives the session ctx's statement limit before a unit of work, only when it has another.
+func (c *conn) limited(ctx context.Context) error {
+	limit, _ := ctx.Value(limitKey{}).(time.Duration)
+	if c.inTx || limit == c.limit {
+		return nil
+	}
+	set := `RESET statement_timeout`
+	if limit > 0 {
+		set = fmt.Sprintf(`SET statement_timeout=%d`, max(limit.Milliseconds(), 1))
+	}
+	if _, err := c.Conn.ExecContext(ctx, set, nil); err != nil {
+		return err
+	}
+	c.limit = limit
+	return nil
 }
 
 // started counts a unit of work begun outside a transaction (Checkouts).
@@ -192,6 +257,9 @@ func (c *conn) started() {
 func (c *conn) Prepare(q string) (driver.Stmt, error) { c.started(); return c.Conn.Prepare(Rebind(q)) }
 func (c *conn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
 	c.started()
+	if err := c.limited(ctx); err != nil {
+		return nil, err
+	}
 	return c.Conn.PrepareContext(ctx, Rebind(q))
 }
 
@@ -204,6 +272,9 @@ func (c *conn) ExecContext(ctx context.Context, q string, args []driver.NamedVal
 	if c.inTx {
 		return c.Conn.ExecContext(ctx, q, args)
 	}
+	if err := c.limited(ctx); err != nil {
+		return nil, err
+	}
 	var res driver.Result
 	err := Retry(ctx, func() (err error) {
 		res, err = c.Conn.ExecContext(ctx, q, args)
@@ -213,11 +284,17 @@ func (c *conn) ExecContext(ctx context.Context, q string, args []driver.NamedVal
 }
 func (c *conn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	c.started()
+	if err := c.limited(ctx); err != nil {
+		return nil, err
+	}
 	return c.Conn.QueryContext(ctx, Rebind(q), args)
 }
 
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	c.started()
+	if err := c.limited(ctx); err != nil {
+		return nil, err
+	}
 	t, err := c.Conn.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err

@@ -8,6 +8,8 @@ import type { Choice } from './Uploads';
 import { documentKinds, extensions } from '../Drive';
 import type { DocumentKind } from '../Drive';
 import { ChevronRight, Download, ExternalLink, FolderOpen, FolderPlus, PenLine, Trash2, Upload, Users } from 'lucide-react';
+import { OtherVault } from '../../vault/OtherVault';
+import { knownVault } from '../../vault/client';
 import { Alert } from '../../components/Alert';
 import { Dialog, useConfirm } from '../../components/Dialog';
 import { Menu } from '../../components/Menu';
@@ -26,8 +28,9 @@ async function children(id: string): Promise<{ folders: Folder[]; files: DriveFi
 // into shared folders. The path starts at the shared item: nothing above it is visible. Inside a
 // folder shared as editor or manager it offers what that role allows there: upload, new folder,
 // new document, rename and move to trash. Resharing stays off for share holders. Hosted refuses
-// plaintext bytes, so there it offers no upload, download, editor or new document.
-export function SharedView({ openInNewTab, hosted = false }: { openInNewTab: boolean; hosted?: boolean }) {
+// plaintext bytes, so there it offers no upload, download, editor or new document. An item of a
+// workspace that this browser knows as encrypted for user opens nothing and offers nothing (OtherVault).
+export function SharedView({ openInNewTab, user = '', hosted = false }: { openInNewTab: boolean; user?: string; hosted?: boolean }) {
   const target = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [items, setItems] = useState<SharedItem[]>([]);
   const [path, setPath] = useState<Place[]>([]);
@@ -40,14 +43,17 @@ export function SharedView({ openInNewTab, hosted = false }: { openInNewTab: boo
   const [loaded, setLoaded] = useState(0);
   const [confirm, confirmNode] = useConfirm();
   const uploadInput = useRef<HTMLInputElement>(null);
-  const at = path[path.length - 1];
+  const encrypted = (id: string) => knownVault(user, id) !== null;
+  const last = path[path.length - 1];
+  const at = last && !encrypted(last.workspace) ? last : undefined;
   const ready = at && contents.of === at.id;
   const shown = ready ? contents : { folders: [], files: [] };
   const canEdit = at?.role === 'editor' || at?.role === 'manager';
   const refresh = useCallback(() => setLoaded(n => n + 1), []);
   const uploads = useUploads(refresh, useCallback(async (_: string, parent: string) => children(parent), []));
 
-  useEffect(() => { void list('/api/drive/shared-with-me', sharedItem).then(setItems, e => setError(e instanceof Error ? e.message : 'Shared items unavailable')); }, []);
+  const listed = useCallback(async () => setItems(await list('/api/drive/shared-with-me', sharedItem)), []);
+  useEffect(() => { void listed().catch(e => setError(e instanceof Error ? e.message : 'Shared items unavailable')); }, [listed]);
   useEffect(() => {
     if (!at) return;
     let active = true;
@@ -55,11 +61,12 @@ export function SharedView({ openInNewTab, hosted = false }: { openInNewTab: boo
     return () => { active = false; };
   }, [at, loaded]);
 
-  async function run(action: () => Promise<unknown>) { setBusy(true); setError(''); try { await action(); refresh(); return true; } catch (e) { setError(e instanceof Error ? e.message : 'Operation failed'); return false; } finally { setBusy(false); } }
+  async function run(action: () => Promise<unknown>) { if (at && encrypted(at.workspace)) { refresh(); return false; } setBusy(true); setError(''); try { await action(); refresh(); return true; } catch (e) { setError(e instanceof Error ? e.message : 'Operation failed'); return false; } finally { setBusy(false); } }
   const decide = async (names: string[]): Promise<Choice> => await confirm({ title: names.length === 1 ? `${names[0]} already exists` : `${names.length} files already exist`, body: 'Replace uploads each as a new version; earlier versions stay in Version history. Cancel skips them; other files still upload.', confirm: 'Replace (new version)' }) ? 'replace' : 'cancel';
   const upload = (chosen: File[]) => { if (at) void run(() => uploads.add(at.workspace, at.id, { dirs: [], files: chosen.map(f => ({ dirs: [], file: f })) }, shown.folders, decide)); };
   function create() {
     if (!at || !creating) return;
+    if (encrypted(at.workspace)) { setCreating(null); return; }
     const kind = creating.kind;
     // Open the tab inside the submit so pop-up blockers allow it; point it at the editor once the file exists.
     const tab = kind !== 'folder' && openInNewTab ? window.open('about:blank', '_blank') : null;
@@ -89,6 +96,15 @@ export function SharedView({ openInNewTab, hosted = false }: { openInNewTab: boo
       { label: 'Download', icon: <Download size={16} />, href: `/api/drive/files/${f.id}/download` }]),
     ...(inside ? editing(inside.name, () => setRenaming({ kind: 'file', file: inside }), () => change(`/api/drive/files/${inside.id}/trash`, 'PUT', { revision: inside.revision, trashed: true })) : []),
   ];
+  const shutRow = (i: SharedItem, detail: string) => <tr key={i.id}>
+    <td><span className="drive-name-cell">{i.kind === 'folder' ? <FolderIcon /> : <FileIcon file={i} />}<span className="drive-name-text"><span className="drive-file-name">{i.name}</span><span className="drive-row-meta">{detail}</span></span></span></td><td className="num">{detail}</td><td className="col-actions" />
+  </tr>;
+  const itemRow = (i: SharedItem) => {
+    const detail = `${i.workspace_name} · ${cap(i.role)}`;
+    if (encrypted(i.workspace)) return shutRow(i, detail);
+    return i.kind === 'folder' ? folderRow(i.id, i.name, detail, { workspace: i.workspace, role: i.role }) : fileRow(i, detail);
+  };
+  const shut = at ? [] : [...new Map(items.filter(i => encrypted(i.workspace)).map(i => [i.workspace, i.workspace_name]))];
   const fileRow = (f: { id: string; name: string; revision?: number }, detail: string, inside?: DriveFile) => <tr key={f.id}>
     <td><span className="drive-name-cell"><FileIcon file={f} /><span className="drive-name-text">{hosted ? <span className="drive-file-name">{f.name}</span> : hasEditor(f.name) ? <a className="drive-file-name" href={editorURL(f)} {...target}>{f.name}</a> : <a className="drive-file-name" href={`/api/drive/files/${encodeURIComponent(f.id)}/download`}>{f.name}</a>}<span className="drive-row-meta">{detail}</span></span></span></td><td className="num">{detail}</td>
     <td className="col-actions"><Menu label={`Actions for ${f.name}`} items={actions(f, inside)} /></td>
@@ -98,7 +114,7 @@ export function SharedView({ openInNewTab, hosted = false }: { openInNewTab: boo
     <td className="col-actions"><Menu label={`Actions for folder ${name}`} items={[{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => open({ id, name, ...place }) },
       ...(inside ? editing(inside.name, () => setRenaming({ kind: 'folder', folder: inside }), () => change(`/api/drive/folders/${inside.id}/trash`, 'PUT', { trashed: true })) : [])]} /></td>
   </tr>;
-  const open = (p: Place) => { setError(''); setPath([...path, p]); };
+  const open = (p: Place) => { setError(''); setPath([...(at ? path : []), p]); };
   const rows = at ? shown.folders.length + shown.files.length : items.length;
   const newMenu: MenuEntry[] = [
     { label: 'New folder', icon: <FolderPlus size={16} />, onSelect: () => setCreating({ kind: 'folder', name: '' }) },
@@ -116,17 +132,18 @@ export function SharedView({ openInNewTab, hosted = false }: { openInNewTab: boo
     </header>
     {error && !creating && <div style={{ marginBottom: '1rem' }}><Alert>{error}</Alert></div>}
     {hosted && <div style={{ marginBottom: '1rem' }}><Alert tone="info">This server stores only end-to-end encrypted files, so shared files cannot be opened or downloaded here.</Alert></div>}
+    {shut.map(([id, name]) => <OtherVault key={id} now="readable" name={name} where={`the workspace ${name}`} busy={busy} onCheck={() => void run(listed)} />)}
     <div className="panel drive-files-panel">
       <div className="drive-toolbar"><nav className="drive-breadcrumb" aria-label="Folder path">
-        <button className="btn-link" onClick={() => setPath([])} aria-current={path.length === 0 ? 'page' : undefined}>Shared with me</button>
-        {path.map((p, i) => <span key={p.id} style={{ display: 'contents' }}><ChevronRight className="drive-breadcrumb-sep" size={16} aria-hidden="true" /><button className="btn-link" onClick={() => setPath(path.slice(0, i + 1))} aria-current={i === path.length - 1 ? 'page' : undefined}>{p.name}</button></span>)}
+        <button className="btn-link" onClick={() => setPath([])} aria-current={!at ? 'page' : undefined}>Shared with me</button>
+        {at && path.map((p, i) => <span key={p.id} style={{ display: 'contents' }}><ChevronRight className="drive-breadcrumb-sep" size={16} aria-hidden="true" /><button className="btn-link" onClick={() => setPath(path.slice(0, i + 1))} aria-current={i === path.length - 1 ? 'page' : undefined}>{p.name}</button></span>)}
       </nav></div>
       <UploadList {...uploads} />
       {rows > 0 && <div className="drive-table"><table><thead><tr><th>Name</th><th className="num">{at ? 'Size' : 'Shared from'}</th><th className="col-actions"><span className="sr-only">Actions</span></th></tr></thead><tbody>
         {at ? <>
           {shown.folders.map(d => folderRow(d.id, d.name, 'Folder', { workspace: at.workspace, role: at.role }, d))}
           {shown.files.map(f => fileRow(f, bytes(f.size), f))}
-        </> : items.map(i => i.kind === 'folder' ? folderRow(i.id, i.name, `${i.workspace_name} · ${cap(i.role)}`, { workspace: i.workspace, role: i.role }) : fileRow(i, `${i.workspace_name} · ${cap(i.role)}`))}
+        </> : items.map(itemRow)}
       </tbody></table></div>}
       {rows === 0 && !error && (!at || ready) && <div className="drive-empty"><Users size={32} aria-hidden="true" />{at ? <><h3>This folder is empty</h3><p>{canEdit ? hosted ? 'Create a folder from New.' : 'Upload files or create a document from New.' : 'Nothing has been added to it yet.'}</p></> : <><h3>Nothing shared with you yet</h3><p>When someone shares a file or folder with you, it appears here.</p></>}</div>}
     </div>
@@ -135,7 +152,7 @@ export function SharedView({ openInNewTab, hosted = false }: { openInNewTab: boo
       <label className="field">{creating.kind === 'folder' ? 'Folder name' : 'File name'}<input autoFocus required value={creating.name} onChange={e => setCreating({ ...creating, name: e.target.value })} /></label>
       {error && <Alert>{error}</Alert>}
     </Dialog>}
-    {renaming && at && <MoveDialog mode="rename" item={renaming} workspaceID={at.workspace} workspaces={[]} onClose={() => setRenaming(null)} onDone={() => { setRenaming(null); refresh(); }} />}
+    {renaming && at && <MoveDialog mode="rename" item={renaming} user={user} workspaceID={at.workspace} workspaces={[]} onClose={() => setRenaming(null)} onDone={() => { setRenaming(null); refresh(); }} />}
     {confirmNode}
   </section>;
 }

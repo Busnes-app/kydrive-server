@@ -141,12 +141,12 @@ func (r Record) valid() bool {
 		r.State.Generation < 1 || len(r.State.NameIndex) == 0 || len(r.State.NameIndex) > 8192 ||
 		len(r.State.Previous) > 8192 || len(r.State.Members) == 0 || len(r.State.Members) > MaxMembers ||
 		len(r.Signature) != hybridsig.SignatureBytes || (r.Sequence == 1 && r.Previous != "") ||
-		(r.Sequence != 1 && (r.Sequence < 2 || !validDigest(r.Previous))) {
+		(r.Sequence != 1 && (r.Sequence < 2 || !ValidDigest(r.Previous))) {
 		return false
 	}
 	last, managers := "", 0
 	for _, m := range r.State.Members {
-		if !ValidUserID(m.User) || m.User <= last || !validDigest(m.Fingerprint) ||
+		if !ValidUserID(m.User) || m.User <= last || !ValidDigest(m.Fingerprint) ||
 			len(m.Wrap) == 0 || len(m.Wrap) > 8192 ||
 			(m.Role != Reader && m.Role != Editor && m.Role != Manager) {
 			return false

@@ -95,7 +95,7 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 	st = objects.Scope(st, k.org)
 	ctx, cancel, inTime := fenceWrite(ctx)
 	defer cancel()
-	w, err := st.Create(ctx)
+	w, err := st.Create(ctx, name)
 	if err != nil {
 		return v, err
 	}
@@ -114,7 +114,7 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 	if err := inTime(); err != nil {
 		return v, err
 	}
-	if err = w.Publish(name); err != nil {
+	if err = w.Publish(); err != nil {
 		return v, err
 	}
 	return Version{Digest: hex.EncodeToString(h.Sum(nil)), Size: n}, nil

@@ -353,6 +353,44 @@ func TestPoolStaleAndUnknownAnswers(t *testing.T) {
 	}
 }
 
+// A restored database counts reports from the backup's number and KyIdentity holds a newer one.
+// AdvanceReportSeqs takes every org past it at once: the next report applies, and uploads work.
+func TestPoolReportsAgainAfterARestore(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	held := map[string]int64{"org-a": 400, "org-b": 7} // KyIdentity's, from after the backup
+	kyidentity := func(r drive.PoolReport) suitedir.StorageResult {
+		if r.Seq <= held[r.OrgID] {
+			return suitedir.StorageResult{OrgID: r.OrgID, Result: "stale", Seq: held[r.OrgID]}
+		}
+		held[r.OrgID] = r.Seq
+		return okAnswer(r, 100)
+	}
+	a, _ := o.freeze(t, true, "org-a") // answered stale before the operator acts, org-b's isn't
+	if stale := o.apply(t, kyidentity(a)); len(stale) != 1 {
+		t.Fatalf("stale %v", stale)
+	}
+	if n, err := o.d.AdvanceReportSeqs(o.ctx); err != nil || n != 2 {
+		t.Fatalf("advanced %d: %v", n, err)
+	}
+	for org, put := range map[string]func() error{
+		"org-a": func() error { return o.put("a1", o.teamA.ID, 10) },
+		"org-b": func() error { return o.put("b1", o.teamB.ID, 10) },
+	} {
+		if err := put(); err == nil {
+			t.Errorf("%s: an upload on the backup's grant", org)
+		}
+		r, ok := o.freeze(t, false, org)
+		if !ok {
+			t.Fatalf("%s is not reported", org)
+		}
+		if stale := o.apply(t, kyidentity(r)); len(stale) != 0 {
+			t.Errorf("%s: the next report is stale", org)
+		}
+		noErr(t, org+": an upload after the answer", put())
+	}
+}
+
 // A write that uses half the grant makes the org due at the next fast pass; a reply to a
 // changed poll row does too.
 func TestPoolHalfGrantIsDue(t *testing.T) {
@@ -880,4 +918,63 @@ func TestPoolShortGrantInAnOutage(t *testing.T) {
 	noErr(t, "a minute before its end", o.put("a1", o.teamA.ID, 1))
 	at(end + time.Minute)
 	wantWaiting(t, "a minute after its end", o.put("a1", o.teamA.ID, 1))
+}
+
+// The editor's writes wait for a storage report too, but only as long as its gateway does.
+func TestEditorWritesWaitForTheStorageReport(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	room, blob := strings.Repeat("c3", 16), strings.Repeat("a1", 24)
+	g, used := historyFixture(t, o, []string{room}, []string{blob})
+	root := objects.Dir(t.TempDir())
+	for what, write := range map[string]func() error{
+		"history": func() error { return o.d.ReserveVaultHistory(o.ctx, g, room, 4) },
+		"checkpoint": func() error {
+			return o.d.WriteVaultCheckpoint(o.ctx, root, g, blob, 4, strings.NewReader("blob"), time.Now)
+		},
+	} {
+		grant(t, o.db, g.Org, used+100)
+		r, ok := o.freeze(t, true, g.Org)
+		if !ok {
+			t.Fatal("no report")
+		}
+		done := make(chan error, 1)
+		go func() { done <- write() }()
+		select {
+		case err := <-done:
+			t.Fatalf("%s did not wait: %v", what, err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		o.apply(t, okAnswer(r, 100))
+		noErr(t, what, <-done)
+	}
+	if n := o.count(t, `SELECT history_pending FROM drive_vault_rooms WHERE room=?`, room); n != 4 {
+		t.Fatalf("%d bytes of history reserved, want 4", n)
+	}
+	// Without an answer the refusal comes while the gateway still listens (scripts/vault-relay-authorize.mjs):
+	// it gives a relay check 1.5 s and a checkpoint 15 s in all.
+	if drive.HistoryPoolWait > time.Second || drive.CheckpointPoolWait > 5*time.Second {
+		t.Fatalf("history waits %v and a checkpoint %v", drive.HistoryPoolWait, drive.CheckpointPoolWait)
+	}
+	if _, ok := o.freeze(t, true, g.Org); !ok {
+		t.Fatal("no report")
+	}
+	other := strings.Repeat("a2", 24)
+	o.exec(t, `INSERT INTO drive_vault_editor_blobs(blob,binding_id) VALUES(?,?)`, other, g.Binding)
+	for _, c := range []struct {
+		what  string
+		limit time.Duration
+		write func() error
+	}{
+		{"history", drive.HistoryPoolWait, func() error { return o.d.ReserveVaultHistory(o.ctx, g, room, 4) }},
+		{"a checkpoint", drive.CheckpointPoolWait, func() error {
+			return o.d.WriteVaultCheckpoint(o.ctx, root, g, other, 4, strings.NewReader("blob"), time.Now)
+		}},
+	} {
+		start := time.Now()
+		wantWaiting(t, c.what+" without an answer", c.write())
+		if d := time.Since(start); d < c.limit || d > c.limit+3*time.Second {
+			t.Errorf("%s refused after %v, want %v", c.what, d, c.limit)
+		}
+	}
 }

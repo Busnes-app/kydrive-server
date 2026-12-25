@@ -77,10 +77,15 @@ type treeEntry struct {
 	NameError bool   `json:"name_error,omitempty"`
 }
 
+type treeVersion struct {
+	Number int64 `json:"number"`
+	Size   int64 `json:"size"` // plaintext bytes
+}
+
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "vaultKind", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
-		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeChange", "signRevision", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -275,9 +280,16 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		return b.restore(in.Recovery, in.Upload, in.Passphrase)
 	case "treeReset":
-		var in struct{ Vault string }
+		// Whole drops the feed the last check left too, after a refusal: the next one reads all of it.
+		var in struct {
+			Vault string
+			Whole bool
+		}
 		if err := json.Unmarshal(input, &in); err != nil || !vaultclient.ValidID(in.Vault) {
 			return nil, errors.New("Choose a vault")
+		}
+		if in.Whole {
+			b.kept = nil
 		}
 		b.tree, b.treeVault = vaultclient.NewTree(in.Vault), in.Vault
 		b.generation++
@@ -288,12 +300,12 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, nil
 		}
 		return feedFrom{b.kept.Resume(), b.kept.Lengths()}, nil
-	case "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
+	case "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeChange", "signRevision", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
 		}
 		// Nothing is shown from, or signed on, a tree whose feed CheckFeed has not accepted.
-		if (action == "treeList" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeChange") && !b.tree.Confirmed() {
+		if (action == "treeList" || action == "treeVersions" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeChange" || action == "signRevision") && !b.tree.Confirmed() {
 			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
@@ -448,13 +460,36 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 			return nil, err
 		}
 		held, ok := b.tree.Version(in.File, in.Number)
-		return ok && bytes.Equal(held.Unsigned(), in.Unsigned()), nil
+		return ok && held.Digest == in.Digest, nil // the same encrypted file, however often it was signed
+	case "signRevision":
+		var in vault.Revision
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		signed, err := b.vault.SignRevision(b.tree, in)
+		if errors.Is(err, vaultclient.ErrRekeyed) {
+			return map[string]bool{"rekeyed": true}, nil // the page seals the file again
+		}
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"manifest": signed}, nil
 	case "treeHoldsOp":
 		var in vault.Deletion
 		if err := json.Unmarshal(input, &in); err != nil {
 			return nil, err
 		}
 		return b.tree.HoldsOp(in), nil
+	case "treeVersions":
+		var in struct{ File string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		versions := []treeVersion{} // newest first
+		for _, r := range slices.Backward(b.tree.Versions(in.File)) {
+			versions = append(versions, treeVersion{r.Number, vaultclient.PlainSize(r.Size)})
+		}
+		return versions, nil
 	case "treeList":
 		var in struct{ Parent string }
 		if err := json.Unmarshal(input, &in); err != nil {
@@ -774,14 +809,16 @@ func decrypt(data []byte, identity age.Identity, limit int64) ([]byte, error) {
 	return opened, nil
 }
 
-// envelope is an action's answer to the page: {"value": ...} or {"error": "..."}.
+// envelope is an action's answer to the page: {"value": ...} or {"error": "..."}, with "clock"
+// when the device's clock is the reason (vaultclient.ErrClock).
 func envelope(value any, err error) string {
 	result := struct {
 		Value any    `json:"value"`
 		Error string `json:"error,omitempty"`
+		Clock bool   `json:"clock,omitempty"`
 	}{Value: value}
 	if err != nil {
-		result.Error = err.Error()
+		result.Error, result.Clock = err.Error(), errors.Is(err, vaultclient.ErrClock)
 	}
 	body, _ := json.Marshal(result)
 	return string(body)

@@ -408,6 +408,7 @@ func TestCheckFeedSkippedEpochGenesis(t *testing.T) {
 func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	t.Parallel()
 	v := newTreeVault(t)
+	v.old = true
 	f := newFeedWitness(t, v)
 	file := uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "plan.txt"})
@@ -419,7 +420,8 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 	}
 	// The cancelled write: version 2, signed and never committed.
 	sealed := must(v.mgr.SealRevision(RevisionInput{File: file, Number: 2, Body: []byte("cancelled")}))
-	write := vault.FeedEntry{Revision: &sealed.Manifest}
+	signed := oldForm(v.mgr, sealed.Manifest)
+	write := vault.FeedEntry{Revision: &signed}
 	late := withEntry(honest, write)
 	lateTree, err := v.verify(late)
 	if err != nil {
@@ -580,6 +582,7 @@ func TestCancelledRecordsOutlivePrune(t *testing.T) {
 func TestSettleIntentExpired(t *testing.T) {
 	t.Parallel()
 	v := newTreeVault(t)
+	v.old = true
 	f := newFeedWitness(t, v)
 	file := uuid.NewString()
 	v.change(v.mgr, v.tree, TreeChange{Action: Create, Kind: FileItem, Item: file, Name: "plan.txt"})

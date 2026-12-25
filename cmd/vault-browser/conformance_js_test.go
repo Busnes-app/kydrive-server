@@ -214,6 +214,15 @@ func (d *webDevice) async(action string, t vaulttest.Transport, ack []string) (v
 // Open is the page's flow: an open that asks for an acknowledgement stores nothing, and a user
 // who chooses to open the restored copy opens again acknowledging the restart it named.
 func (d *webDevice) Open(t vaulttest.Transport, ack bool) (res vaulttest.Result, err error) {
+	// The newest date accepted stays with the page, whichever Session an open leaves it.
+	newest := d.b.vault.Witnessed()
+	defer func() {
+		now := d.b.vault.Witnessed()
+		accepted := res.Shown != nil || slices.Contains([]string{vaulttest.RolledBack, vaulttest.Behind, vaulttest.AckRequired}, res.Code)
+		if err == nil && (now < newest || accepted && now == 0) {
+			err = fmt.Errorf("%s: the newest date accepted is %d, was %d", res.Code, now, newest)
+		}
+	}()
 	err = d.use(func() error {
 		var acks []string
 		res, err = d.async("rollbackOpen", t, nil)
@@ -236,22 +245,31 @@ func (d *webDevice) Open(t vaulttest.Transport, ack bool) (res vaulttest.Result,
 
 // reload is the page after a reload: of the feed this open verified it has only what it stored.
 func (d *webDevice) reload(res vaulttest.Result) error {
-	feed := func(sealed any) (js.Value, string) {
-		out := js.Global().Call("kyDriveVaultFeed", d.cfg.Invite.Vault, d.cfg.Device, sealed)
+	vault := d.cfg.Invite.Vault
+	feed := func(vault string, sealed any) (js.Value, string) {
+		out := js.Global().Call("kyDriveVaultFeed", vault, d.cfg.Device, sealed)
 		if e := out.Get("error"); e.Type() == js.TypeString {
 			return js.Value{}, e.String()
 		}
 		return out.Get("bytes"), ""
 	}
-	sealed, refusal := feed(nil)
+	sealed, refusal := feed(vault, nil)
 	if (refusal == "") != (res.Shown != nil) {
 		return fmt.Errorf("%s: the feed to store: %q", res.Code, refusal)
 	}
 	if refusal != "" {
 		return nil
 	}
-	d.b.kept = nil
-	if _, refusal := feed(sealed); refusal != "" || d.b.kept == nil || d.b.kept.Confirmed() {
+	if _, refusal := feed("00000000-0000-4000-8000-000000000001", nil); refusal == "" {
+		return errors.New("the feed was sealed as another vault's")
+	}
+	if _, err := vaultCall("treeReset", map[string]any{"Vault": vault, "Whole": true}); err != nil {
+		return err
+	}
+	if _, refusal := feed(vault, nil); refusal == "" {
+		return errors.New("a whole reset left the feed")
+	}
+	if _, refusal := feed(vault, sealed); refusal != "" || d.b.kept == nil || d.b.kept.Confirmed() {
 		return fmt.Errorf("the stored feed: %q", refusal)
 	}
 	return nil
@@ -401,6 +419,54 @@ func TestWebConformance(t *testing.T) {
 	}
 	if continued < 30 {
 		t.Fatalf("only %d opens continued a stored feed", continued)
+	}
+	ls.Call("clear")
+}
+
+// TestWebReadOnly: the page of an export-only sign-in (config read_only) opens and reads what the
+// ordinary page does, and its device sends nothing (vaulttest TestReadOnlyDevice has every case).
+func TestWebReadOnly(t *testing.T) {
+	ls := js.Global().Get("localStorage")
+	if ls.IsUndefined() || ls.IsNull() {
+		t.Skip("needs browser storage")
+	}
+	current = nil
+	f, err := vaulttest.Generate(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, wrote := 0, 0
+	for _, sc := range f.Scenarios {
+		if step := sc.Steps[0]; sc.Second != nil || step.Action != vaulttest.ActionOpen || step.Want.Code != vaulttest.OK {
+			continue
+		}
+		for _, only := range []bool{false, true} {
+			sc.Config.ReadOnly = only
+			d := newWebDevice(t, sc.Config)
+			if err := d.Seed(sc.Stored); err != nil {
+				t.Fatal(err)
+			}
+			tr, err := vaulttest.NewServedTransport(sc.Steps[0].Served)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := d.Open(tr, sc.Steps[0].Acknowledge)
+			if err != nil || res.Code != vaulttest.OK || res.Shown == nil {
+				t.Fatalf("%s, read-only %v: %+v, %v", sc.Name, only, res, err)
+			}
+			sent := tr.Appended + len(tr.Reserved) + len(tr.Cancels)
+			if only && (sent != 0 || !res.Held) {
+				t.Errorf("%s: a read-only page sent %d requests, held %v", sc.Name, sent, res.Held)
+			}
+			if only {
+				read++
+			} else {
+				wrote += sent
+			}
+		}
+	}
+	if read == 0 || wrote == 0 {
+		t.Fatalf("%d scenarios read, %d requests sent by the ordinary page", read, wrote)
 	}
 	ls.Call("clear")
 }

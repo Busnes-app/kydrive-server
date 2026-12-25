@@ -11,6 +11,8 @@ func fakeStorage(throwOn string) (ls js.Value, log func() []string) {
 	ls = js.Global().Call("eval", `(throwOn => {
 		const items = new Map(), log = [];
 		return { log,
+			get length() { return items.size; },
+			key: i => [...items.keys()][i] ?? null,
 			getItem: k => items.has(k) ? items.get(k) : null,
 			setItem: (k, v) => { if (k === throwOn) throw new Error('quota'); log.push('set ' + k); items.set(k, String(v)); },
 			removeItem: k => { log.push('remove ' + k); items.delete(k); } };

@@ -21,6 +21,10 @@ import (
 // for the vault's lifetime and never pruned, and every CheckFeed refuses a served feed that holds
 // a cancelled head or any entry whose record digest is listed, at any position: KyDrive saved a
 // write it said was cancelled, or replayed its entries later.
+//
+// All of that is for writes from before entries named their place (vault.FeedEntry.After). One that
+// does (WriteIntent.Item) is valid directly after its base alone: once the feed went on without it, it
+// is dead for every device by calculation, and nothing is recorded.
 
 // MaxCancelled bounds a vault's cancelled list on one device, matching the record's
 // MaxSeenVaultEvidence. Past it a cancelled write is not recorded and its intent is kept, so the
@@ -85,13 +89,8 @@ type Cancelled struct {
 	Writes []CancelledWrite `json:"writes"`
 }
 
-func validDigest(s string) bool {
-	raw, err := hex.DecodeString(s)
-	return err == nil && len(raw) == 32 && hex.EncodeToString(raw) == s
-}
-
 func validHead(h vault.Head) bool {
-	return validDigest(h.Log) && validDigest(h.Hash) && h.Sequence >= 1
+	return vault.ValidDigest(h.Log) && vault.ValidDigest(h.Hash) && h.Sequence >= 1
 }
 
 func (c Cancelled) check(vaultID string) error {
@@ -103,7 +102,7 @@ func (c Cancelled) check(vaultID string) error {
 			return ErrCancelledDamaged
 		}
 		for _, r := range w.Records {
-			if !validDigest(r) {
+			if !vault.ValidDigest(r) {
 				return ErrCancelledDamaged
 			}
 		}
@@ -155,6 +154,8 @@ type WriteIntent struct {
 	// Records are the FeedEntry.Record digests of every entry the write carries.
 	Records []string   `json:"records"`
 	Head    vault.Head `json:"head"`
+	// Item is what the write changes, set when its one entry names its place in the feed.
+	Item string `json:"item,omitempty"`
 }
 
 // NewIntentID makes an intent ID: the time in Unix milliseconds as 12 hex digits, then 80
@@ -179,11 +180,11 @@ func ValidIntentID(id string) bool {
 
 func (in WriteIntent) valid() bool {
 	if !ValidIntentID(in.ID) || !vault.ID(in.Vault) || !validHead(in.Base) || !validHead(in.Head) ||
-		len(in.Records) == 0 || len(in.Records) > MaxIntentRecords {
+		len(in.Records) == 0 || len(in.Records) > MaxIntentRecords || in.Item != "" && (!vault.ID(in.Item) || len(in.Records) != 1) {
 		return false
 	}
 	for _, r := range in.Records {
-		if !validDigest(r) {
+		if !vault.ValidDigest(r) {
 			return false
 		}
 	}
@@ -223,6 +224,10 @@ const (
 	// IntentCancelled: the write was recorded in the cancelled list; store the list, then delete
 	// the intent.
 	IntentCancelled
+	// IntentDead: the write named its place and isn't there. Delete the intent, nothing is recorded.
+	// While the feed's head is still the intent's base (Tree.Holds, FeedHead), only the server's word
+	// says it won't come: a device keeps it aside to say so if it does.
+	IntentDead
 )
 
 // Cancel answers KyDrive gives (POST /api/vaults/{id}/intents/{intent_id}/cancel).
@@ -247,7 +252,8 @@ func (t *Tree) holdsHead(h vault.Head) bool {
 // (ErrTooManyCancelled, and the intent is kept); any other answer keeps the intent. When the
 // feed holds one of the cancelled write's entries at another position, the write is still added
 // (IntentCancelled) and ErrFeedCancelledSaved unconfirms the tree: store c, delete the intent
-// and show nothing. The caller
+// and show nothing. A write that names its place (WriteIntent.Item) is never added to c: it is dead
+// once the feed went on from its base, whatever the answer, and before that with the answer. The caller
 // runs this under the per-vault lock and stores c before deleting the intent.
 func (b *Session) SettleIntent(t *Tree, in WriteIntent, answer string, c *Cancelled) (IntentOutcome, error) {
 	if !t.Confirmed() {
@@ -261,6 +267,12 @@ func (b *Session) SettleIntent(t *Tree, in WriteIntent, answer string, c *Cancel
 	}
 	if t.holdsHead(in.Head) {
 		return IntentPublish, nil
+	}
+	if in.Item != "" {
+		if t.feed != in.Base || answer == CancelCancelled || answer == CancelExpired {
+			return IntentDead, nil
+		}
+		return IntentKeep, nil
 	}
 	// Already on the list: an earlier open cancelled it, and its evidence is still to count in
 	// the record before the intent goes.

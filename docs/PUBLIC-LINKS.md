@@ -39,8 +39,11 @@ told `external_send` for every org (`none` for one that has not paid). `first_pa
 again. `suitedir.Org` has no such fields yet; `paidOrgs` reads them from the same answer.
 
 A link ends when it expires, reaches its download limit, is revoked, or its owner stops being
-an active principal (deactivated, org suspended or disabled). A password change, reset or
-directory deactivation revokes every link the account made, as for guest links. The hourly
+an active principal (deactivated, org suspended or disabled). A directory deactivation revokes
+every link the account made, as for guest links. A changed or reset password, in KyIdentity or a
+local one, and a two-step reset revoke none: the person only signs in again. If somebody else may
+have used the account, look through its links and revoke what it didn't make. After a restore of KyIdentity (`sign_in_again`) a link serves nothing until the
+account is active again. The hourly
 retention pass (`SweepPublicLinks`, from `RunRetention` in `startJobs`) drops uploads that
 expired (24 hours) or were revoked before completing, and releases the blob of links that
 expired, were exhausted or were revoked other than by a strike. A strike-revoked link keeps its
@@ -137,7 +140,8 @@ who names the customer org in `X-Ky-Org` (400 `org_required` without it); single
 administrators act in the one org. A member is 403. An account or link in another org is 404,
 as one that does not exist. Each GET is audited `staff.read`; each write is a drive event in the
 customer org carrying the notice ID. A notice ID is 1 to 128 of `A-Z a-z 0-9 . _ : / # -`
-(else 400).
+(else 400). On a multi-tenant server the three `POST` routes also need a confirmation at KyIdentity from
+the last five minutes (403 `step_up_required` without it).
 
 | Method and path | Body | Answer, audit |
 |---|---|---|
@@ -166,8 +170,7 @@ than the account's strikes of the last twelve months that no counter-notice remo
 
 Restore after a valid counter-notice removes the strike (it stops counting) and, unless another
 strike still keeps sharing off, restores the unexpired links that strike revoked, except those
-taken down or whose owner's credentials were revoked since: a takedown, password change, reset
-or deactivation turns a strike-revoked link into a `takedown` or `credentials` one, revoked for
+taken down or whose owner's credentials were revoked since: a takedown or a deactivation turns a strike-revoked link into a `takedown` or `credentials` one, revoked for
 good (its blob is then released). A takedown's `revoked` count includes such links.
 Removing a step-3 strike lifts `closed`, but a single-tenant account it deactivated stays
 inactive until an administrator reactivates it, and the links of that account stay revoked.

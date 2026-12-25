@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Kept } from './client';
-import { toBase64, wrap } from './bridge';
+import { ClockWrong, toBase64, wrap } from './bridge';
+import type { Transport } from './bridge';
 import { SeenRecord } from './seen';
 import type { Histories } from './history';
-import { PAUSED } from '../pages/drive/client';
+import { HttpError, PAUSED } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -24,7 +25,7 @@ function Framed({ children }: { children: ReactNode }) {
 }
 
 // identity_origin is KyIdentity's origin: without it no vault opens (NO_RECORD_CONFIG).
-const config: { enabled: boolean; witness_key: string; origin: string; identity_origin?: string } = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
+const config: { enabled: boolean; witness_key: string; origin: string; identity_origin?: string; read_only?: boolean } = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
 const enc = new TextEncoder();
 const STOPPED = () => Response.json({ error: 'KyDrive is not active for your organization', code: 'org_not_active' }, { status: 403 });
 const PASSPHRASE = 'correct horse battery staple';
@@ -151,6 +152,15 @@ describe('vault client', () => {
     expect(fake.runs.length - runs).toBe(7);
   });
 
+  it('counts the answers of a server with too much to do, for the download that waits for it', async () => {
+    const { s } = await readyVault(), before = s.busy;
+    for (const status of [200, 429, 404, 503, 500]) {
+      vi.stubGlobal('fetch', async () => Response.json({ error: 'x' }, { status }));
+      await s.request('GET', '/api/vault-keys/u1').catch(() => {});
+    }
+    expect(s.busy - before).toBe(2);
+  });
+
   it('sends the record pin without holding up the write, its counter saved under the record lock first', async () => {
     const { s, vault } = await readyVault();
     localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
@@ -205,7 +215,7 @@ describe('vault client', () => {
   }, BIG_FILE);
 
   // Every request an upload makes can meet a stop: it is sent again, signed anew, until it is answered.
-  it('waits out a stopped org at each step of an upload and seals only once', async () => {
+  it('waits out a stopped org at each step of an upload, and seals the file once', async () => {
     const { s, vault } = await readyVault();
     const stoppedAt: string[] = [], heard: boolean[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -225,7 +235,7 @@ describe('vault client', () => {
     expect([heard[0], heard.at(-1)]).toEqual([true, false]);
     expect(s.list('').map(i => i.name)).toEqual(['p.bin']);
     expect(fake.uploads.size).toBe(1);
-  }, BIG_FILE); // hashed again after each stop
+  }, BIG_FILE);
 
   // The pause may start right after the server took a write: what it took is not sent again.
   for (const [what, step] of [['version', /\/complete$/], ['item', /\/items\//]] as const) it(`does not save the ${what} again when the org stops right after it was saved`, async () => {
@@ -302,8 +312,8 @@ describe('vault client', () => {
         return new Response('proxy', { status });
       });
       const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
-      // Unsaved, a 5xx is asked again, and a 409 for the item is a change by somebody else.
-      const refused = !saved && status < 500 && !(what === 'item' && status === 409);
+      // Unsaved, a 5xx is tried again, a 409 is a change by somebody else, and a session that is gone is made anew.
+      const refused = !saved && status < 500 && status !== 409 && !(what === 'version' && status === 404);
       vi.useFakeTimers({ toFake: ['setTimeout'] });
       try {
         const first = send().then(() => 0, (e: { status?: number }) => e.status);
@@ -313,14 +323,15 @@ describe('vault client', () => {
         expect(kept.sending !== undefined).toBe(refused && what === 'item');
         if (refused) await send();
       } finally { vi.useRealTimers(); }
-      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(refused && what === 'version' ? 2 : 1);
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(!saved && what === 'version' && status < 500 && status !== 409 ? 2 : 1);
       expect(fake.requests.filter(r => r.method === 'POST' && r.url.endsWith('/complete'))).toHaveLength(1);
       expect(fake.requests.filter(r => r.method === 'POST' && r.url.includes('/items/'))).toHaveLength(1);
       expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
     });
 
-  // A success is no proof either: something in between can answer in place of the server. The page asks
-  // again until the checked tree has exactly this version, and this item.
+  // A success is no proof either: something in between can answer in place of the server. The page goes on
+  // until the checked tree has this item, or the version, which it signs anew each time and neither
+  // seals nor uploads again.
   for (const [what, step, replace] of [['version of a new file', /\/complete$/, false], ['new version', /\/complete$/, true], ['item', /\/items\//, false]] as const) for (const always of [false, true])
     it(`does not take a success for the ${what} that never reached the server for saved${always ? ', however often' : ''}`, async () => {
       const { s, vault } = await readyVault();
@@ -338,7 +349,8 @@ describe('vault client', () => {
       try {
         const first = send().then(() => 'saved', (e: Error) => e.message);
         await elapse(first);
-        expect([await first, why, swallowed]).toEqual(always ? [MAYBE_SAVED, [CHECKING, CHECKING, CHECKING], 4] : ['saved', [CHECKING], 1]);
+        const said = what === 'item' ? CHECKING : AGAIN;
+        expect([await first, why, swallowed]).toEqual(always ? [what === 'item' ? MAYBE_SAVED : expect.stringContaining('the workspace does not have it'), [said, said, said], 4] : ['saved', [said], 1]);
         if (always) {
           expect(s.list('').map(i => version(i.id))).toEqual(replace ? [1] : []);
           off = true;
@@ -346,6 +358,7 @@ describe('vault client', () => {
         }
       } finally { vi.useRealTimers(); }
       expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+      expect(fake.uploads.size).toBe(replace ? 2 : 1);
       expect(s.list('').map(i => [i.name, version(i.id)])).toEqual([['a.txt', replace ? 2 : 1]]);
       expect(kept.sending).toBeUndefined();
     });
@@ -440,10 +453,10 @@ describe('vault client', () => {
       return fake.fetch(input, init);
     });
     const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
-    await expect(send()).rejects.toThrow('incomplete');
+    await send();
     expect(size).toBeGreaterThan(0);
     expect(held).toEqual([true]);
-    await send();
+    expect(fake.uploads.size).toBe(1);
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
   });
 
@@ -461,7 +474,7 @@ describe('vault client', () => {
       return r;
     });
     await s.upload(vault, '', new File([new Uint8Array(CHUNK + 5)], 'p.bin'), 'p.bin', () => {}, undefined, () => {}, work => work(), kept);
-    expect(held).toEqual(wrong ? ['part, has it', 'completion, has it'] : ['part, has it', 'part, has it', 'completion, dropped it']);
+    expect(held).toEqual(wrong ? ['part, has it', 'completion, has it', 'part, has it', 'completion, dropped it'] : ['part, has it', 'part, has it', 'completion, dropped it']);
   }, BIG_FILE);
 
   // again saves p.txt, whose completion never arrives, and answers what asks for its session.
@@ -487,7 +500,7 @@ describe('vault client', () => {
   for (const session of ['is gone', 'lost some of it']) it(`seals a file again, with nothing of the first try, when its completion never arrived and its session ${session}`, async () => {
     let once = false;
     const { s, send, seals } = await again(() => {
-      if (!once) for (const u of fake.uploads.values()) if (session === 'is gone') u.done = true; else u.parts.pop();
+      if (!once) for (const u of fake.uploads.values()) if (session === 'is gone') u.done = true; else if (session === 'lost some of it') u.parts.pop();
       once = true;
       return undefined;
     });
@@ -498,27 +511,201 @@ describe('vault client', () => {
     expect(second[0]).not.toBe(first[0]);
     expect(second[1].file).not.toBe(first[1].file);
     expect(second[1].manifest).not.toEqual(first[1].manifest);
-    expect(first[1].done).toBe(true); // a session that lost something was ended
+    expect(first[1].done).toBe(true); // its room is free again
     // Nothing is sent for the first one once the second began.
     const all = fake.requests.map(r => r.url);
     expect(all.slice(all.lastIndexOf(`/api/vaults/${second[1].vault}/files/${second[1].file}/uploads`)).filter(u => u.includes(first[0]) || u.includes(first[1].file))).toEqual([]);
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
   });
 
-  // Only KyDrive's own answer says that a session is gone: until then the file stays as it is.
+  it('signs a file again, and sends nothing else of it, when its completion never arrived', async () => {
+    const { s, send, seals } = await again(() => undefined);
+    expect(await send()).toBe('saved');
+    expect([seals(), fake.uploads.size, s.list('').map(i => i.name)]).toEqual([1, 1, ['p.txt']]);
+    expect(fake.requests.filter(r => r.method === 'PUT' && r.url.startsWith('/api/vault-uploads/'))).toHaveLength(1);
+  });
+
+  // Nothing depends on what becomes of a session that is given up.
   for (const [what, answer] of [
     ['no answer', async () => { throw new TypeError('network'); }], ['a server error', async () => Response.json({ error: 'busy' }, { status: 503 })],
     ['a 404 that is not KyDrive\'s', async () => new Response('<h1>Not found</h1>', { status: 404 })], ['an answer that can\'t be read', async () => new Response('<h1>Hello</h1>')],
     ['a refusal', async () => Response.json({ error: 'no' }, { status: 403 })]] as const)
-    it(`does not seal a file again on ${what} about its session`, async () => {
-      let odd = true;
-      const { s, send, kept, seals } = await again(() => { if (!odd) return undefined; for (const u of fake.uploads.values()) u.done = true; return answer(); });
-      expect(await send()).toBe(what === 'a refusal' ? 'no' : MAYBE_SAVED);
-      expect([kept.sending?.asked, seals(), fake.uploads.size]).toEqual([true, 1, 1]);
-      odd = false;
+    it(`saves the file as a new version on ${what} about its first session`, async () => {
+      const { s, send, kept, seals } = await again((_, init) => init?.method === 'DELETE' ? answer() : init?.method === 'GET' ? Promise.resolve(Response.json({ error: 'not found' }, { status: 404 })) : undefined);
       expect(await send()).toBe('saved');
-      expect([seals(), s.list('').map(i => i.name)]).toEqual([2, ['p.txt']]);
+      expect([kept.sending, seals(), s.list('').map(i => i.name)]).toEqual([undefined, 2, ['p.txt']]);
     });
+
+  it('sends a file again a few times by itself when every completion is lost, and once more on Retry, but encrypts and uploads it once', async () => {
+    const { s, vault } = await readyVault();
+    const real = fake.bridge.call.bind(fake.bridge), kept: Kept = {}, call = vi.spyOn(fake.bridge, 'call');
+    let off = false, lost = 0;
+    const seen: (string | undefined)[] = [];
+    call.mockImplementation((action, input) => { if (action === 'sealBegin') seen.push('sealed'); return real(action, input); });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!off && init?.method === 'POST' && String(input).endsWith('/complete')) { lost++; throw new TypeError('network'); }
+      return fake.fetch(input, init);
+    });
+    const send = async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (on, why) => seen.push(on ? why : 'said no more'), work => work(), kept).then(() => 'saved', (e: Error) => e.message);
+        await elapse(done);
+        return await done;
+      } finally { vi.useRealTimers(); }
+    };
+    expect(await send()).toBe(NOT_SAVED);
+    // The check that ended each write told already: nothing says that the file may be saved.
+    expect(seen).toEqual(['sealed', ...[1, 2, 3].flatMap(() => [AGAIN, 'said no more'])]);
+    expect([lost, fake.cancels.length, s.list('')]).toEqual([4, 4, []]);
+    off = true;
+    expect(await send()).toBe('saved');
+    expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+    expect(fake.requests.filter(r => ['DELETE', 'PUT'].includes(r.method) && r.url.startsWith('/api/vault-uploads/'))).toHaveLength(1);
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+    // None of the refused ones is noted anywhere.
+    expect(Object.keys(localStorage).filter(k => /-(cancelled|refused|intent):/.test(k))).toEqual([]);
+  });
+
+  // Somebody else's change takes the place this one was signed for, again and again.
+  for (const often of [7, 8]) it(`${often === 7 ? 'saves a file' : 'asks the person'} after ${often} changes by other devices, and encrypts and uploads it once`, async () => {
+    const { s, vault } = await readyVault();
+    const call = vi.spyOn(fake.bridge, 'call'), kept: Kept = {}, bodies = new Set<string>();
+    let left = often;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/complete')) {
+        bodies.add(new Headers(init.headers).get('kydrive-vault-revision')!);
+        if (left-- > 0) await theirs(vault);
+      }
+      return fake.fetch(input, init);
+    });
+    const send = async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept).then(() => 'saved', (e: Error) => e.message);
+        await elapse(done);
+        return await done;
+      } finally { vi.useRealTimers(); }
+    };
+    expect(await send()).toEqual(often === 7 ? 'saved' : expect.stringContaining('the workspace keeps changing'));
+    if (often === 8) expect(await send()).toBe('saved');
+    expect(bodies.size).toBe(often + 1); // each signed for its own place
+    expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(1);
+    expect(fake.requests.filter(r => r.method === 'PUT' && r.url.startsWith('/api/vault-uploads/'))).toHaveLength(1);
+    expect([fake.cancels, Object.keys(localStorage).filter(k => /-(cancelled|refused|intent):/.test(k))]).toEqual([[], []]);
+    expect(s.list('').filter(i => i.name === 'p.txt')).toHaveLength(1);
+  });
+
+  it.each(['add', 'remove'])('encrypts and uploads a file again only for another key, when a member was changed meanwhile (%s)', async change => {
+    const { s, vault } = await readyVault();
+    const call = vi.spyOn(fake.bridge, 'call'), seals = () => call.mock.calls.filter(([action]) => action === 'sealBegin').length;
+    let once = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (once && init?.method === 'POST' && String(input).endsWith('/uploads')) {
+        once = false;
+        const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
+        recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change, state: { members: last.state.members } });
+        await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+      }
+      return fake.fetch(input, init);
+    });
+    const before = fake.uploads.size;
+    await s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {});
+    expect([change, seals(), fake.uploads.size - before]).toEqual([change, change === 'add' ? 1 : 2, change === 'add' ? 1 : 2]);
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  it('says so when somebody saved another version of the file meanwhile, and does not save over it', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const [item] = s.list(''), version = fake.versions.get(item.id)!;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/complete') && version.manifest.number === 1) {
+        await theirs(vault);
+        fake.versions.set(item.id, { ...version, manifest: { ...version.manifest, number: 2, digest: 'd' }, seq: fake.feed.get(vault)!.length });
+      }
+      return fake.fetch(input, init);
+    });
+    await expect(s.upload(vault, '', new File(['two'], 'a.txt'), 'a.txt', () => {}, item)).rejects.toThrow('This file was changed');
+    expect(fake.versions.get(item.id)!.manifest.digest).toBe('d');
+    expect([...fake.uploads.values()].map(u => !!u.done)).toEqual([true, true]); // its room is free again
+  });
+
+  it('asks only a few times in all, however often the connection comes back', async () => {
+    const { s, vault } = await readyVault();
+    const why: (string | undefined)[] = [];
+    let away = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/complete')) away = true;
+      if (away) throw new TypeError('network');
+      return fake.fetch(input, init);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (on, reason) => { if (!on) return; why.push(reason); if (why.length === 3) away = false; }).then(() => 'saved', (e: Error) => e.message);
+      await elapse(done);
+      expect(await done).toBe(MAYBE_SAVED);
+    } finally { vi.useRealTimers(); }
+    expect(why).toEqual(Array(3).fill(CHECKING));
+    expect(fake.uploads.size).toBe(1);
+  });
+
+  it('says that a file is not saved when its version is cancelled and the workspace can\'t be opened again', async () => {
+    const { s, vault } = await readyVault();
+    const why: (string | undefined)[] = [], kept: Kept = {};
+    let away = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (away || !why.length && init?.method === 'POST' && String(input).endsWith('/complete')) throw new TypeError('network');
+      return fake.fetch(input, init);
+    });
+    const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (on, reason) => { if (!on) return; if (!why.length) { away = true; s.close(); } why.push(reason); }, work => work(), kept);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const done = send().then(() => 'saved', (e: Error) => e.message);
+      await elapse(done);
+      expect(await done).toBe(NOT_SAVED);
+    } finally { vi.useRealTimers(); }
+    expect(why).toEqual([AGAIN, AGAIN, AGAIN]);
+    away = false;
+    await s.open(vault);
+    await s.loadTree();
+    await send();
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // The members' checkpoint of the check is too old after a long last part. The new one is there before
+  // the version is announced: opening the workspace again, or a stop, would cancel what is announced.
+  for (const what of ['the members changed', 'the org stops', 'the check that follows leaves a change open']) it(`saves a file at most once, and cancels nothing, when ${what} during a long last part`, async () => {
+    const { s, vault } = await readyVault();
+    const call = vi.spyOn(fake.bridge, 'call'), clock = Date.now.bind(Date);
+    const open = what === 'the check that follows leaves a change open';
+    let ahead = 0, stop = false, stops = 0;
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (stop && url.startsWith(`/api/vault-witness/log-${vault}`)) { stop = false; stops++; return STOPPED(); }
+      const r = await fake.fetch(input, init);
+      if (init?.method !== 'PUT' || !url.startsWith('/api/vault-uploads/')) return r;
+      await vi.waitFor(() => expect((s as unknown as { verified: string }).verified).toBe(vault)); // the check beside it is over
+      ahead = 31_000;
+      if (what === 'the org stops') { stop = true; return r; }
+      if (what !== 'the members changed') fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+      const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
+      recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
+      fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+      await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+      return r;
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}).then(() => 'saved', (e: Error) => e.message);
+      await elapse(done, 30_000);
+      expect(await done).toEqual(open ? expect.stringContaining('not yet recorded') : 'saved');
+    } finally { vi.useRealTimers(); now.mockRestore(); }
+    expect(stops).toBe(what === 'the org stops' ? 1 : 0);
+    expect([call.mock.calls.filter(([action]) => action === 'sealBegin').length, fake.cancels, s.list('').map(i => i.name)]).toEqual([1, [], open ? [] : ['p.txt']]);
+    expect(fake.requests.filter(r => r.url.endsWith('/complete'))).toHaveLength(open ? 0 : 1);
+  });
 
   // The browser holds the original by reference. Another content never goes up under its name.
   for (const how of ['was changed', 'can\'t be read']) it(`says so when the original ${how} before it is sealed again`, async () => {
@@ -859,7 +1046,7 @@ describe('vault client', () => {
     // Another manager's record, already sent to the witness.
     recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
     fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
-    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
     await s.refresh();
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'after' }, vault);
     expect(s.list('').map(i => i.name)).toContain('after');
@@ -894,7 +1081,7 @@ describe('vault client', () => {
   };
   // changedAfterBackup: u9 joined after the backup, this browser opened the workspace since, and
   // the server was restored: it lost that record and u9's key. The witness lost nothing.
-  async function changedAfterBackup(seen = true) {
+  async function changedAfterBackup(seen = true, reopen = config) {
     await readyVault();
     const vault = [...fake.records.keys()][0], { kept, store } = memory();
     const s = new VaultSession('u1', config, fake.bridge, location.origin, store);
@@ -904,7 +1091,7 @@ describe('vault client', () => {
     fake.records.set(vault, [...before, added]);
     fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
     if (seen) await s.open(vault);
-    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: added.sequence } }]) });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: added.sequence } }]) });
     fake.records.set(vault, before);
     fake.keys.delete('u9');
     fake.restored.add(vault);
@@ -913,7 +1100,7 @@ describe('vault client', () => {
     const server = fake.fetch;
     fake.fetch = async (input, init) => { const r = await server(input, init); fake.checkpoints.set('log-' + vault, checkpoint); return String(input).startsWith('/api/vault-witness/log-') ? Response.json(checkpoint) : r; };
     vi.stubGlobal('fetch', fake.fetch);
-    return { s, vault, kept, store, added, before };
+    return { s: reopen === config ? s : new VaultSession('u1', reopen, fake.bridge, location.origin, store), vault, kept, store, added, before };
   }
 
   it('gives a restored server back the membership changes this browser saw, and opens', async () => {
@@ -932,6 +1119,21 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  // The server answers the replay itself: this browser's clock is off, or it can't take it now.
+  it.each([['device_clock', 401, ClockWrong], ['unavailable', 503, HttpError]])('leaves no workspace open when the server answers the replay %s, and gives the changes back later', async (error, status, kind) => {
+    const { s, vault, added } = await changedAfterBackup(), server = fake.fetch;
+    let asked = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/replay') ? (asked++, Response.json({ error }, { status })) : server(input, init));
+    await expect(s.open(vault)).rejects.toBeInstanceOf(kind);
+    expect(asked).toBe(1);
+    expect(s.role()).toBe('');
+    await expect(s.loadTree()).rejects.toThrow('Open the encrypted workspace first.');
+    expect(fake.replays).toHaveLength(0);
+    vi.stubGlobal('fetch', server);
+    await s.open(vault);
+    expect(fake.records.get(vault)!.at(-1)).toEqual(added);
   });
 
   // tookBack: u2 (Editor) and u3 (Manager) are in the backup. Then u2 was removed and u3 made Reader,
@@ -1018,6 +1220,14 @@ describe('vault client', () => {
     await waitFor(() => expect(roles()).toEqual({ u1: 'manager', u2: 'editor', u3: 'manager' }));
     expect((await screen.findAllByRole('button', { name: 'Upload files' })).length).toBeGreaterThan(0);
     expect(screen.queryByRole('region', { name: 'Check who may open this workspace' })).toBeNull();
+  });
+
+  it('opens with the membership changes this browser saw, and gives none back, when it may only read', async () => {
+    const { s, vault, before } = await changedAfterBackup(true, { ...config, read_only: true });
+    expect((await s.open(vault)).members.map(m => m.user)).toContain('u9');
+    await s.loadTree();
+    expect(fake.replays).toHaveLength(0);
+    expect(fake.records.get(vault)).toEqual(before);
   });
 
   it('opens without the key of a member whom the restored server forgot, when this browser holds it', async () => {
@@ -1190,7 +1400,7 @@ describe('vault client', () => {
     expect(fake.feed.get(vault) ?? []).toEqual([]);
   });
 
-  it('crash after the intent is saved, before the server has it: the next check cancels it for good', async () => {
+  it('crash after the intent is saved, before the server has it: the next check cancels it, and forgets it once the workspace moved on', async () => {
     const { s, vault } = await readyVault();
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (/\/items\//.test(String(input))) throw new TypeError('network');
@@ -1200,10 +1410,11 @@ describe('vault client', () => {
     vi.stubGlobal('fetch', fake.fetch);
     expect(fake.cancels).toHaveLength(1);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-intent:'))).toEqual([]);
-    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual(fake.cancels);
+    expect((JSON.parse(localStorage.getItem(`kydrive-vault-refused:u1:${vault}`)!) as { intent_id: string }[]).map(a => a.intent_id)).toEqual(fake.cancels);
     // The same write again is a new intent, and goes through.
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault);
     expect(s.list('').map(i => i.name)).toEqual(['one']);
+    expect(keysOf('kydrive-vault-refused:')).toEqual([]);
   });
 
   it('a reply lost after the server committed: the next check finds it and publishes it', async () => {
@@ -1252,13 +1463,13 @@ describe('vault client', () => {
   const theirs = async (vault: string) => {
     const list = fake.feed.get(vault) ?? [];
     fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: crypto.randomUUID(), action: 'create', kind: 'folder', name: seal('theirs') } }]);
-    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
+    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
   };
   const keysOf = (prefix: string) => Object.keys(localStorage).filter(k => k.startsWith(prefix));
 
-  it('a 409 behind another member\'s change: the refused write is cancelled and kept as evidence, never dropped', async () => {
+  it('a 409 behind another member\'s change: the refused write can stand nowhere any more, and nothing is noted', async () => {
     const { s, vault } = await readyVault();
-    let conflicts = 2;
+    let conflicts = 1;
     const refused: string[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       // Another member's statement lands first and takes this one's place: a stale head.
@@ -1270,11 +1481,14 @@ describe('vault client', () => {
       return fake.fetch(input, init);
     });
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'mine' }, vault);
-    expect(refused).toHaveLength(2);
-    expect(fake.cancels).toEqual(refused);
-    expect(JSON.parse(localStorage.getItem(`kydrive-vault-cancelled:u1:${vault}`)!)).toEqual(refused);
-    expect(keysOf('kydrive-vault-intent:')).toEqual([]);
+    expect(refused).toHaveLength(1);
+    expect([fake.cancels, keysOf('kydrive-vault-cancelled:'), keysOf('kydrive-vault-refused:'), keysOf('kydrive-vault-intent:')]).toEqual([[], [], [], []]);
     expect(s.list('').map(i => i.name).filter(n => n === 'mine')).toEqual(['mine']);
+    // It is sent again by itself once; a second refusal is told.
+    conflicts = 2;
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'other' }, vault)).rejects.toThrow('Vault state changed');
+    expect(refused).toHaveLength(3);
+    expect(s.list('').map(i => i.name)).not.toContain('other');
   });
 
   it('a server that answers 409 but committed the write: the write is published as committed, not cancelled', async () => {
@@ -1523,22 +1737,55 @@ describe('vault client', () => {
     expect(() => s.list('')).toThrow();
   });
 
-  it('refuses a write the server committed after this device cancelled it (late commit)', async () => {
-    const { s, vault } = await readyVault();
+  // The one place left to a server that says cancelled and keeps the change: the head it was made for.
+  it.each([['with its name', 'one', 'A change you were told wasn\'t saved is there after all: one'], ['without a name when the workspace does not list it', '', 'A change you were told wasn\'t saved is there after all.']])('shows a change that the server saved after it had called it cancelled, and says so once, %s', async (_how, name, said) => {
+    const { s, vault } = await readyVault(), id = crypto.randomUUID();
+    const send = () => s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'one' }, vault);
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (/\/items\//.test(String(input))) throw new TypeError('network');
       return fake.fetch(input, init);
     });
-    await expect(s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    await expect(send()).rejects.toThrow('network');
     vi.stubGlobal('fetch', fake.fetch);
-    const [id] = fake.cancels;
-    // The server commits the write it said was cancelled.
+    expect(s.takeLate()).toBe('');
     const list = fake.feed.get(vault) ?? [];
-    fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: 'late', action: 'create', kind: 'folder', name: 'ZmlsZQ==' }, intent: id }]);
-    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
-    const err = await s.loadTree().catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(VaultRefused);
-    expect((err as Error).message).toBe('A change this device cancelled was saved anyway. Tell your administrator.');
+    fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file: name ? id : crypto.randomUUID(), action: 'create', kind: 'folder', name: seal('one') }, intent: fake.cancels[0] }]);
+    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
+    await s.loadTree();
+    expect(s.list('').map(i => i.name)).toEqual(['one']);
+    expect([s.takeLate(), s.takeLate()]).toEqual([said, '']);
+    await s.loadTree();
+    expect(s.takeLate()).toBe('');
+  });
+
+  // Tried again, the person is told that it is saved: nothing else is said, and nothing is sent twice.
+  for (const what of ['folder', 'file']) it(`finds a ${what} that came late by its next try, and sends nothing more`, async () => {
+    const { s, vault } = await readyVault(), id = crypto.randomUUID(), step = what === 'folder' ? /\/items\// : /\/complete$/, kept: Kept = {};
+    let late: (() => Promise<Response>) | undefined, sent = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'POST' || !step.test(String(input))) return fake.fetch(input, init);
+      sent++;
+      if (late) return fake.fetch(input, init);
+      late = () => fake.fetch(input, init);
+      if (what === 'folder') return Response.json({ error: 'Vault state changed' }, { status: 409 });
+      throw new TypeError('network');
+    });
+    // It lands between the check that called it cancelled and the next one.
+    const open = s.loadTree.bind(s), was = fake.bridge.wait;
+    let runs = 0;
+    fake.bridge.wait = async <T,>(action: string, input: unknown, t: Transport): Promise<T> => {
+      if (late && ++runs === 2) await late();
+      return was<T>(action, input, t);
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const done = what === 'folder' ? s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'x' }, vault) : s.upload(vault, '', new File(['private'], 'x'), 'x', () => {}, undefined, () => {}, work => work(), kept);
+      done.catch(() => {});
+      await elapse(done);
+      await done;
+    } finally { vi.useRealTimers(); fake.bridge.wait = was; }
+    await open();
+    expect([s.list('').map(i => i.name), sent, s.takeLate()]).toEqual([['x'], 1, '']);
   });
 
   it('opens nothing without Web Locks: even a read saves floors another tab could lower', async () => {
@@ -1602,7 +1849,7 @@ describe('vault client', () => {
     // Another manager's membership change, which the other tab opens.
     recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
     fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
-    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+    await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: recs.length } }]) });
     const other = new VaultSession('u1', config, fake.bridge);
     await other.unlock(PASSPHRASE);
     const reads = fake.requests.filter(r => r.url.includes('/records')).length;
@@ -1805,6 +2052,26 @@ describe('vault client', () => {
     await s.upload(vault, '', new File(['two'], 'b.txt'), 'b.txt', () => {}); // writable again
   });
 
+  it('leaves a restore as it is, and reports no pin, when it may only read', async () => {
+    const { s: writer, vault } = await readyVault();
+    await writer.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
+    fake.restored.add(vault); fake.feedFenced.add(vault);
+    const report = vi.spyOn(SeenRecord.prototype, 'reportPin').mockResolvedValue(undefined);
+    try {
+      const s = new VaultSession('u1', { ...config, read_only: true }, fake.bridge);
+      await s.open(vault);
+      fake.requests.length = 0;
+      await s.loadTree();
+      expect(await (await s.download(vault, s.list('')[0])).text()).toBe('one');
+      expect(fake.runs.at(-1)!.input.Config).toMatchObject({ read_only: true });
+      expect(fake.runs[0].input.Config).not.toHaveProperty('read_only'); // the ordinary page's
+      expect([fake.replays, fake.confirms]).toEqual([[], []]);
+      expect(fake.requests.filter(r => r.method !== 'GET')).toEqual([]);
+      expect(report.mock.calls.length).toBe(0);
+    } finally { report.mockRestore(); }
+  });
+
   it('refuses to finish a restore whose member replay is only staged', async () => {
     const { s, vault } = await readyVault();
     fake.restored.add(vault); fake.feedFenced.add(vault);
@@ -1824,6 +2091,26 @@ describe('vault client', () => {
     expect(fake.replays).toHaveLength(0);
     expect(fake.confirms).toHaveLength(0);
     expect(s.list('')).toEqual([]); // still readable
+  });
+
+  it('keeps a restored workspace closed for a non-manager on a hosted server', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    const recs = fake.records.get(vault)!, state = recs[recs.length - 1].state, before = state.members;
+    state.members = before.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    fake.hosted = true; fake.restored.add(vault); fake.feedFenced.add(vault);
+    await expect(s.loadTree()).rejects.toThrow('stays closed until a manager of the workspace opens it');
+    expect(() => s.list('')).toThrow(); // nothing is shown
+    expect(fake.replays).toHaveLength(0);
+    state.members = before;
+    await s.open(vault);
+    await s.loadTree(); // the manager's page opens it
+    expect(fake.confirms).toHaveLength(1);
+    state.members = before.map(m => ({ ...m, role: 'editor' }));
+    await s.open(vault);
+    await s.loadTree();
+    expect(s.list('')).toHaveLength(1);
   });
 
   it('forwards a long feed to the witness in full on a first open', async () => {
@@ -1879,7 +2166,7 @@ describe('vault client', () => {
     await expect(s.open(vault)).rejects.toThrow('damaged');
   });
 
-  it('reopens the vault and seals again when the server refuses a change or an upload start', async () => {
+  it('reopens the vault when the server refuses a change, and signs a version again when it refuses that', async () => {
     const { s, vault } = await readyVault();
     const opens = () => fake.histories.filter(h => h.action === 'openVault').length;
     let before = opens();
@@ -1888,12 +2175,10 @@ describe('vault client', () => {
     expect(opens()).toBe(before + 1);
     expect(s.list('').map(i => i.name)).toContain('after a restore');
     before = opens();
-    const starts = () => fake.requests.filter(r => r.method === 'POST' && /\/uploads$/.test(r.url)).length;
-    const started = starts();
+    const posts = (end: RegExp) => fake.requests.filter(r => r.method === 'POST' && end.test(r.url)).length;
     fake.conflicts = 1;
     await s.upload(vault, '', new File(['hello'], 'b.txt'), 'b.txt', () => {});
-    expect(opens()).toBe(before + 1);
-    expect(starts()).toBe(started + 2);
+    expect([opens(), posts(/\/uploads$/), posts(/\/complete$/)]).toEqual([before, 1, 2]);
     expect(s.list('').map(i => i.name)).toContain('b.txt');
   });
 
@@ -2028,6 +2313,22 @@ describe('EncryptedDrive', () => {
     expect(fake.bound.get([...fake.records.keys()][0])).toBe('w1');
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBeTruthy();
     expect(JSON.stringify(localStorage)).not.toContain(PASSPHRASE);
+  });
+
+  it('says above the files that a change reported as not saved is there after all', async () => {
+    const { vault } = await readyVault(), entries = fake.feed.get(vault)?.length ?? 0, id = 'late-1', item = crypto.randomUUID();
+    localStorage.setItem(`kydrive-vault-refused:u1:${vault}`, JSON.stringify([{ intent_id: id, item, base: 'after-' + entries }]));
+    fake.feed.set(vault, [...fake.feed.get(vault) ?? [], { seq: entries + 1, op: { vault, file: item, action: 'create', kind: 'folder', name: seal('Letters') }, intent: id }]);
+    await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: entries + 2 } }]) });
+    resetVaultSession(); fake.locked = true;
+    const page = (over: object) => <EncryptedDrive workspace={ws(over)} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />;
+    const { rerender } = render(page({ vault }));
+    fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('button', { name: 'Letters' })).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('A change you were told wasn\'t saved is there after all: Letters');
+    rerender(page({ id: 'w2', role: 'reader' }));
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
   // relinking renders a self-hosted browser with a key, whose device the server no longer knows
@@ -2451,6 +2752,173 @@ describe('EncryptedDrive', () => {
     expect(screen.queryByText('a.txt')).toBeNull();
   });
 
+  // Every first opening asks. A vault this page made, still as it was made, is asked about in words of
+  // their own (assurance.fresh). fresh is a new account, before it has a vault.
+  const fresh = async () => {
+    fake.reduceUnfloored = true;
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    await s.createKey(PASSPHRASE);
+    s.recoverySaved();
+    return s;
+  };
+  const asks = async (s: VaultSession, vault: string) => {
+    await s.open(vault); await s.loadTree();
+    const a = s.assurance();
+    return !a.reduced ? 'nothing' : a.fresh ? 'new' : 'first';
+  };
+  const stored = (name: string, vault: string) => localStorage.getItem(`kydrive-vault-${name}:u1:${vault}`);
+
+  it('asks about every new workspace until the person starts, and after a reload in the ordinary words', async () => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    expect(await asks(s, vault)).toBe('new');
+    expect(await asks(s, vault)).toBe('new');
+    expect(stored('reduced', vault)).toBe('reduced');
+    const page = new VaultSession('u1', config, fake.bridge);
+    await page.unlock(PASSPHRASE);
+    expect(await asks(page, vault)).toBe('first');
+    page.confirmReduced();
+    expect(await asks(page, vault)).toBe('nothing');
+    expect(stored('feed', vault)).not.toBeNull();
+    const again = await s.createWorkspaceVault('w2');
+    s.lock(); await s.unlock(PASSPHRASE);
+    expect(await asks(s, again)).toBe('first');
+  });
+
+  it('asks after a run that did not count, however the next one ends', async () => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    const unmoved = vi.spyOn(VaultSession.prototype as unknown as { unmoved: () => Promise<boolean> }, 'unmoved').mockResolvedValueOnce(false);
+    expect(await asks(s, vault)).toBe('new');
+    expect(unmoved.mock.calls.length).toBeGreaterThan(1);
+    unmoved.mockRestore();
+    expect(stored('reduced', vault)).toBe('reduced');
+  });
+
+  it('asks when the page stops between a run that did not count and the next', async () => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    await s.open(vault);
+    const unmoved = vi.spyOn(VaultSession.prototype as unknown as { unmoved: () => Promise<boolean> }, 'unmoved').mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('the page stopped'));
+    await expect(s.loadTree()).rejects.toThrow('the page stopped');
+    unmoved.mockRestore();
+    expect(stored('reduced', vault)).toBe('reduced');
+    await s.loadTree();
+    expect(s.assurance().reduced).toBe(true);
+  });
+
+  const me = { user_id: 'u1', name: 'Me', role: 'manager' }, bea = { user_id: 'u2', name: 'Bea', role: 'editor' };
+  const shown = (vault: string) => ({ log: `feed-${vault}`, sequence: 1, hash: 'f' });
+  const joined = (...steps: (typeof me)[][]) => async (_: string, s: VaultSession) => {
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    for (const members of steps) { fake.members = members; await s.reconcile(); }
+    expect(s.members()).toHaveLength(steps.at(-1)!.length - 1); // the others
+  };
+  it.each([
+    ['somebody else is in it', joined([me, bea])],
+    ['somebody else has been in it', joined([me, bea], [me])],
+    ['the feed has an entry', async (v: string) => {
+      const elsewhere = new VaultSession('u1', config, fake.bridge);
+      await elsewhere.unlock(PASSPHRASE); await elsewhere.open(v); await elsewhere.loadTree();
+      await elsewhere.upload(v, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    }],
+    ['its head could not be recorded', (v: string) => fake.outcomes.push({ code: 'ok', shown: shown(v), reduced: true, not_recorded: true })],
+    ['a write is held', (v: string) => fake.outcomes.push({ code: 'ok', shown: shown(v), reduced: true, held: true })],
+    ['it is shown with a warning', (v: string) => fake.outcomes.push({ code: 'vault_held', shown: shown(v), reduced: true })],
+  ])('does not call its new workspace empty when %s', async (_, given) => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    await s.open(vault);
+    await given(vault, s);
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: true, fresh: false });
+  });
+
+  it('refuses another vault than the new one, and the new one elsewhere, until its first check passed or the session is locked', async () => {
+    const other = '7b0c0000-0000-4000-8000-000000000000', wrong = 'shows another encrypted workspace than the one this browser has just created';
+    const s = await fresh(), first = await s.createWorkspaceVault('w1');
+    expect(() => s.expectVault('w1', other)).toThrow(wrong);
+    expect(() => s.expectVault('w2', first)).toThrow(wrong);
+    expect(() => s.expectVault('w1', first)).not.toThrow();
+    expect(() => s.expectVault('w2', other)).not.toThrow();
+    await asks(s, first);
+    expect(() => s.expectVault('w1', other)).not.toThrow(); // a rightful later one, as after a restore
+    await s.createWorkspaceVault('w3');
+    s.lock();
+    expect(() => s.expectVault('w3', other)).not.toThrow();
+  });
+
+  const setUp = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Set up encryption' }));
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.change(screen.getByLabelText('Passphrase again'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create encryption key' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'I saved my recovery key' }));
+  };
+  const ready = () => screen.findByRole('heading', { name: 'Your new encrypted workspace is ready' });
+
+  it('tells a new account that its first workspace is ready, opens it with Start, and refuses another in its place', async () => {
+    const { vault: other } = await readyVault();
+    localStorage.clear(); fake.keys.clear(); resetVaultSession();
+    fake.reduceUnfloored = true;
+    const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), onBound = vi.fn();
+    const page = (vault?: string) => <EncryptedDrive workspace={ws({ id: 'w2', vault })} user="u1" config={config} onBound={onBound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    await setUp();
+    await waitFor(() => expect(onBound).toHaveBeenCalled());
+    const made = await create.mock.results[0].value as string;
+    rerender(page(other));
+    expect(await screen.findByText(/shows another encrypted workspace than the one this browser has just created/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^(Open|Start)$/ })).toBeNull();
+    rerender(page(made));
+    await ready();
+    const asked = () => {
+      expect(screen.getByText('It is empty. If you expected files here, don\'t continue and tell your administrator.')).toBeTruthy();
+      expect(screen.queryByText('No files here yet')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+      expect(screen.queryByText(/newest files/)).toBeNull();
+    };
+    asked();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('heading', { name: 'Not opened' })).toBeTruthy();
+    rerender(page(other)); rerender(page(made));
+    await ready();
+    asked();
+    // A reload: another page, which did not make it.
+    cleanup(); resetVaultSession();
+    render(page(made));
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'Nothing earlier to compare with' })).toBeTruthy();
+    expect(screen.getByText('There is no earlier record of this workspace to compare with yet, so we can\'t check whether these are the newest files. From now on this browser will notice if older ones are shown.')).toBeTruthy();
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+    create.mockRestore();
+  });
+
+  // That a workspace has no vault and no files is only the server's word: a dishonest one, or one
+  // restored to before the vault, says so of a workspace that has files, and the page makes a new vault.
+  it('warns in a new workspace made where the server dropped the vault, and opens nothing by itself', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.reduceUnfloored = true;
+    const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), onBound = vi.fn();
+    const page = (v?: string) => <EncryptedDrive workspace={ws({ id: 'w-dropped', vault: v })} user="u1" config={config} onBound={onBound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await waitFor(() => expect(onBound).toHaveBeenCalled());
+    const made = await create.mock.results[0].value as string;
+    expect(made).not.toBe(vault);
+    rerender(page(made));
+    await ready();
+    expect(screen.getByText(/If you expected files here, don't continue/)).toBeTruthy();
+    await new Promise(r => setTimeout(r, 50));
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+    expect(stored('reduced', made)).toBeNull();
+    create.mockRestore();
+  });
+
   it('offers the owner the record reset at the account cap, explains the cost first, and hands KyIdentity the signed reset by link', async () => {
     const { vault } = await readyVault();
     fake.outcomes.push({ code: 'account_too_many_cancelled', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
@@ -2671,6 +3139,34 @@ describe('EncryptedDrive', () => {
     expect(screen.getByText(FILE_CHANGED)).toBeTruthy();
     expect(screen.getByText('gone.txt')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'gone.txt' })).toBeNull();
+  });
+
+  it('says that others are saving in the folder once a save has waited a while for its turn', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    let now = Date.now(), before = 2, asked = false;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'PUT' || !String(input).includes('/turns/')) return fake.fetch(input, init);
+      asked = true;
+      return new Response(JSON.stringify({ yours: before === 0, ahead: before }));
+    });
+    try {
+      fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['private'], 'one.txt')] } });
+      expect(await screen.findByText('Still saving. Keep this page open until it finishes.')).toBeTruthy();
+      await waitFor(() => expect(asked).toBe(true));
+      now += 5_000;
+      expect(await screen.findByText('Others are saving in this folder. 2 come before you. Keep this page open until it finishes.')).toBeTruthy();
+      before = 1;
+      expect(await screen.findByText('Someone else is saving in this folder. Yours is next in line. Keep this page open until it finishes.', {}, { timeout: 5000 })).toBeTruthy();
+      before = 0;
+      expect(await screen.findByRole('button', { name: 'one.txt' }, { timeout: 5000 })).toBeTruthy();
+      await waitFor(() => expect(screen.queryByText(/saving in this folder|Still saving/)).toBeNull());
+    } finally { clock.mockRestore(); }
   });
 
   it('asks before the page unloads while an upload is still saving, and says so', async () => {

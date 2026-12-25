@@ -272,7 +272,7 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	if errors.Is(err, store.ErrNotFound) && (s.config.SSO.AutoProvision || multi) && !exportOnly {
 		user, err = s.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{
 			Provider: "kysignon", Subject: claims.Subject, Username: claims.PreferredUsername,
-			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org,
+			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org, SignedIn: claims.IssuedAt,
 		})
 		if errors.Is(err, store.ErrAlreadyExists) {
 			// Two first sign-ins at once make one account, and this one lost. Else the name is taken.
@@ -280,7 +280,7 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 				user, err = made, nil
 			}
 		}
-		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) {
+		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) || errors.Is(err, store.ErrStale) {
 			fail(http.StatusForbidden, "User account not provisioned")
 			return
 		}
@@ -337,14 +337,13 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if exportOnly {
-		back = "/api/export"
-	} else {
-		s.keepSeenTokens(r.Context(), issued.TokenHash, claims.Tokens)
+		back = "/"
 	}
+	s.keepSeenTokens(r.Context(), issued.TokenHash, claims.Tokens)
 	if keyringPK != "" {
 		// A fragment on Location would be replaced by the handoff's #kh=; the SPA keeps it aside.
 		back, _, _ = strings.Cut(back, "#")
-		s.recordKeyringBinding(r, issued, user, claims, keyringPK, code, nonceCookie.Value, redirectURI, exportOnly)
+		s.recordKeyringBinding(r, issued, user, claims, keyringPK, code, nonceCookie.Value, redirectURI)
 	}
 	if browser {
 		writeSSOLoopCookie(w, "", -1)
@@ -515,10 +514,6 @@ func (s *Server) handleKySignOnSyncWebhook(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, sso.ErrWebhookOrgUnknown):
 			w.Header().Set("Retry-After", strconv.Itoa(int(orgKnownAfter.Seconds())))
 			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
-		case errors.Is(err, drive.ErrUnclear):
-			// A new account that may still appear, after a removal that found nobody.
-			log.Printf("sso: directory webhook: a new account may have been created or not: %s", qmark.LogText(err))
-			s.writeError(w, http.StatusInternalServerError, "Directory sync failed")
 		default:
 			log.Printf("sso: directory webhook: %s", qmark.LogText(err))
 			s.writeError(w, http.StatusServiceUnavailable, "unavailable")
@@ -580,18 +575,32 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	if !claims.DevicesBefore.IsZero() {
 		rec.Resource = "device"
 		// A KyIdentity restored from a backup asks for a new sign-in (sso.ReasonSignInAgain): the
-		// devices end as expired, since a phone erases its copy when it is told it was revoked. So
-		// they do for a stopped org. Sessions and vault browsers end alike for every reason:
+		// devices end as expired and keep their files. So they do for a stopped org. Somebody who
+		// revoked their access themselves, or an administrator, may have lost a device: computers and
+		// phones erase their files (sso.ReasonAccessRevoked). Without a reason it can be either, so they are
+		// unlinked and keep them. Sessions and vault browsers end alike for every reason:
 		// neither is ever wiped.
-		expire := claims.Reason == sso.ReasonSignInAgain || served
+		end := drive.LinksRevoked
+		if claims.Reason == sso.ReasonSignInAgain || served {
+			end = drive.LinksExpired
+		} else if claims.Reason == sso.ReasonAccessRevoked {
+			end = drive.LinksWiped
+		}
 		// Whole seconds again: round up so a device or service token from that same second goes too.
 		var other int
-		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, s.logoutOrg(claims), claims.DevicesBefore.Add(time.Second), expire, token)
+		other, err = s.store.Sessions().EndLinkedDevices(r.Context(), "kysignon", claims.Subject, s.logoutOrg(claims), claims.DevicesBefore.Add(time.Second), end, token)
 		if other > 0 {
 			log.Printf("ALERT sso: back-channel logout in org %s also named %d linked device(s) or service token(s) elsewhere; left them", claims.OrgID, other)
 		}
-		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil && other == 0 {
-			rec.UserID = user.ID
+		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil {
+			// The record goes to the account's own org, which this token may not be about.
+			if ok, orgErr := s.inOrg(r, user, claims.OrgID, "logout"); orgErr != nil {
+				log.Printf("sso: back-channel logout for the devices of %s: org not checked: %s", user.ID, qmark.LogText(orgErr))
+			} else if ok {
+				rec.UserID = user.ID
+			} else {
+				log.Printf("ALERT sso: back-channel logout for the devices of %s names another org", user.ID)
+			}
 		}
 	} else if err = s.endSignIn(r.Context(), claims, served, token); claims.SessionID == "" {
 		if user, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); err == nil && lookupErr == nil {
@@ -649,7 +658,7 @@ func (s *Server) logoutOrg(claims *sso.LogoutClaims) string {
 // service tokens from before the logout end first, as expired.
 func (s *Server) endSignIn(ctx context.Context, claims *sso.LogoutClaims, linked bool, token store.LogoutToken) error {
 	if linked {
-		if _, err := s.store.Sessions().EndLinkedDevices(ctx, "kysignon", claims.Subject, s.logoutOrg(claims), claims.IssuedAt.Add(time.Second), true, store.LogoutToken{}); err != nil {
+		if _, err := s.store.Sessions().EndLinkedDevices(ctx, "kysignon", claims.Subject, s.logoutOrg(claims), claims.IssuedAt.Add(time.Second), drive.LinksExpired, store.LogoutToken{}); err != nil {
 			return err
 		}
 	}

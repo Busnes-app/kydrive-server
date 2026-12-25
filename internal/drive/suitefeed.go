@@ -25,6 +25,17 @@ DELETE FROM server_settings WHERE key='orgs_since' AND (SELECT value FROM server
 
 const suiteFeedCursorKey = "suite_groups_cursor"
 
+// ForgetGroups empties the groups of a restored multi-tenant database: they are as old as the backup, and
+// somebody taken out since must not reach a group's folder again. The groups, their folders and what is
+// in them stay. A server that reads KyIdentity's groups fills them again.
+func ForgetGroups(ctx context.Context, tx *sql.Tx) error {
+	if err := ResetSuiteFeed(ctx, tx); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM group_members`)
+	return err
+}
+
 // ResetSuiteFeed discards staged data and its cursor when restoring Drive or changing cells.
 func ResetSuiteFeed(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM drive_suite_feed`); err != nil {
