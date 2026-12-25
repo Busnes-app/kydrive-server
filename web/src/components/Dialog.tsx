@@ -35,14 +35,15 @@ export function Dialog({ title, description, children, footer, onClose, onSubmit
 type Ask = { title: string; body?: ReactNode; confirm: string; danger?: boolean; resolve: (ok: boolean) => void };
 
 // useConfirm replaces window.confirm with a styled dialog. ask() resolves true only on the
-// confirm button; Cancel, Escape and the close button resolve false.
-export function useConfirm(): [(q: Omit<Ask, 'resolve'>) => Promise<boolean>, ReactNode] {
+// confirm button; Cancel, Escape, the close button and withdraw() resolve false.
+export function useConfirm(): [ask: (q: Omit<Ask, 'resolve'>) => Promise<boolean>, node: ReactNode, withdraw: () => void] {
   const [ask, setAsk] = useState<Ask | null>(null);
   const open = useCallback((q: Omit<Ask, 'resolve'>) => new Promise<boolean>(resolve => setAsk({ ...q, resolve })), []);
+  const withdraw = useCallback(() => setAsk(a => { a?.resolve(false); return null; }), []);
   const done = (ok: boolean) => { ask?.resolve(ok); setAsk(null); };
   const node = ask && <Dialog title={ask.title} onClose={() => done(false)} onSubmit={() => done(true)}
     footer={<><button type="button" className="btn-secondary" onClick={() => done(false)}>Cancel</button><button type="submit" className={ask.danger ? 'btn-danger' : undefined} autoFocus>{ask.confirm}</button></>}>
     {typeof ask.body === 'string' ? <p>{ask.body}</p> : ask.body}
   </Dialog>;
-  return [open, node];
+  return [open, node, withdraw];
 }
