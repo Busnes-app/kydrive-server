@@ -8,8 +8,7 @@ Changed
 - **An encrypted file that never got its place is cleaned up.** If a browser is closed between the last
   two steps of an upload, the file is stored, but no folder shows it, and it counted as used storage
   for good. It is now deleted after 30 days in which it could have been placed, counted anew after a
-  restore. Files from before this
-  release stay. Database schema 64.
+  restore. Files from before this release stay. Database schema 64.
 - **The trash of an encrypted workspace no longer lists files that were deleted at the trash age.** They
   stayed in the list and could be neither restored nor deleted.
 - **Erasing a person finishes while their organization is suspended or KyDrive is turned off for it.** It
