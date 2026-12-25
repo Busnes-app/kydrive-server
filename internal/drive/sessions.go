@@ -58,6 +58,10 @@ func WithLogin(ctx context.Context, l Login) context.Context {
 	return context.WithValue(ctx, loginKey{}, l)
 }
 
+// exportFence begins the sid, or the provider, of a fence that ends export-only sign-ins alone
+// (EndExportSID, EndExportSubject). No sign-in or account has such a one, so it fences nothing else.
+const exportFence = "export-only/"
+
 // SessionFencedSQL matches a sessions row until the fence and its remaining
 // sessions are pruned together. A blank org covers single-mode and legacy SIDs.
 const SessionFencedSQL = `(
@@ -67,7 +71,40 @@ const SessionFencedSQL = `(
 	OR EXISTS (
 		SELECT 1 FROM sso_subject_logouts f JOIN users u ON ` + ssoSubjectUserMatch + `
 		WHERE u.id=sessions.user_id AND sessions.created_at<f.cutoff)
+	OR (sessions.export_only AND EXISTS (
+		SELECT 1 FROM sso_logouts f JOIN users u ON u.id=sessions.user_id
+		WHERE sessions.sso_sid<>'' AND f.sid='` + exportFence + `'||sessions.sso_sid AND f.org_id=u.org_id))
+	OR (sessions.export_only AND EXISTS (
+		SELECT 1 FROM sso_subject_logouts f JOIN users u ON u.sso_subject=f.subject
+		WHERE u.id=sessions.user_id AND f.provider='` + exportFence + `'||u.org_id AND sessions.created_at<f.cutoff))
 )`
+
+// ExportFence is the sid or provider of a fence that ends the export-only sign-ins of sid, or with none of
+// a KySignOn subject in org.
+func ExportFence(sid, org string) string {
+	if sid != "" {
+		return exportFence + sid
+	}
+	return exportFence + org
+}
+
+// EndExportSID deletes the export-only sessions of one KyIdentity sign-in in org, and with them what their
+// browsers may read (exportSessionSQL). Ordinary sessions of it stay.
+func EndExportSID(ctx context.Context, tx *sql.Tx, sid, org string) (int64, error) {
+	return deleted(tx.ExecContext(ctx, `DELETE FROM sessions WHERE export_only AND sso_sid<>'' AND sso_sid=? AND user_id IN (SELECT id FROM users WHERE org_id=?)`, sid, org))
+}
+
+// EndExportSubject does so for every sign-in of a KySignOn subject in org from before cutoff.
+func EndExportSubject(ctx context.Context, tx *sql.Tx, subject, org string, cutoff time.Time) (int64, error) {
+	return deleted(tx.ExecContext(ctx, `DELETE FROM sessions WHERE export_only AND created_at<? AND user_id IN (SELECT id FROM users WHERE sso_subject=? AND org_id=?)`, cutoff.UTC(), subject, org))
+}
+
+func deleted(res sql.Result, err error) (int64, error) {
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
 
 // liveLogin refuses, inside tx, a request whose browser sign-in has ended or expired since it
 // was authenticated: a logout or password reset that finds no grant to revoke must not be
@@ -372,6 +409,11 @@ func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.T
 		return false, err
 	}
 	for _, f := range sids {
+		if sid, export := strings.CutPrefix(f.sid, exportFence); export {
+			if _, err = EndExportSID(ctx, tx, sid, f.org); err != nil {
+				return false, err
+			}
+		}
 		if err = s.RevokeSSOSIDGrants(ctx, tx, f.sid, f.org); err != nil {
 			return false, err
 		}
@@ -402,6 +444,11 @@ func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.T
 		return false, err
 	}
 	for _, f := range subjects {
+		if org, export := strings.CutPrefix(f.provider, exportFence); export {
+			if _, err = EndExportSubject(ctx, tx, f.subject, org, f.cutoff); err != nil {
+				return false, err
+			}
+		}
 		if err = s.RevokeSSOSubjectGrants(ctx, tx, f.provider, f.subject, f.cutoff); err != nil {
 			return false, err
 		}
