@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { FakeFolder, FakeVault, installLocks, sealedFor } from '../vault/fake.test-support';
 import { fingerprint, lockVaultSession, resetVaultSession, vaultSession } from '../vault/client';
 import { histories } from '../vault/history';
+import { markSignedOut, signedOut } from '../signedOut';
 import type { CachedKek, KeyringStore } from '../ky-ui/keyring.js';
 
 let forgotten = 0;
@@ -48,7 +49,7 @@ async function used(): Promise<string> {
   return vault;
 }
 const reload = () => { cleanup(); resetVaultSession(); fake.locked = true; fake.requests.length = 0; fake.runs.length = 0; };
-const page = (until?: string) => render(<ExportOnly user="u1" until={until} onLogout={() => left.push('out')} />);
+const page = (until?: string) => render(<ExportOnly user="u1" until={until} onLogout={() => left.push('out')} onSignedOut={() => left.push('elsewhere')} />);
 const click = async (name: string | RegExp) => { const b = await screen.findByRole('button', { name }); await waitFor(() => expect((b as HTMLButtonElement).disabled).toBe(false)); fireEvent.click(b); };
 async function download(include = false): Promise<Record<string, string>> {
   const root = new FakeFolder();
@@ -331,5 +332,176 @@ describe('the page of an export-only sign-in', () => {
     expect(go).toHaveBeenCalledWith('/');
     expect(asked).toEqual(['POST', 'POST']);
     expect(forgotten).toBeGreaterThan(0);
+  });
+
+  describe('once this sign-in is over', () => {
+    const own = { authenticated: true, export_only: true, user: { id: 'u1' } };
+    let me: unknown, asked: number;
+    beforeEach(() => {
+      me = own; asked = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) !== '/api/auth/me' ? server(input, init) : (asked++, me ? Response.json(me) : new Response('', { status: 503 })));
+    });
+    afterEach(() => { vi.useRealTimers(); });
+    const shown = (go: (url: string) => void, elsewhere = () => {}) => render(<ExportOnly user="u1" onLogout={() => {}} onSignedOut={elsewhere} go={go} />);
+
+    it.each([['the organization works again', { authenticated: false }], ['another tab signed in as usual', { authenticated: true, user: { id: 'u1' } }], ['another account signed in', { ...own, user: { id: 'u2' } }]])('goes to sign-in by itself: %s', async (_, next) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      const go = vi.fn();
+      shown(go);
+      await screen.findByText('There are no files to download.');
+      await vi.advanceTimersByTimeAsync(15_000);
+      await waitFor(() => expect(asked).toBe(1));
+      me = null; // an outage says nothing
+      await vi.advanceTimersByTimeAsync(15_000);
+      await waitFor(() => expect(asked).toBe(2));
+      expect(go).not.toHaveBeenCalled();
+      me = next;
+      await vi.advanceTimersByTimeAsync(15_000);
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('looks when somebody comes back to the page, and stops looking by itself before the hour is over', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      const go = vi.fn();
+      shown(go);
+      await screen.findByText('There are no files to download.');
+      await vi.advanceTimersByTimeAsync(55 * 60_000);
+      const before = asked;
+      expect(before).toBeGreaterThan(200);
+      me = { authenticated: false };
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(asked).toBe(before);
+      expect(go).not.toHaveBeenCalled();
+      vi.useRealTimers(); // waitFor's own
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+    });
+
+    it('goes to sign-in and not to an error when the page is opened too late', async () => {
+      me = { authenticated: false };
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => String(input) === '/api/auth/me' ? Response.json(me) : Response.json({ error: 'Authentication required' }, { status: 401 }));
+      const go = vi.fn();
+      shown(go);
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+      expect(screen.queryByText('Authentication required')).toBeNull();
+    });
+
+    it('asks before the zip file, and gets it while the sign-in lasts', async () => {
+      places = [place({ items: 2 })];
+      const go = vi.fn();
+      shown(go);
+      const link = await screen.findByRole('link', { name: 'Download My files as a zip' });
+      fireEvent.click(link);
+      await waitFor(() => expect(go).toHaveBeenLastCalledWith('/api/export'));
+      me = { authenticated: false };
+      fireEvent.click(link);
+      await waitFor(() => expect(go).toHaveBeenLastCalledWith('/'));
+      expect(go).toHaveBeenCalledTimes(2);
+    });
+
+    it('goes on looking after a sign-out that failed', async () => {
+      const go = vi.fn();
+      shown(go);
+      await screen.findByText('There are no files to download.');
+      await click('Sign out');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(asked).toBe(1));
+    });
+
+    it('does not look for longer because a download was open', async () => {
+      await used();
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      shown(vi.fn());
+      vi.setSystemTime(Date.now() + 56 * 60_000);
+      await click('Download all my files');
+      await screen.findByRole('button', { name: 'Continue' });
+      await click('Cancel');
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull());
+      const before = asked;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(asked).toBe(before);
+    });
+
+    it('stays while a download is open, and goes when it is closed', async () => {
+      await used();
+      const go = vi.fn();
+      shown(go);
+      await click('Download all my files');
+      await screen.findByRole('button', { name: 'Continue' });
+      me = { authenticated: false };
+      const before = asked;
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(asked).toBe(before);
+      expect(go).not.toHaveBeenCalled();
+      await click('Cancel');
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+    });
+
+    it('does not sign in again somebody who signs out while it is looking', async () => {
+      let answer = (_: Response) => {};
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/auth/me' ? new Promise<Response>(r => { answer = r; }) : server(input, init));
+      const go = vi.fn(), out = vi.fn();
+      render(<ExportOnly user="u1" onLogout={markSignedOut} onSignedOut={out} go={go} />);
+      await screen.findByText('There are no files to download.');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await click('Sign out');
+      answer(Response.json({ authenticated: false }));
+      await waitFor(() => expect(out).toHaveBeenCalled());
+      expect(go).not.toHaveBeenCalled();
+    });
+
+    // Another tab's sign-out: the mark, and the event only other tabs get.
+    const signedOutThere = (heard: boolean) => {
+      markSignedOut();
+      if (heard) window.dispatchEvent(new StorageEvent('storage', { key: 'kydrive-signed-out', newValue: signedOut() }));
+    };
+    const visible = (state: string) => Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
+
+    it('stays signed out when another tab signs out while this one is hidden', async () => {
+      const go = vi.fn(), elsewhere = vi.fn();
+      shown(go, elsewhere);
+      await screen.findByText('There are no files to download.');
+      visible('hidden');
+      try {
+        signedOutThere(true); // written before the server is asked: nothing is over yet
+        await waitFor(() => expect(asked).toBe(1));
+        expect(elsewhere).not.toHaveBeenCalled();
+        me = { authenticated: false };
+        signedOutThere(true);
+        await waitFor(() => expect(elsewhere).toHaveBeenCalledTimes(1));
+      } finally { visible('visible'); }
+      document.dispatchEvent(new Event('visibilitychange'));
+      await new Promise(r => setTimeout(r, 20));
+      expect(asked).toBe(2);
+      expect(go).not.toHaveBeenCalled();
+    });
+
+    it('finds the sign-out of another tab when it was asleep then, also behind an open download', async () => {
+      await used();
+      const go = vi.fn(), elsewhere = vi.fn();
+      shown(go, elsewhere);
+      await click('Download all my files');
+      await screen.findByRole('button', { name: 'Continue' });
+      me = { authenticated: false };
+      signedOutThere(false);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(elsewhere).not.toHaveBeenCalled();
+      await click('Cancel');
+      await waitFor(() => expect(elsewhere).toHaveBeenCalledTimes(1));
+      expect(go).not.toHaveBeenCalled();
+    });
+
+    it('opens no download any more', async () => {
+      await used();
+      const go = vi.fn();
+      shown(go);
+      const b = await screen.findByRole('button', { name: 'Download all my files' });
+      await waitFor(() => expect((b as HTMLButtonElement).disabled).toBe(false));
+      me = { authenticated: false };
+      fireEvent.click(b);
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+      expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    });
   });
 });
