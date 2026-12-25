@@ -112,7 +112,7 @@ Revision 4 makes only the r3 fixes. It adds no new mechanism beyond what they re
 | 2 Rollover deletion broke old pins | A rollover entry now carries its log's full, padded link list. It is the signed bridge. KyIdentity keeps every rollover entry for the account's lifetime and deletes only the middle entries of older logs. A device with an old pin verifies the pin against that list, the chain of rollovers, and its own stored slots. *Superseded by r4 row 3.* |
 | 3 The notice did not enforce its loss and checkpoint | The notice adds a unique `restore_id`. Devices and KyDrive require exact equality of deployment, vault, `From`, `Lost` and `Epoch` with the restart. They verify the notice's embedded checkpoint (signature, head = `Lost`), and require its `restored_ms` to equal the fresh checkpoint's. Otherwise they refuse (§5.1). |
 | 4 Rotation for a device with only the new key (non-blocking) | The new log's first entry, signed by the new key, names the old public key, and the old key's successor entry is sealed to both recipients, so the binding is mutual (§4.1). |
-| 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing 5-minute device-clock freshness check bounds the witness clock (§5.1). |
+| 5 The notice clock (non-blocking) | Notice lifetime is at most 7 days, and witness time may not regress. The existing device-clock check (at most 5 minutes old, 2 minutes ahead) bounds the witness clock (§5.1). |
 | 6 Reseed (non-blocking) | Reseed is a new vault with an explicit loss disclosure, not a recovery. The 32-epoch alert stops further restores (§5.3). |
 | 7 The audit trail (non-blocking) | KyDrive reports each restart to the fleet monitor's append-only event log, as an advisory, not an authority. "Visible to every member" is narrowed to devices that read a verified feed (§5.2). |
 
@@ -495,6 +495,8 @@ intent:
     device's **cancelled list**, then publish it to the record (below), then delete the
     intent. The evidence is H and the digests of the entry records the write carried
     (`FeedEntry.Record`, which is position-independent).
+    The entry is then never sent again, under any intent: its record is listed, so a feed holding it is
+    refused. One more try needs a newly signed entry (a file is sealed anew).
   - On `expired`: treat it as unknown and decide from the verified feed. If the feed holds H,
     publish H as above. If not, the write window has long passed, so treat it as `cancelled`.
   - On any other answer, or no answer: keep the intent. The vault stays held, and reads follow
@@ -621,10 +623,25 @@ witness restore stamp, so only the first two conditions apply. A device with no 
 a slot in the record opens without the reduced-assurance prompt, trusting the head KyIdentity
 serves; that is the launch residual (§1).
 
-In reduced assurance the device shows: "This device has no earlier record of this workspace to
-compare with. Its files match what the witness holds now, but this can't show whether they are
-the newest." The choices are **Open** and **Cancel**, per vault and per device. The same rule
-replaces a first open with no record.
+In reduced assurance the device shows: "There is no earlier record of this workspace to compare with yet,
+so we can't check whether these are the newest files. From now on this browser will notice if older ones
+are shown. This is normal the first time you open a workspace in this browser, or after its data was
+cleared." The choices are **Open** and **Cancel**, per vault and per device. The same rule replaces a
+first open with no record.
+
+**No vault is spared the question,** a new account's first one neither. That an account has no key, that
+its record is empty (KyDrive relays it, and an empty answer carries no signature) and that a workspace has
+no vault or files are all only the server's word, and a page makes a new vault whenever it hears so.
+
+A vault that this page made during this visit is asked about in other words, as long as it is as it was
+made: one membership record, this account's, an empty feed, nothing held or unrecorded. The page says "Your
+new encrypted workspace is ready. It is empty. If you expected files here, don't continue and tell your
+administrator" (Krotri support in a Krotri build), with **Start** and **Cancel**, which do what Open and
+Cancel do. That choice is the page's own and only picks the words; after a reload the ordinary ones stand
+there.
+
+Until the first check of a vault it created has passed, the page refuses another vault for that
+workspace, and that vault for another workspace.
 
 A device that has a local floor uses it in every case. If the record (or, after row 5, its
 witness) is unavailable, the vault stays closed (§4.4).
@@ -653,7 +670,7 @@ witness) is unavailable, the vault stays closed (§4.4).
   - the notice's embedded checkpoint verifies with the feed witness key and names exactly
     `Lost`;
   - a fresh feed witness checkpoint (the one the restart already needs, `VerifyCheckpoint`'s
-    5-minute freshness against the device clock) names exactly `Lost`, has the **same
+    window against the device clock, at most 5 minutes old and 2 minutes ahead) names exactly `Lost`, has the **same
     `restored_ms`** as the embedded one, and an `issued_ms` no earlier than the embedded one
     and before `expires_ms`;
   - `Lost` is at least each of the device's own floors in that log. If not, it refuses, because
