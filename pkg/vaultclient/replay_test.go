@@ -49,7 +49,7 @@ func TestSessionReplay(t *testing.T) {
 	records := []vault.Record{create}
 	open := func() vault.Head {
 		t.Helper()
-		in := HistoryInput{FirstOpen: true, Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
+		in := HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
 			Records: records, Keys: keys, WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}
 		head, err := mgr.VerifyHistory(in)
 		if err != nil {
@@ -198,6 +198,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 	witnessKeyB64 := base64.StdEncoding.EncodeToString(witness.Public().Bytes())
 	genesisHead := vault.Head{Log: create.Link().Hash(), Sequence: 1, Hash: create.Link().Hash()}
 	if _, err := mgr.OpenHistory(HistoryInput{
+		Kind:   vault.Workspace,
 		Invite: invite, Records: records, Keys: keys, FirstOpen: true,
 		WitnessKey: witnessKeyB64, Checkpoint: stampedCheckpoint(genesisHead, 0),
 	}); err != nil {
@@ -297,6 +298,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 
 	cp := stampedCheckpoint(restoredHead, time.Now().UnixMilli())
 	in := HistoryInput{
+		Kind:   vault.Workspace,
 		Invite: invite, Records: records, Keys: keys, FirstOpen: true,
 		WitnessKey: witnessKeyB64, Checkpoint: cp,
 	}
@@ -494,6 +496,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 		}
 
 		in := HistoryInput{
+			Kind:   vault.Workspace,
 			Invite: invite, Records: records, Keys: keys, FirstOpen: true,
 			WitnessKey: witnessKeyB64, Checkpoint: cp,
 		}
@@ -674,6 +677,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 		}
 
 		in := HistoryInput{
+			Kind:   vault.Workspace,
 			Invite: invite, Records: records, Keys: keys,
 			Recovery:   map[string][]RecoveryRecord{"u00": chain},
 			FirstOpen:  true,

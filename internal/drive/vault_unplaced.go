@@ -127,12 +127,7 @@ func (s *Store) unplacedAfter(ctx context.Context, before int64, last vault.Docu
 func (s *Store) purgeUnplaced(ctx context.Context, at time.Time, f vault.Document) (blobs []string, err error) {
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		blobs = nil
-		// In a save's order: the quota lock, then the vault's row, so none of them runs beside this. A
-		// vault that nobody can be charged for has no quota to lock.
-		if err := s.lockVaultQuota(ctx, tx, f.Org, f.Vault); err != nil && !errors.Is(err, ErrQuota) {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET hash=hash WHERE org_id=? AND id=?`, f.Org, f.Vault); err != nil {
+		if err := s.lockVault(ctx, tx, f.Org, f.Vault); err != nil {
 			return err
 		}
 		var one int

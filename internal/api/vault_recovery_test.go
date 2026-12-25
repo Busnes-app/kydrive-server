@@ -74,7 +74,7 @@ func (f *recoveryFixture) open(sess *vaultclient.Session, device *signer, id str
 	f.witness.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/v1/logs/"+history.Receipts[0].Log, bytes.NewReader(body)))
 	f.decode(w, &f.cp)
 	var err error
-	f.state, err = sess.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
+	f.state, err = sess.OpenHistory(vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true,
 		Invite: vaultclient.Invitation{Vault: id, Owner: owner}, Records: history.Records, Keys: keys,
 		Checkpoint: f.cp, WitnessKey: f.wkey, Recovery: chains,
 	})
@@ -320,7 +320,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 		Records []vault.Record `json:"records"`
 	}
 	f.decode(f.do(bob, "GET", "/api/vaults/"+id+"/records", nil, 200), &history)
-	input := vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: owner}, Records: history.Records, Keys: keys, Recovery: chains()}
+	input := vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: owner}, Records: history.Records, Keys: keys, Recovery: chains()}
 	if _, err := bobSession.VerifyHistory(input); err != nil {
 		t.Fatalf("genuine history: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	fakeOwner := must(vaultclient.GenerateIdentity())
 	fakeGenesis := must(must(vaultclient.NewSession(aliceID, org, fakeOwner)).CreateVault(vault.Workspace))
 	fakeChain := must(vaultclient.RegisterRecovery(org, aliceID, fakeOwner, must(vaultclient.GenerateRecoveryKey())))
-	if _, err := bobSession.VerifyHistory(vaultclient.HistoryInput{FirstOpen: true,
+	if _, err := bobSession.VerifyHistory(vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true,
 		Invite: vaultclient.Invitation{Vault: fakeGenesis.Vault, Owner: owner}, Records: []vault.Record{fakeGenesis},
 		Keys: map[string]vaultclient.MemberKey{aliceID: aliceKey.PublicKey()}, Recovery: map[string][]vaultclient.RecoveryRecord{aliceID: {fakeChain.Record}},
 	}); err == nil {

@@ -7,15 +7,23 @@ type (
 	Checkpoint = vault.Checkpoint
 	Deletion   = vault.Deletion
 	FeedEntry  = vault.FeedEntry
-	Head       = vault.Head
-	Receipt    = vault.Receipt
-	Record     = vault.Record
+	// Kind is what a vault is for (HistoryInput.Kind, Session.CreateVault).
+	Kind    = vault.Kind
+	Head    = vault.Head
+	Receipt = vault.Receipt
+	Record  = vault.Record
 	// RecoveryRecord is one signed link of an account's recovery chain.
 	RecoveryRecord = vault.RecoveryRecord
 	Revision       = vault.Revision
 	State          = vault.State
 	TreeHead       = vault.TreeHead
 	TreeItem       = vault.TreeItem
+)
+
+// The kinds of vaults.
+const (
+	Workspace = vault.Workspace
+	People    = vault.People
 )
 
 // Tree statement actions and item kinds.

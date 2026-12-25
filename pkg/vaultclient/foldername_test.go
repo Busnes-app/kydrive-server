@@ -51,7 +51,7 @@ func TestPeopleFolderName(t *testing.T) {
 		t.Errorf("a new folder is %q (%s): %v", got, v.mgr.Kind(), err)
 	}
 	// Beside an open folder the name of another one reads, and only from its own verified history.
-	in := HistoryInput{Invite: Invitation{Vault: v.records[0].Vault, Owner: MemberPin{User: v.records[0].Signer, Fingerprint: v.records[0].State.Members[0].Fingerprint}}, Records: v.records, Keys: v.keys, FirstOpen: true}
+	in := HistoryInput{Kind: vault.People, Invite: Invitation{Vault: v.records[0].Vault, Owner: MemberPin{User: v.records[0].Signer, Fingerprint: v.records[0].State.Members[0].Fingerprint}}, Records: v.records, Keys: v.keys, FirstOpen: true}
 	if got, err := v.mgr.FolderName(in, first); got != "Trip" {
 		t.Errorf("a folder that is not open: %q %v", got, err)
 	}

@@ -27,6 +27,7 @@ type world struct {
 	mgrID, edID             *vaultclient.Identity
 	mgr, ed                 *vaultclient.Session
 	keys                    map[string]vaultclient.MemberKey
+	kind                    vault.Kind
 	records                 []vault.Record
 	membership              vault.Head
 	witness, seen, operator *hybridsig.PrivateKey
@@ -48,7 +49,7 @@ func (w *world) sign(key *hybridsig.PrivateKey, h vault.Head, issued time.Time, 
 }
 
 func (w *world) openSession(b *vaultclient.Session) error {
-	_, err := b.OpenHistory(vaultclient.HistoryInput{Invite: w.invite(), Records: w.records, Keys: w.keys, FirstOpen: true,
+	_, err := b.OpenHistory(vaultclient.HistoryInput{Kind: w.kind, Invite: w.invite(), Records: w.records, Keys: w.keys, FirstOpen: true,
 		WitnessKey: encodeKey(w.witness.Public().Bytes()), Checkpoint: w.sign(w.witness, w.head(), w.now, 0)})
 	return err
 }
@@ -63,7 +64,7 @@ func (w *world) invite() vaultclient.Invitation {
 }
 
 func newWorld(now time.Time, kind vault.Kind) (*world, error) {
-	w := &world{now: now, org: uuid.NewString()}
+	w := &world{now: now, kind: kind, org: uuid.NewString()}
 	var err error
 	for _, k := range []**hybridsig.PrivateKey{&w.witness, &w.seen, &w.operator} {
 		if *k, err = hybridsig.Generate(); err != nil {
@@ -260,7 +261,7 @@ func (w *world) secrets(user string) Secrets {
 }
 
 func (w *world) config(user string) Config {
-	return Config{Org: w.org, User: user, Device: uuid.NewString(), Identity: w.secrets(user), Invite: w.invite(), Keys: w.keys,
+	return Config{Org: w.org, User: user, Device: uuid.NewString(), Identity: w.secrets(user), Kind: w.kind, Invite: w.invite(), Keys: w.keys,
 		WitnessKey: encodeKey(w.witness.Public().Bytes()), SeenWitnessKey: encodeKey(w.seen.Public().Bytes()),
 		Deployment: deployment, NoticeKeys: []string{encodeKey(w.operator.Public().Bytes())}}
 }

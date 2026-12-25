@@ -68,7 +68,7 @@ func (k keeper) start(st Served) *vaultclient.Tree {
 	if err != nil {
 		return nil
 	}
-	if _, err := s.OpenHistory(vaultclient.HistoryInput{Invite: k.cfg.Invite, Records: st.Membership, Keys: k.cfg.Keys, Recovery: k.cfg.Recovery, Checkpoint: st.MembershipCheckpoint,
+	if _, err := s.OpenHistory(vaultclient.HistoryInput{Kind: k.cfg.Kind, Invite: k.cfg.Invite, Records: st.Membership, Keys: k.cfg.Keys, Recovery: k.cfg.Recovery, Checkpoint: st.MembershipCheckpoint,
 		WitnessKey: k.cfg.WitnessKey, FirstOpen: true}); err != nil {
 		return nil
 	}

@@ -57,16 +57,17 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 	if !found {
 		return vault.Record{}, vault.Head{}, vault.ErrMissing
 	}
+	// Before the role: a folder they left, or a deleted one, is missing for everybody.
+	due, err := peopleMember(ctx, q, org, id, user)
+	if err != nil {
+		return vault.Record{}, vault.Head{}, err
+	}
 	ceiling, err := vaultCeiling(ctx, q, org, id, user)
 	if err != nil {
 		return vault.Record{}, vault.Head{}, err
 	}
 	if min(roleRank[member.Role], ceiling) < need {
 		return vault.Record{}, vault.Head{}, vault.ErrDenied
-	}
-	due, err := peopleMember(ctx, q, org, id, user)
-	if err != nil {
-		return vault.Record{}, vault.Head{}, err
 	}
 	if need >= roleRank[vault.Editor] {
 		if err := vaultWritable(ctx, q, org, id); err != nil {
@@ -437,14 +438,19 @@ VALUES(?,?,?,?,?,?,?,?)`, r.Org, r.Vault, r.File, r.Number, blob.Blob, blob.Dige
 
 // vaultWorkspace is the workspace whose quota a vault is charged to: its founder's My files
 // until the workspace itself becomes a vault (S2). A vault created before schema 37 is charged
-// on its first write.
+// on its first write. A people folder has none ("", and NULL in its row): its org's pool pays for it,
+// and no member's My files counts it.
 func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, error) {
 	var ws sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT workspace FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&ws); err != nil {
+	var kind vault.Kind
+	if err := tx.QueryRowContext(ctx, `SELECT workspace,kind FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&ws, &kind); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", vault.ErrMissing
 		}
 		return "", err
+	}
+	if kind == vault.People {
+		return "", nil
 	}
 	if ws.String != "" {
 		var n int
@@ -520,6 +526,16 @@ func (s *Store) lockVaultQuota(ctx context.Context, tx *sql.Tx, org, id string) 
 	return lockWorkspaceQuota(ctx, tx, ws)
 }
 
+// lockVault has no save run beside the rest of tx. In a save's order: the quota lock, then the vault's
+// row. A vault that nobody can be charged for has no quota to lock.
+func (s *Store) lockVault(ctx context.Context, tx *sql.Tx, org, id string) error {
+	if err := s.lockVaultQuota(ctx, tx, org, id); err != nil && !errors.Is(err, ErrQuota) {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET hash=hash WHERE org_id=? AND id=?`, org, id)
+	return err
+}
+
 // vaultFits charges extra ciphertext bytes to the vault's workspace quota (single-tenant) or
 // its org's storage pool (multi-tenant), exactly as an ordinary file version.
 func (s *Store) vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra int64, readCommitted, commit bool) error {
@@ -589,6 +605,9 @@ func (s *Store) BindVaultEditor(ctx context.Context, user string, b vault.Bindin
 		}
 		signer, err := vaultDocumentSigner(ctx, tx, user, b.Document, cp, witness, clock)
 		if err != nil {
+			return err
+		}
+		if err := vaultFeedOpen(ctx, tx, b.Org, b.Vault); err != nil {
 			return err
 		}
 		if err := b.Verify(signer); err != nil {

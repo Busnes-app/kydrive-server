@@ -150,11 +150,13 @@ func (s Secrets) Identity() (*vaultclient.Identity, error) {
 type Config struct {
 	Org string `json:"org"`
 	// User is the account; Device names this device in the record entries it writes.
-	User     string                           `json:"user"`
-	Device   string                           `json:"device"`
-	Identity Secrets                          `json:"identity"`
-	Invite   vaultclient.Invitation           `json:"invite"`
-	Keys     map[string]vaultclient.MemberKey `json:"keys"`
+	User     string  `json:"user"`
+	Device   string  `json:"device"`
+	Identity Secrets `json:"identity"`
+	// Kind is what the device opens the vault as (HistoryInput.Kind), whatever a server serves.
+	Kind   vaultclient.Kind                 `json:"kind"`
+	Invite vaultclient.Invitation           `json:"invite"`
+	Keys   map[string]vaultclient.MemberKey `json:"keys"`
 	// Recovery are members' public recovery chains (HistoryInput.Recovery).
 	Recovery map[string][]vaultclient.RecoveryRecord `json:"recovery,omitempty"`
 	// WitnessKey is the feed witness's public key, base64 (as HistoryInput.WitnessKey).

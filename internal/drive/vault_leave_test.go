@@ -199,7 +199,7 @@ func (p *vaultPeople) open(user, id string, me *vaultclient.Identity, founder va
 	if err != nil {
 		return nil, err
 	}
-	in := vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: founder}, Records: history.Records,
+	in := vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: founder}, Records: history.Records,
 		Keys: map[string]vaultclient.MemberKey{}, Recovery: map[string][]vaultclient.RecoveryRecord{},
 		WitnessKey: base64.StdEncoding.EncodeToString(p.witness.Public().Bytes()),
 		Checkpoint: recoveryMust(vault.SignCheckpoint(p.witness, history.Head, time.Now(), 0))}

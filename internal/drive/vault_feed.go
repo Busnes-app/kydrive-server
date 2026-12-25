@@ -187,9 +187,10 @@ func vaultFeedHead(ctx context.Context, q queryer, org, id string) (vault.Head, 
 	return head, trueEpoch, log, nil
 }
 
-// vaultFeedOpen refuses a feed write while the restore reset's fence holds. appendVaultFeed is
+// vaultFeedOpen refuses a write while the restore reset's fence holds. For the files appendVaultFeed is
 // the choke point; the upload preflight and ApplyVaultOp also call it first, so no work is
-// done for a write that would be refused.
+// done for a write that would be refused. What writes past the feed asks here itself: an editor's
+// binding and session, a turn in the line, a people folder's name.
 func vaultFeedOpen(ctx context.Context, q queryer, org, id string) error {
 	var fenced int64
 	if err := q.QueryRowContext(ctx, `SELECT feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&fenced); err != nil {
@@ -431,6 +432,10 @@ func (s *Store) RestartVaultFeed(ctx context.Context, user string, r vault.FeedR
 // the manager's device checks (vaultclient FeedCheck.NextUnknown) before confirming.
 func (s *Store) ConfirmVaultFeed(ctx context.Context, user, id, members string, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		// A write, though a reader makes it: not for a sign-in that only exports.
+		if _, err := vaultPrincipal(ctx, tx, user); err != nil {
+			return err
+		}
 		record, list, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		if err != nil {
 			return err

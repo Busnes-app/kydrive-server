@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { FakeVault, installLocks, seal } from './fake.test-support';
-import { FOLDER_LIMIT, KEY_CHANGE, KeyChange, Unconfirmed, fingerprint, lockVaultSession, otherKey, resetVaultSession, vaultSession } from './client';
+import { FOLDER_LIMIT, KEY_CHANGE, KeyChange, UNMANAGED, Unconfirmed, VaultChanged, fingerprint, lockVaultSession, otherKey, resetVaultSession, vaultSession } from './client';
 import type { Kept, VaultSession } from './client';
 import { toBase64 } from './bridge';
 import type { SharedFolders } from '../pages/Drive';
@@ -44,10 +44,17 @@ async function ready(): Promise<VaultSession> {
   s.recoverySaved();
   return s;
 }
-const opened = async (s: VaultSession, id = T) => { await s.open(id); await s.loadTree(); return s; };
+const opened = async (s: VaultSession, id = T) => { s.expectVault(id, id, 'people'); await s.open(id); await s.loadTree(); return s; };
 const posts = (part: string, method = 'POST') => fake.requests.filter(r => r.method === method && r.url.includes(part));
 const bodyOf = (r: { body: Uint8Array }) => JSON.parse(new TextDecoder().decode(r.body));
 const who = (id = T) => fake.inFolder(id).map(m => `${m.user}:${m.role}`).sort();
+const notes = () => Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-upload:')).length;
+// answering gives some requests another answer than the server's; it returns how often it did.
+function answering(which: (url: string, method: string) => boolean, answer: () => Response | Promise<Response>) {
+  const inner = fetch, seen = { n: 0 };
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => { if (!which(String(input), init?.method ?? 'GET')) return inner(input, init); seen.n++; return answer(); });
+  return seen;
+}
 const invite = (user: string, name: string, role = 'editor') => ({ user, name, fingerprint: fp[user], role });
 
 describe('people folders: the client', () => {
@@ -65,6 +72,7 @@ describe('people folders: the client', () => {
     // It remembers the key it was made with, even if the page closes before it ever opens.
     const next = await s.createPeopleFolder('Next', {});
     fake.records.set(next, [{ vault: next, sequence: 1, signer: 'ben', state: { members: [member('ben', 'manager'), member('u1')] } }]);
+    s.expectVault(next, next, 'people');
     await expect(s.open(next)).rejects.toThrow('no longer starts from the key this browser saw first');
     fake.records.delete(next); fake.folders.delete(next);
     // A refusal made nothing, so the next try is a new folder.
@@ -90,14 +98,45 @@ describe('people folders: the client', () => {
     expect((await s.peopleFolders())[0].name).toBe('Budget');
     fake.folders.get(T)!.name = fake.sealName('Budget 2028', 'ben');
     expect((await s.peopleFolders())[0].name).toBeNull();
-    // Signed out meanwhile: that says nothing about the name.
-    const [again] = await s.peopleFolders();
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/api/vaults/') ? Response.json({ error: 'Sign in' }, { status: 401 }) : fake.fetch(input, init));
-    await expect(s.folderName({ ...again, id: 'c1111111-1111-4111-8111-111111111111' })).rejects.toThrow();
+  });
+
+  it('keeps no name that a passing error left unread, and none that does not verify', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+    const s = await ready(), [f] = await s.peopleFolders(), name = async () => (await s.peopleFolders())[0].name;
+    // Signed out meanwhile, or a server that is away: neither says anything about the name.
+    answering(url => url.includes(`/vaults/${T}/records`), () => Response.json({ error: 'Sign in' }, { status: 401 }));
+    await expect(s.folderName(f)).rejects.toThrow('Sign in');
+    expect(await name()).toBeNull();
     vi.stubGlobal('fetch', fake.fetch);
-    // No name to trust: the folder is shown without one.
-    fake.records.set(T, []);
-    expect(await s.folderName((await s.peopleFolders())[0] ?? f)).toBe('');
+    answering(url => url.includes('/api/vault-keys/ben'), () => Response.json({ error: 'busy' }, { status: 503 }));
+    expect([await s.folderName(f), await name()]).toEqual(['', null]);
+    vi.stubGlobal('fetch', fake.fetch);
+    expect([await s.folderName(f), await name()]).toEqual(['Budget', 'Budget']);
+    // The next person here reads their own.
+    s.lock();
+    expect((s as unknown as { names: Map<string, unknown> }).names.size).toBe(0);
+  });
+
+  it('shows a folder without a name when its name does not verify under a valid history', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+    const s = await ready(), [f] = await s.peopleFolders(), real = fake.bridge.call.bind(fake.bridge), asked: unknown[] = [];
+    vi.spyOn(fake.bridge, 'call').mockImplementation(<X,>(action: string, input?: unknown): X => {
+      if (action !== 'folderName') return real<X>(action, input);
+      real(action, input); // the history is fine
+      asked.push(input);
+      throw new Error('The folder name did not verify');
+    });
+    expect(await s.folderName(f)).toBe('');
+    expect(asked).toMatchObject([{ Kind: 'people' }]);
+    expect((await s.peopleFolders())[0].name).toBe(''); // that is known, and not read again
+  });
+
+  it('reads a name with the key it holds of somebody whose key the server lost', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+    const s = await ready(), held = (s as unknown as { held: { get: () => Promise<unknown> } }).held, [f] = await s.peopleFolders();
+    fake.keys.delete('ben');
+    vi.spyOn(held, 'get').mockResolvedValue({ records: [], keys: { ben: keyOf('ben') }, recovery: {} });
+    expect(await s.folderName(f)).toBe('Budget');
   });
 
   it('lets in exactly the key that was shown, and nobody for whom it has seen another key', async () => {
@@ -178,8 +217,12 @@ describe('people folders: the client', () => {
     fake.addFolder(T, 'Budget', [member('u1', 'manager')]);
     const s = await opened(await ready());
     fake.restored.add(T);
+    fake.requests.length = 0;
     await s.letIn(invite('ben', 'Ben'));
     expect(fake.replays.length).toBe(1);
+    // Before it decided what to sign, not after.
+    const at = (part: string) => fake.requests.map(r => r.url.includes(part)).lastIndexOf(true);
+    expect(at('/replay')).toBeLessThan(at('/vault-keys/ben'));
     expect(who()).toEqual(['ben:editor', 'u1:manager']);
   });
 
@@ -209,6 +252,49 @@ describe('people folders: the client', () => {
     });
     await expect(s.removePerson('ben')).rejects.toThrow(Unconfirmed);
     expect(who()).toEqual(['u1:manager']);
+  });
+
+  it('only takes people out after a restore, until somebody has said who is in the folder', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben'), member('cleo')]);
+    fake.feedFenced.add(T);
+    const s = await opened(await ready()), first = 'This folder was restored from a backup. Check first who is in it.', before = fake.requests.length;
+    fake.keys.set('dora', keyOf('dora'));
+    await expect(s.letIn(invite('dora', 'Dora'))).rejects.toThrow(first);
+    await expect(s.setFolderRole(member('ben'), 'manager')).rejects.toThrow(first);
+    await expect(s.renamePeopleFolder('Other')).rejects.toThrow(first);
+    expect(fake.requests.slice(before).filter(r => r.method !== 'GET' && !r.url.includes('witness'))).toEqual([]);
+    expect(await s.removePerson('ben')).toBe(true);
+    expect(who()).toEqual(['cleo:editor', 'u1:manager']);
+    await s.confirmPeople(s.unconfirmed());
+    await s.setFolderRole(member('cleo'), 'manager');
+    expect(who()).toEqual(['cleo:manager', 'u1:manager']);
+    // What was said of this folder says nothing about the next one.
+    fake.feedFenced.add(T); await s.loadTree();
+    const next = await s.createPeopleFolder('Next', {});
+    s.expectVault(next, next, 'people');
+    await s.open(next);
+    expect(s.unconfirmed()).toBe('');
+  });
+
+  it('lists who signed records say is in the folder, with what the server adds to it', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben'), member('cleo')]);
+    const s = await opened(await ready());
+    answering(url => url.endsWith(`/${T}/members`), () => Response.json({ members: [{ user_id: 'ben', name: 'Ben', address: 'ben@acme.example', role: 'manager', state: 'active' }, { user_id: 'mallory', name: 'Mallory', address: '', role: 'manager', state: 'active' }] }));
+    expect((await s.folderMembers()).map(m => [m.user_id, m.name, m.role])).toEqual([['u1', '', 'manager'], ['ben', 'Ben', 'editor'], ['cleo', '', 'editor']]);
+  });
+
+  it('takes out who is gone, says exactly whom, and never this account', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben'), member('cleo'), member('dora')]);
+    fake.keys.set('dora', keyOf('dora'));
+    const s = await opened(await ready());
+    fake.folders.get(T)!.left.push('ben', 'cleo', 'dora');
+    const list = () => Response.json({ members: ['u1', 'ben', 'cleo', 'dora'].map(user_id => ({ user_id, name: user_id === 'dora' ? '' : user_id, address: '', role: 'editor', state: user_id === 'dora' ? 'gone' : 'left' })) });
+    answering(url => url.endsWith(`/${T}/members`), list);
+    // Somebody else was faster with Ben.
+    fake.meanwhile = () => fake.sign(T, 'cleo', [member('u1', 'manager'), member('cleo'), member('dora')]);
+    expect((await s.removeGone()).map(m => m.user_id)).toEqual(['cleo', 'dora']);
+    expect(who()).toEqual(['u1:manager']);
+    expect([s.takeRemoved().map(m => m.name), s.takeRemoved()]).toEqual([['cleo', ''], []]);
   });
 
   it('takes out everyone who is gone before it writes, and seals the file again', async () => {
@@ -292,6 +378,32 @@ describe('people folders: the client', () => {
     await up;
     expect(s.list('').map(i => i.name)).toEqual(['two.txt']);
   });
+
+  // left: the person is not on the folder's page any more, where turn refuses.
+  for (const [how, end, said] of [
+    ['the person left the folder', () => { away = true; }, VaultChanged],
+    ['nobody can make a key any more', () => { fake.gone = ['ben']; }, UNMANAGED],
+    ['the folder is gone', () => { fake.folders.delete(T); answering(url => url.includes(`/vaults/${T}/`), () => Response.json({ error: 'Not found' }, { status: 404 })); }, 'does not open for you'],
+    ['the list of folders fails', () => { answering(url => url.endsWith('/people-folders'), () => Response.json({ error: 'No' }, { status: 403 })); }, 'No'],
+  ] as [string, () => void, never][]) it(`stops waiting for a key, and leaves no note, when ${how}`, async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1'), member('cleo')]);
+    const s = await opened(await ready());
+    fake.folders.get(T)!.left.push('cleo');
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    away = false;
+    let error: unknown = null;
+    const up = s.upload(T, '', new File(['two'], 'two.txt'), 'two.txt', () => {}, undefined, undefined, async work => { if (away) throw new VaultChanged(); await work(); }).catch(e => { error = e; });
+    const on = async (n: number) => { for (let i = 0; i < n && !error; i++) { await vi.advanceTimersByTimeAsync(5_000); await new Promise(r => setImmediate(r)); } };
+    await on(10);
+    expect(error).toBeNull();
+    end();
+    await on(10);
+    expect(error).not.toBeNull();
+    await up;
+    expect(() => { throw error; }).toThrow(said);
+    expect([notes(), posts('/complete').length]).toEqual([0, 0]);
+  });
+  let away = false;
 
   it('names a file whose upload a closed page left unfinished, but not one that another page sends', async () => {
     fake.addFolder(T, 'Budget', [member('u1', 'manager')]);
@@ -378,6 +490,7 @@ describe('people folders: the client', () => {
     await s.letIn(invite('ben', 'Ben'));
     expect(s.invited().map(i => i.user)).toEqual(['cleo']);
     await lockVaultSession();
+    s.invite([invite('cleo', 'Cleo')], T); // what still ran keeps nothing either
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-invited:'))).toEqual([]);
   });
 });
@@ -400,8 +513,9 @@ const button = (name: string | RegExp) => screen.findByRole('button', { name });
 const click = async (name: string | RegExp) => fireEvent.click(await button(name));
 const chooseMenu = async (item: string) => { await click('Folder'); fireEvent.click(await screen.findByRole('menuitem', { name: item })); };
 
+let current: VaultSession;
 async function page(folder?: string) {
-  const s = await ready(), mine = await s.createWorkspaceVault('mine');
+  const s = current = await ready(), mine = await s.createWorkspaceVault('mine');
   s.close();
   fake.workspaces = [{ id: 'mine', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 30, keep_versions: 0, editors_share: false, items: 0, vault: mine }];
   render(<Page />);
@@ -442,6 +556,50 @@ describe('people folders: the pages', () => {
     // A shared folder is no workspace: neither its page nor any request treats it as one.
     expect(document.querySelector('.drive-page')?.textContent).not.toMatch(/workspace/i);
     expect(fake.requests.filter(r => /workspace/.test(r.url) && r.url.includes(id))).toEqual([]);
+  });
+
+  it('gives nobody a place with another key than the one ticked, and takes the tick away', async () => {
+    await page();
+    await click('New shared folder');
+    const box = within(await screen.findByRole('dialog', { name: 'New shared folder' }));
+    fireEvent.change(box.getByLabelText('Folder name'), { target: { value: 'Budget' } });
+    fireEvent.click(await box.findByRole('checkbox', { name: 'Add Ben' }));
+    fireEvent.click(box.getByRole('checkbox', { name: 'Add Cleo' }));
+    fireEvent.click(box.getByRole('checkbox', { name: 'Ben can also manage people' }));
+    // Another key by the time somebody looks for them again.
+    fake.keys.set('ben', keyOf('mallory'));
+    const find = box.getByLabelText('Find a person');
+    fireEvent.change(find, { target: { value: 'be' } });
+    expect(await box.findByText('The key of Ben is not the one you ticked any more, so the tick is gone. Compare the new key before you tick again.')).toBeTruthy();
+    const add = await box.findByRole('checkbox', { name: 'Add Ben' }) as HTMLInputElement;
+    expect([add.checked, box.queryByRole('checkbox', { name: 'Ben can also manage people' })]).toEqual([false, null]);
+    fireEvent.click(box.getByRole('button', { name: 'Create' }));
+    await screen.findByRole('heading', { name: 'Budget', level: 1 });
+    expect(who([...fake.folders.keys()][0])).toEqual(['cleo:manager', 'u1:manager']);
+  });
+
+  it('makes no folder when Enter is pressed in the search', async () => {
+    await page();
+    await click('New shared folder');
+    const box = within(await screen.findByRole('dialog', { name: 'New shared folder' }));
+    fireEvent.change(box.getByLabelText('Folder name'), { target: { value: 'Budget' } });
+    // The browser sends the form unless the key's default is prevented.
+    expect(fireEvent.keyDown(box.getByLabelText('Find a person'), { key: 'Enter' })).toBe(false);
+    expect(fireEvent.keyDown(box.getByLabelText('Folder name'), { key: 'Enter' })).toBe(true);
+  });
+
+  it('still names who was chosen when the new folder did not open', async () => {
+    await page();
+    await click('New shared folder');
+    const box = within(await screen.findByRole('dialog', { name: 'New shared folder' }));
+    fireEvent.change(box.getByLabelText('Folder name'), { target: { value: 'Budget' } });
+    fireEvent.click(await box.findByRole('checkbox', { name: 'Add Ben' }));
+    const inner = fake.fetch;
+    let failed = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => { if (!failed && /vaults\/.*\/records/.test(String(input))) { failed = true; throw new TypeError('network'); } return inner(input, init); });
+    fireEvent.click(box.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText('Not in this folder yet: Ben.')).toBeTruthy();
+    expect([failed, who([...fake.folders.keys()][0])]).toEqual([true, ['u1:manager']]);
   });
 
   it('makes no folder while files are being uploaded', async () => {
@@ -535,6 +693,108 @@ describe('people folders: the pages', () => {
   });
   const confirmRemoval = async () => { const all = await screen.findAllByRole('button', { name: 'Remove' }); fireEvent.click(all[all.length - 1]); };
 
+  it('shows who is on the signed list, whatever the server leaves out or adds', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager'), member('cleo')]);
+    const inner = fake.fetch;
+    // Cleo is left out, Ben is called a reader, and somebody is made up.
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith(`/${T}/members`)
+      ? Response.json({ members: [{ user_id: 'u1', name: 'Ann', address: '', role: 'manager', state: 'active' }, { user_id: 'ben', name: 'Ben', address: 'ben@acme.example', role: 'reader', state: 'active' }, { user_id: 'mallory', name: 'Mallory', address: '', role: 'editor', state: 'active' }] }) : inner(input, init));
+    await page('Budget');
+    expect(screen.getByText('End-to-end encrypted files, shared with 2 people')).toBeTruthy();
+    await click('People');
+    const list = within(await screen.findByRole('list', { name: 'People in this folder' }));
+    expect(list.getAllByRole('listitem').map(li => li.querySelector('.item-title')!.textContent)).toEqual(['Ann (you)', 'Ben', 'Somebody without a name']);
+    expect(list.getByText('Not verified, can manage people')).toBeTruthy();
+    // Nobody who is in it already is offered again, even if the server doesn't say so.
+    expect(await screen.findByText('Dora needs to open Drive once first')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Add Cleo' })).toBeNull();
+    fireEvent.click(await button('Remove Somebody without a name from folder'));
+    await confirmRemoval();
+    await waitFor(() => expect(who()).toEqual(['ben:manager', 'u1:manager']));
+  });
+
+  it('goes on with the people after a change that is saved but not confirmed', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager'), member('cleo')]);
+    await page('Budget');
+    await click('People');
+    let stored = false;
+    const inner = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (stored && String(input).includes('/vault-witness/')) throw new TypeError('network');
+      const r = await inner(input, init);
+      if (String(input).endsWith('/records') && init?.method === 'POST') stored = true;
+      return r;
+    });
+    fireEvent.click(await button('Remove Cleo from folder'));
+    await confirmRemoval();
+    expect(await screen.findByText('This change is saved but not confirmed yet. Refresh to check it again.')).toBeTruthy();
+    vi.stubGlobal('fetch', inner);
+    fireEvent.click(await button('Stop Ben managing people'));
+    await waitFor(() => expect(who()).toEqual(['ben:editor', 'u1:manager']));
+    await waitFor(() => expect(screen.queryByText(/saved but not confirmed/)).toBeNull());
+  });
+
+  it('tries a removal once by itself, and again only on Refresh', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager'), member('cleo')]);
+    fake.folders.get(T)!.left.push('cleo');
+    let refused = 0, fails = true;
+    const inner = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (fails && init?.method === 'POST' && String(input).endsWith(`/${T}/records`)) { refused++; return Response.json({ error: 'Not now' }, { status: 403 }); }
+      return inner(input, init);
+    });
+    await page('Budget');
+    expect(await screen.findByText('Not now')).toBeTruthy();
+    expect(await screen.findByText('Cleo is gone. Changes wait for a new key. Refresh to try again.')).toBeTruthy();
+    await new Promise(r => setTimeout(r, 200));
+    expect(refused).toBe(1);
+    expect(screen.queryByText(/^Removed:/)).toBeNull();
+    fails = false;
+    await click('Refresh');
+    expect(await screen.findByText(/^Removed: Cleo\./)).toBeTruthy();
+    expect(who()).toEqual(['ben:manager', 'u1:manager']);
+  });
+
+  it('never takes its own account out, and holds nothing back because the server calls it gone', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager')]);
+    const inner = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith(`/${T}/members`)
+      ? Response.json({ members: [{ user_id: 'u1', name: '', address: '', role: 'manager', state: 'gone' }, { user_id: 'ben', name: 'Ben', address: '', role: 'manager', state: 'active' }] }) : inner(input, init));
+    await page('Budget');
+    expect(screen.getAllByRole('button', { name: 'Upload files' }).length).toBeGreaterThan(0);
+    expect([posts(`/${T}/records`), who()]).toEqual([[], ['ben:manager', 'u1:manager']]);
+  });
+
+  it('names whom an upload took out, and counts those without a name', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager'), member('cleo'), member('dora')]);
+    fake.keys.set('dora', keyOf('dora'));
+    await page('Budget');
+    const inner = fake.fetch;
+    let once = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!once && init?.method === 'PUT' && String(input).startsWith('/api/vault-uploads/')) { once = true; fake.folders.get(T)!.left.push('cleo'); fake.gone = ['dora']; }
+      return inner(input, init);
+    });
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['x'], 'a.txt')] } });
+    expect(await screen.findByText('1 file uploaded')).toBeTruthy();
+    expect(screen.getByText('Removed: Cleo and one person whose account was deleted. What is added from now on can’t be read by them.')).toBeTruthy();
+    expect(who()).toEqual(['ben:manager', 'u1:manager']);
+  });
+
+  it('ends an upload that waits for a key when the person leaves the folder', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1'), member('cleo')]);
+    await page('Budget');
+    fake.folders.get(T)!.left.push('cleo');
+    vi.useFakeTimers({ toFake: ['setTimeout'], shouldAdvanceTime: true });
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['x'], 'a.txt')] } });
+    expect(await screen.findByText(KEY_CHANGE)).toBeTruthy();
+    expect(vaultSaving()).toBe(true);
+    cleanup(); // to another page of the app
+    for (let i = 0; i < 10 && vaultSaving(); i++) { await vi.advanceTimersByTimeAsync(5_000); await new Promise(r => setImmediate(r)); }
+    expect([vaultSaving(), notes()]).toEqual([false, 0]);
+  });
+  const vaultSaving = () => current.isSaving();
+
   it('makes the new key by itself when a manager opens the folder', async () => {
     fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager'), member('cleo')]);
     fake.folders.get(T)!.left.push('cleo');
@@ -627,8 +887,16 @@ describe('people folders: the pages', () => {
     fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager')]);
     await page('Budget');
     await chooseMenu('Rename folder');
-    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'Budget 2028' } });
-    await click('Rename');
+    const box = within(await screen.findByRole('dialog', { name: 'Rename Budget' })), name = box.getByLabelText('Name') as HTMLInputElement;
+    expect(name.maxLength).toBe(255);
+    fireEvent.change(name, { target: { value: 'Budget 2028' } });
+    // What is wrong shows where the person looks, and the name stays to be tried again.
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/name') ? Response.json({ error: 'Too many requests' }, { status: 429 }) : fake.fetch(input, init));
+    fireEvent.click(box.getByRole('button', { name: 'Rename' }));
+    expect(await box.findByText('Too many requests')).toBeTruthy();
+    expect(screen.getAllByText('Too many requests').length).toBe(1);
+    vi.stubGlobal('fetch', fake.fetch);
+    fireEvent.click(box.getByRole('button', { name: 'Rename' }));
     expect(await screen.findByRole('heading', { name: 'Budget 2028', level: 1 })).toBeTruthy();
     expect(fake.folders.get(T)!.name).toMatchObject({ sealed: seal('Budget 2028') });
   });
@@ -667,6 +935,17 @@ describe('people folders: the pages', () => {
     expect(box.getByText('People who left or were removed since then may be in it again. Check who is in it. Until then nobody can add or change files.')).toBeTruthy();
     expect(box.getAllByRole('listitem').map(li => li.querySelector('.item-title')!.textContent)).toEqual(['Ann (you)', 'Ben', 'Cleo']);
     expect(box.getByText(`cleo@acme.example · key ${fp.cleo.toUpperCase().slice(0, 4)} ${fp.cleo.toUpperCase().slice(4, 8)}`)).toBeTruthy();
+    expect(box.getAllByRole('listitem').map(li => li.querySelector('.item-meta:not(:first-of-type)') && li.textContent)).toEqual([
+      expect.stringContaining('Can manage people'), expect.stringContaining('Can manage people'), expect.stringContaining('Can add and change files')]);
+    // Nothing but taking people out, before somebody said who is in it.
+    await click('People');
+    const people = within(await screen.findByRole('dialog', { name: 'People in Budget' }));
+    expect(people.getByText('This folder was restored from a backup. Until you have confirmed who is in it, you can only remove people.')).toBeTruthy();
+    expect([people.queryByLabelText('Find a person'), people.queryByRole('button', { name: 'Let Cleo manage people' }), people.queryByRole('button', { name: 'Stop Ben managing people' }), !!people.queryByRole('button', { name: 'Remove Cleo from folder' })]).toEqual([null, null, null, true]);
+    fireEvent.click(people.getByRole('button', { name: 'Done' }));
+    await click('Folder');
+    expect((await screen.findByRole('menuitem', { name: 'Rename folder' })).getAttribute('aria-disabled')).toBe('true');
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
     const change = () => [screen.queryAllByRole('button', { name: 'Upload files' }), screen.queryAllByRole('button', { name: 'New' })].map(b => b.length > 0);
     expect(change()).toEqual([false, false]);
     fireEvent.click(box.getByRole('button', { name: 'Remove Cleo from folder' }));
@@ -701,6 +980,8 @@ describe('people folders: the pages', () => {
     go();
     await waitFor(() => expect(right().disabled).toBe(false));
     expect(who()).toEqual(['ben:manager', 'u1:manager']);
+    expect(await screen.findByText(/^Removed: Cleo\./)).toBeTruthy();
+    expect(document.body.textContent).not.toContain('Changes go on');
     expect(fake.feedFenced.has(T)).toBe(true); // still the manager's word
   });
 
@@ -773,12 +1054,55 @@ describe('people folders: the pages', () => {
     const s = await page('Budget');
     expect(await nav().findByRole('button', { name: 'Salaries' })).toBeTruthy();
     const inner = fake.fetch;
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('/api/vault') || String(input).startsWith('/api/drive/people') ? Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }) : inner(input, init));
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('/api/vault') || String(input).startsWith('/api/drive/people-folders') ? Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }) : inner(input, init));
     s.useKeyring({} as never); // only a hosted server wipes
     await click(by);
     if (by === 'People') await click('Stop Ben managing people');
     await waitFor(() => expect(document.body.textContent).not.toMatch(/Budget|Salaries/));
     expect(await screen.findByText(/This browser was removed from your account/)).toBeTruthy();
+  });
+
+  const wipe = (s: VaultSession) => {
+    const inner = fake.fetch;
+    s.useKeyring({} as never); // only a hosted server wipes
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('/api/vault') || String(input).startsWith('/api/drive/people-folders') ? Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }) : inner(input, init));
+  };
+  const nothingLeft = () => waitFor(() => expect(document.body.textContent).not.toMatch(/Budget|Salaries|Ben|Cleo|Older/));
+  const REMOVED = /This browser was removed from your account/;
+  for (const [by, go] of [
+    ['a search for people', async () => { await click('New shared folder'); await screen.findByRole('checkbox', { name: 'Add Ben' }); wipe(current); fireEvent.change(screen.getByLabelText('Find a person'), { target: { value: 'cleo' } }); }],
+    ['making a folder', async () => { await click('New shared folder'); fireEvent.click(await screen.findByRole('checkbox', { name: 'Add Ben' })); fireEvent.change(screen.getByLabelText('Folder name'), { target: { value: 'Older' } }); wipe(current); await click('Create'); }],
+    ['the list of folders', async () => { await chooseMenu('Leave folder'); const all = await screen.findAllByRole('button', { name: 'Leave folder' }); fireEvent.click(all[all.length - 1]); await screen.findByText(/You left “Budget”/); wipe(current); fireEvent.click(await nav().findByRole('button', { name: 'Salaries' })); }],
+  ] as [string, () => Promise<void>][]) it(`takes every name off the screen when this device was wiped, noticed by ${by}`, async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager')]);
+    fake.addFolder('b1111111-1111-4111-8111-111111111111', 'Salaries', [member('u1', 'manager')]);
+    await page('Budget');
+    await nav().findByRole('button', { name: 'Salaries' });
+    await go();
+    await nothingLeft();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect((await screen.findAllByText(REMOVED)).length).toBe(1);
+  });
+
+  it('takes every name off the screen when this device was wiped, noticed by a deleted folder', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager')]);
+    fake.addFolder('b1111111-1111-4111-8111-111111111111', 'Salaries', [member('u1', 'manager')]);
+    fake.folders.get(T)!.deleted = true;
+    const s = await ready();
+    current = s;
+    const mine = await s.createWorkspaceVault('mine');
+    s.close();
+    fake.workspaces = [{ id: 'mine', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 30, keep_versions: 0, editors_share: false, items: 0, vault: mine }];
+    render(<Page />);
+    await screen.findByText('No files here yet');
+    // This browser holds no history of it, and the server gives none of a deleted folder.
+    fireEvent.click(await nav().findByRole('button', { name: 'Shared folder (deleted)' }));
+    await nav().findByRole('button', { name: 'Salaries' });
+    await screen.findByText('This folder was deleted');
+    wipe(s);
+    await click('Restore folder');
+    await nothingLeft();
+    expect((await screen.findAllByText(REMOVED)).length).toBe(1);
   });
 
   it('asks for a file again that a closed page did not finish', async () => {

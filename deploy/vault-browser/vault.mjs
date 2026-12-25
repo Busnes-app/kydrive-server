@@ -169,7 +169,7 @@ async function start() {
     } while (after < page.head.sequence);
     const members = new Set(records.flatMap(record => record.state.members.map(member => member.user)));
     const keys = Object.fromEntries(await Promise.all([...members].map(async id => [id, await keyFor(id)])));
-    const input = { Invite: invite, Records: records, Keys: keys, WitnessKey: config.witnessKey };
+    const input = { Kind: 'workspace', Invite: invite, Records: records, Keys: keys, WitnessKey: config.witnessKey };
     const head = wasm('verifyHistory', { ...input, ...headPin(invite.vault) });
     if (head.log !== page.head.log || head.hash !== page.head.hash || head.sequence !== page.head.sequence) {
       throw new Error('The returned vault head does not match the verified records');
