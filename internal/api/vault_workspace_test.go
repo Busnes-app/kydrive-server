@@ -433,6 +433,54 @@ func TestVaultWorkspaceMembers(t *testing.T) {
 	w.call(third, "GET", "/api/vaults/"+id+"/workspace-members", nil, 404) // not a vault member
 }
 
+// TestErasedMemberComesOutFirst: from the moment an account's erasure is recorded, its member is named in
+// gone, no new vault key is taken that is wrapped for them, and their recovery copy is deleted.
+func TestErasedMemberComesOutFirst(t *testing.T) {
+	t.Parallel()
+	w := newWorkspaceVault(t, "manager", "editor")
+	id := w.head.Vault
+	w.bind(w.mgrA, id, w.ws, 204)
+	gone := func() []string {
+		t.Helper()
+		var got struct{ Gone []string }
+		if err := json.Unmarshal(w.call(w.mgrA, "GET", "/api/vaults/"+id+"/workspace-members", nil, 200).Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Gone
+	}
+	if g := gone(); g == nil || len(g) != 0 {
+		t.Fatalf("gone before: %v", g)
+	}
+	db := testdbOpen(w.uploadVault)
+	for _, q := range []string{
+		`UPDATE users SET sso_provider='kysignon',sso_subject='sub-zed' WHERE id='usr_upzed'`,
+		`INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,recovery_copy,keyring_envelope) SELECT org_id,id,1,'{}','copy','envelope' FROM users WHERE id IN ('usr_upzed','usr_upmgr')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.st.Users().EraseDirectoryUser(t.Context(), "sub-zed", w.org, 1); err != nil {
+		t.Fatal(err)
+	}
+	if g := gone(); !slices.Equal(g, []string{"usr_upzed"}) {
+		t.Fatalf("gone: %v", g)
+	}
+	if n := w.count(`SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='usr_upzed' AND recovery_copy IS NULL AND keyring_envelope=''`); n != 1 {
+		t.Fatal("the erased account's recovery copy is still here")
+	}
+	if n := w.count(`SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='usr_upmgr' AND recovery_copy IS NOT NULL AND keyring_envelope<>''`); n != 1 {
+		t.Fatal("somebody else's recovery copy went")
+	}
+	rotate, _ := w.reroling("usr_upzed", vault.Editor, map[string]*age.HybridIdentity{"usr_upmgr": w.mgrAge, "usr_upzed": w.edAge})
+	rotate.Change, rotate.Target = "rotate", ""
+	w.try(rotate, 409)
+	w.remove()
+	if g := gone(); len(g) != 0 {
+		t.Fatalf("gone after: %v", g)
+	}
+}
+
 // TestBoundWorkspaceRefusesPlaintext: every plaintext way into a bound workspace answers 409
 // "This workspace is end-to-end encrypted"; the vault's ciphertext still goes in.
 func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {

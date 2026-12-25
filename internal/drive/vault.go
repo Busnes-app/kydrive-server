@@ -178,6 +178,9 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 			if err := boundMembership(ctx, tx, org, record); err != nil {
 				return err
 			}
+			if err := noKeyForTheGone(ctx, tx, *before, record); err != nil {
+				return err
+			}
 		}
 		// The log must pin the signer's current key: a replaced key signs nothing, and a
 		// replaced member signs only their own rekey until a manager re-adds them.
