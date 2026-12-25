@@ -42,11 +42,14 @@ export const PHONE = { file: 500 * 1024 ** 2, zip: 250 * 1024 ** 2 };
 export class Stopped extends Error { constructor(message = '', readonly why: '' | 'signin' | 'removed' = '') { super(message); } }
 // Closed ends one workspace of it.
 class Closed extends Error {}
+// NameRefused is this browser refusing a name as such: one file's or folder's problem, not the disk's.
+class NameRefused extends Error { constructor() { super('This browser refuses its name.'); } }
 export const KEY = 'key:';
 const DISK = 'The files could not be written. The disk may be full, or this browser may no longer write to the folder.';
 const OFFLINE = 'The server could not be reached for several minutes.';
 const STORAGE = 'The server could not read its storage for several minutes.';
 const UNSENT = 'The server could not send its content.';
+const ENDED = 'Access has ended, so nothing more can be downloaded. The files saved until then are complete.';
 export const SIGNED_OUT = 'Your sign-in ended. While you can still sign in, a new download goes on where this one stopped.';
 
 // folded is a name as systems that ignore upper and lower case compare it.
@@ -54,7 +57,8 @@ const folded = (t: string) => t.normalize('NFC').toLowerCase();
 const tooLarge = (item: Item, limit: number) => `It is ${bytes(item.size ?? 0)}, and this browser can save files up to ${bytes(limit)}.`;
 
 // safeName is the one rule for names that Windows, macOS, Linux or a zip can't take: a forbidden
-// character becomes "_", a trailing dot or space too, a name Windows or the browser reserves gets
+// or invisible character (one that turns the reading direction, for example) becomes "_", a trailing dot
+// or space too, a name Windows or the browser reserves gets
 // a "_", a very long one is cut before its ending, and a name already in the folder (upper and
 // lower case count as the same) gets a number. taken holds the folder's names so far.
 export function safeName(name: string, taken: Set<string>): string {
@@ -65,8 +69,8 @@ export function safeName(name: string, taken: Set<string>): string {
     while (size(base.join('') + end) > 240) base.pop();
     return { base: base.join(''), end };
   };
-  // eslint-disable-next-line no-control-regex
-  let s = name.normalize('NFC').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_') || '_';
+  // The two joiners stay: some scripts and emoji need them.
+  let s = name.normalize('NFC').replace(/[\p{Cc}\p{Zl}\p{Zp}<>:"/\\|?*]|(?![\u200c\u200d])\p{Cf}/gu, '_') || '_';
   // What a cut leaves can end in what may not end a name, and what is added can need another cut.
   for (let was = ''; s !== was;) {
     was = s;
@@ -91,9 +95,10 @@ const OUTAGE = [5, 15, 30, 60, 60, 60, 60];
 const slow = (e: unknown) => e instanceof TypeError || e instanceof HttpError && (e.status >= 500 || e.status === 429);
 
 // final is the end of the whole download that e means, or null: this browser was removed, or the sign-in
-// ended, or its time at KyIdentity did (SignInAgain). Nothing after it can work.
+// ended, or its time at KyIdentity did (SignInAgain), or the organization's. Nothing after it can work.
 const final = (e: unknown): Stopped | null => removedDevice(e) ? new Stopped(REMOVED, 'removed')
-  : e instanceof SignInAgain || e instanceof HttpError && e.status === 401 ? new Stopped(SIGNED_OUT, 'signin') : null;
+  : e instanceof SignInAgain || e instanceof HttpError && e.status === 401 ? new Stopped(SIGNED_OUT, 'signin')
+    : e instanceof HttpError && e.status === 403 && e.code === 'org_not_active' ? new Stopped(ENDED) : null;
 
 // patient does work again until the server takes it: for OUTAGE in all, turns counts how far that
 // is. It says whether it had to wait. Any other failure of work is the caller's.
@@ -229,6 +234,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       } catch (e) {
         if (e instanceof Stopped || e instanceof ClockWrong) throw e;
         show({ bytes: from });
+        if (e instanceof NameRefused) return e.message;
         if (e instanceof VaultRefused) throw new Closed(e.message);
         if (e instanceof HttpError && e.status === 403 && e.code !== 'org_not_active') throw new Closed('You no longer have access to this workspace.');
         // Storage that is away waits like the limit of requests; content the server lost (content_missing)
@@ -250,7 +256,10 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
     }
   };
   try {
-    for (const d of p.folders) await sink.folder(d);
+    for (const d of p.folders) await sink.folder(d).catch(e => {
+      if (!(e instanceof NameRefused)) throw e;
+      report.problems.push({ path: d.join('/'), reason: e.message });
+    });
     for (const vault of new Set(p.files.map(f => f.vault))) {
       const failed: { f: Wanted; reason: string }[] = [];
       const pass = async (files: Wanted[]) => {
@@ -322,6 +331,8 @@ export function listText(r: Report, drive: string, now = new Date()): string {
 
 // disk turns a failed write of ours into the end of the download, and leaves read's errors alone.
 const disk = <T>(work: Promise<T>): Promise<T> => work.catch(() => { throw new Stopped(DISK); });
+// named is disk for what takes a name.
+const named = <T>(work: Promise<T>): Promise<T> => work.catch(e => { throw e instanceof TypeError ? new NameRefused() : new Stopped(DISK); });
 
 // intoFolder writes into a folder the person picked. A file appears only once its content passed
 // every check (close), however large it is. It never writes over a file that is not empty: one it
@@ -342,13 +353,13 @@ export function intoFolder(root: FileSystemDirectoryHandle): Sink {
     }
   };
   return {
-    folder: async path => { await disk(dir(path)); },
+    folder: async path => { await named(dir(path)); },
     async file(f, read, saved) {
-      const d = await disk(dir(f.path.slice(0, -1)));
+      const d = await named(dir(f.path.slice(0, -1)));
       const name = f.path.at(-1)!, dot = name.lastIndexOf('.'), at = dot > 0 ? dot : name.length;
       let to = name;
-      for (let n = 2; await disk(used(d, to)); n++) to = `${name.slice(0, at)} (${n})${name.slice(at)}`;
-      const out = await disk(d.getFileHandle(to, { create: true }).then(h => h.createWritable()));
+      for (let n = 2; await named(used(d, to)); n++) to = `${name.slice(0, at)} (${n})${name.slice(at)}`;
+      const out = await named(d.getFileHandle(to, { create: true }).then(h => h.createWritable()));
       try { await read(piece => disk(out.write(piece as Uint8Array<ArrayBuffer>))); } catch (e) {
         await out.abort().catch(() => {});
         await d.removeEntry(to).catch(() => {});
