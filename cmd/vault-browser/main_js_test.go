@@ -546,7 +546,7 @@ func TestPeopleFolderActions(t *testing.T) {
 	}
 	folder := func(name string) (m made, history map[string]any) {
 		must(t, "createPeopleFolder", map[string]string{"Name": name}, &m)
-		return m, map[string]any{"Invite": vaultclient.Invitation{Vault: m.Record.Vault, Owner: pin}, "Records": []vault.Record{m.Record},
+		return m, map[string]any{"Kind": vault.People, "Invite": vaultclient.Invitation{Vault: m.Record.Vault, Owner: pin}, "Records": []vault.Record{m.Record},
 			"Keys": map[string]vaultclient.MemberKey{"usr_a": key}, "FirstOpen": true, "Name": m.Name}
 	}
 	trip, history := folder("Trip")
