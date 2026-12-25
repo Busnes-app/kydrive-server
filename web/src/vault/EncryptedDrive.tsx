@@ -934,7 +934,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       {ready && canEdit && <>
         <input ref={uploadInput} type="file" multiple hidden aria-label="Choose files to upload" onChange={e => { const chosen = Array.from(e.target.files ?? []); e.target.value = ''; void upload({ dirs: [], files: chosen.map(file => ({ dirs: [], file })) }); }} />
         <input ref={againInput} type="file" hidden aria-label="Choose the file again" onChange={e => { const file = e.target.files?.[0], u = chooseFor.current; e.target.value = ''; if (!file || !u) return; forget(u); void upload({ dirs: [], files: [{ dirs: [], file }] }, folders.some(f => f.id === u.parent) ? u.parent : ''); }} />
-        <input ref={folderInput} type="file" hidden aria-label="Choose folder to upload" {...{ webkitdirectory: '' }} onChange={e => { const chosen = e.target.files; if (chosen) { const tree = fromFolderInput(chosen); e.target.value = ''; void void upload(tree); } }} />
+        <input ref={folderInput} type="file" hidden aria-label="Choose folder to upload" {...{ webkitdirectory: '' }} onChange={e => { const chosen = e.target.files; if (chosen) { const tree = fromFolderInput(chosen); e.target.value = ''; void upload(tree); } }} />
       </>}
     </header>
     {message && <div style={{ marginBottom: '1rem' }}><Alert>{say(message)}</Alert></div>}

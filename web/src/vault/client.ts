@@ -2222,7 +2222,7 @@ export class VaultSession {
       kept.sending = undefined;
       if (url) await this.endSession(url);
     };
-    return this.noted(target, kept, () => this.saved(async () => {
+    return this.saved(() => this.noted(target, kept, async () => {
       for (;;) {
         const stops = this.stops;
         try {
@@ -2286,10 +2286,9 @@ export class VaultSession {
     while ((await this.peopleFolders()).some(f => f.id === vault && f.key_change)) await pause(KEY_PAUSE);
   }
 
-  // noted holds a lock while a file goes into a folder that people share, so another tab doesn't take
-  // the note of its upload (remind) for one that a closed page left.
+  // noted holds a lock while a file is uploaded, so another tab doesn't take the note of it (remind) for
+  // one that a closed page left.
   private async noted<T>(vault: string, kept: Kept, work: () => Promise<T>): Promise<T> {
-    if (this.active?.vault !== vault || !this.people()) return work();
     kept.note ??= uploadName(this.user, vault) + crypto.randomUUID();
     return navigator.locks.request(kept.note, { mode: 'exclusive' }, work);
   }
@@ -2334,7 +2333,7 @@ export class VaultSession {
   // page asks for its turn and takes the lock, so nobody waits for more than that; the tail goes while
   // the completion's first check runs, which then serves as that write's check. s holds how far it
   // came: a paused upload is sent again from there.
-  private async send(vault: string, s: Sending, progress: (done: number) => void, place?: { parent: string; name: string }, about = place) {
+  private async send(vault: string, s: Sending, progress: (done: number) => void, place: { parent: string; name: string } | undefined, about: { parent: string; name: string }) {
     const { number, size, digest } = s.manifest;
     if (s.asked) { await this.sync(); this.landed(s); }
     if (!s.url && !s.saved) {
@@ -2346,8 +2345,7 @@ export class VaultSession {
       if (!record(start) || typeof start.id !== 'string' || typeof start.received !== 'number') throw invalid();
       s.url = `/api/vault-uploads/${start.id}`;
       s.offset = start.received;
-      // In a folder that people share a key change ends uploads: a page that closed says which file to choose again.
-      if (about && this.people()) this.remind(vault, s, about);
+      this.remind(vault, s, about); // a page that closes from here on says which file to choose again
       progress(s.offset);
     } else if (!s.saved && !s.counted) {
       const at = await this.session(s);
@@ -2473,7 +2471,7 @@ export class VaultSession {
     try { v = JSON.parse(this.b.call<string>('localOpen', { Vault: vault, Device: this.deviceId(), Sealed: sealed })); } catch { return null; }
     if (!record(v) || !record(v.manifest) || typeof v.manifest.file !== 'string' || typeof v.parent !== 'string' || typeof v.name !== 'string') return null;
     const id = v.manifest.file;
-    if (!this.b.call<boolean>('treeHolds', v.manifest)) return this.people() ? { note, id, parent: v.parent, name: v.name, again: true } : null;
+    if (!this.b.call<boolean>('treeHolds', v.manifest)) return { note, id, parent: v.parent, name: v.name, again: true };
     return this.all().some(i => i.id === id) ? null : { note, id, parent: v.parent, name: v.name };
   }
 
@@ -2514,10 +2512,7 @@ export class VaultSession {
   // only still come at the head it was signed for; until then it stays open (settled).
   private landed(s: Sending) {
     s.saved = this.b.call<boolean>('treeHolds', s.manifest);
-    if (!s.saved) {
-      this.settled();
-      if (s.note && !this.people()) localStorage.removeItem(s.note); // else the upload starts again
-    }
+    if (!s.saved) this.settled();
     s.asked = false;
   }
 
