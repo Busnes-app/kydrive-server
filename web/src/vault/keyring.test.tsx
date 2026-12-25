@@ -921,6 +921,18 @@ describe('hosted EncryptedDrive', () => {
     expect(title()).toBe('Trash');
   });
 
+  it('drops everything when the trash is the first to learn of a wipe', async () => {
+    let asked = 0;
+    await openDrive(['create', 'trash'].map(action => ({ file: 'f1', kind: 'file', parent: '', name: 'old.txt', action })), url => url.endsWith('/purged') ? (asked++, wiped()) : null);
+    const trash = await screen.findByRole('button', { name: 'Trash' });
+    seedState();
+    fireEvent.click(trash);
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(asked).toBe(1);
+    expect(screen.queryByText('old.txt')).toBeNull();
+    expectWiped();
+  });
+
   it('returns from workspace settings to the files view on a wipe during an upload', async () => {
     const g = gate();
     await openDrive([], g.answer, <p>Workspace settings body</p>);

@@ -477,8 +477,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const enterTrash = () => {
     const s = session, { vault } = shown.current;
     if (!look(parent, true) || !s || !vault) return;
-    // Without an answer the list is only longer than it should be.
-    void s.purged(vault).then(ids => { if (shown.current.vault === vault) { purged.current = ids; showNow.current(s); } }).catch(() => {});
+    // Without an answer the list is only longer than it should be. A wipe counts wherever the page is by then.
+    void s.purged(vault).then(ids => { if (shown.current.vault === vault) { purged.current = ids; showNow.current(s); } }).catch(e => { if (e instanceof DeviceWiped) fail(e, now()); });
   };
   const leaveTrash = () => { look(parent, false); };
 
