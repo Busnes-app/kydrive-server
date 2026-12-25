@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -43,7 +44,7 @@ func newExportVault(t *testing.T) *exportVault {
 			t.Fatal(err)
 		}
 	}
-	v := &exportVault{uploadVault: &uploadVault{t: t, st: m.st, cfg: m.cfg, org: org}, m: m, f: f}
+	v := &exportVault{uploadVault: &uploadVault{t: t, kind: vault.Workspace, st: m.st, cfg: m.cfg, org: org}, m: m, f: f}
 	v.configure()
 	witness := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{}`) }))
 	t.Cleanup(witness.Close)
@@ -253,7 +254,7 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 		"GET /api/vaults/" + id + "/feed", "GET /api/vaults/" + id + "/feed/receipts?epoch=1&after=0", "GET /api/vaults/" + id + "/notices",
 		"GET /api/vault-recovery", "GET /api/vault-recovery/usr_upmgr/records",
 		"GET /api/vault-witness/" + v.receipts[0].Log, "POST /api/vault-witness/" + v.receipts[0].Log,
-		"GET /api/vault-seen-heads/token", "GET /api/vault-seen-heads?log=0&after=0",
+		"GET /api/vault-seen-heads/token", "GET /api/vault-seen-heads?log=0&after=0", "GET /api/drive/people-folders",
 	}
 	refused := []string{
 		"GET /api/vault/account", "PUT /api/vault-keys", "POST /api/vaults/" + id + "/records", "POST /api/vaults/" + id + "/replay", "POST /api/vaults/" + id + "/check",
@@ -264,6 +265,8 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 		"GET /api/vaults/" + id + "/tree",
 		"PUT " + item + "/editor", "GET " + item + "/editor", "POST " + item + "/editor/session",
 		"PUT /api/vaults/" + id + "/workspace", "GET /api/vaults/" + id + "/workspace-members", "POST /api/vault-recovery",
+		"POST /api/drive/people-folders", "GET /api/drive/people-folders/" + id + "/members", "PUT /api/drive/people-folders/" + id + "/name", "POST /api/drive/people-folders/" + id + "/leave",
+		"DELETE /api/drive/people-folders/" + id, "POST /api/drive/people-folders/" + id + "/restore",
 		"PUT /api/vault-seen-heads", "PUT /api/vault-seen-heads/pins/" + strings.Repeat("a", 32),
 	}
 	call := func(route string) *httptest.ResponseRecorder {
@@ -365,6 +368,7 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 	}
 	slices.Sort(got)
 	want := []string{ // 400 and 404 are answers to this test's empty requests
+		"browser: GET /api/drive/people-folders 200",
 		"browser: GET /api/vault-keys/{user} 200",
 		"browser: GET /api/vault-recovery 404",
 		"browser: GET /api/vault-recovery/{user}/records 404",

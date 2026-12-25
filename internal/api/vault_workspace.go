@@ -39,7 +39,8 @@ func (s *Server) vaultWebConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	identity := s.seenHeadsOrigin()
 	s.writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "witness_key": key, "origin": origin, "steward": false,
-		"deployment": v.Deployment, "notice_keys": notices, "seen_witness_key": seen, "identity_origin": identity})
+		"deployment": v.Deployment, "notice_keys": notices, "seen_witness_key": seen, "identity_origin": identity,
+		"people_folders": s.config.Database.PeopleFolders})
 }
 
 func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user string) {
@@ -58,12 +59,12 @@ func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user
 }
 
 func (s *Server) vaultWorkspaceMembers(w http.ResponseWriter, r *http.Request, user string) {
-	workspace, members, replayed, err := s.store.Drive().VaultWorkspaceMembers(r.Context(), user, r.PathValue("id"))
+	workspace, members, gone, replayed, err := s.store.Drive().VaultWorkspaceMembers(r.Context(), user, r.PathValue("id"))
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace, "members": members, "replayed": replayed})
+	s.writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace, "members": members, "gone": gone, "replayed": replayed})
 }
 
 const witnessLimit = 1 << 20

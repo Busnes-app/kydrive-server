@@ -38,7 +38,8 @@ func (s *Store) vaultContentScope(ctx context.Context, q queryer, user, id strin
 // vaultAccess is where every ciphertext, tree and editor route resolves vault access: user is
 // an active member whose role, capped by their workspace role while the vault is bound
 // (vaultCeiling), ranks at least need. A member without workspace access is refused here, so
-// only the membership records stay readable to them. Editing needs a writable vault.
+// only the membership records stay readable to them. Editing needs a writable vault, and in a people
+// folder no key change due (peopleMember).
 func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vault.Record, vault.Head, error) {
 	org, err := vaultPrincipal(ctx, q, user)
 	if err != nil {
@@ -59,9 +60,16 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 	if min(roleRank[member.Role], ceiling) < need {
 		return vault.Record{}, vault.Head{}, vault.ErrDenied
 	}
+	due, err := peopleMember(ctx, q, org, id, user)
+	if err != nil {
+		return vault.Record{}, vault.Head{}, err
+	}
 	if need >= roleRank[vault.Editor] {
 		if err := vaultWritable(ctx, q, org, id); err != nil {
 			return vault.Record{}, vault.Head{}, err
+		}
+		if due {
+			return vault.Record{}, vault.Head{}, vault.ErrKeyChange
 		}
 	}
 	return state, head, nil
@@ -82,6 +90,9 @@ func (s *Store) VaultWitnessLog(ctx context.Context, user, id, log string) error
 		}
 		if _, ok := state.State.Member(user); !ok {
 			return vault.ErrMissing
+		}
+		if _, err := peopleMember(ctx, tx, org, id, user); err != nil {
+			return err
 		}
 		if log == head.Log {
 			return nil
@@ -650,21 +661,35 @@ func (s *Store) CheckVaultRelay(ctx context.Context, org, id, file, user, device
 func checkVaultRelay(ctx context.Context, q queryer, org, id, file, user, device, binding, room, blob string, edit bool) error {
 	var ok bool
 	var bar Bar
+	// A session opened before still ends here: with leaving, for the person who left, and with a key
+	// change due or a feed confirmed for reading only, for every write.
+	content, people := `(v.feed_restored=0 OR v.feed_read=v.feed_restored)`, `f.deleted_at<>0`
+	if edit {
+		content, people = `v.feed_restored=0`, `f.deleted_at<>0 OR `+keyChangeDue("f")
+	}
 	// The bar in the same statement: CheckVaultRelay reads on the pool, so a second statement
 	// could see a bar that ended and answer a refusal.
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM drive_vault_bindings b
- JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0 AND v.feed_restored=0
+ JOIN drive_vaults v ON v.org_id=b.org_id AND v.id=b.vault_id AND v.hash=b.head_hash AND v.restored=0 AND `+content+`
  JOIN drive_devices d ON d.org_id=b.org_id AND d.user_id=? AND d.id=?
  WHERE b.org_id=? AND b.vault_id=? AND b.file_id=? AND b.binding_id=?
  AND (EXISTS(SELECT 1 FROM drive_vault_rooms r WHERE r.binding_id=b.binding_id AND r.room=?)
    OR EXISTS(SELECT 1 FROM drive_vault_editor_blobs x WHERE x.binding_id=b.binding_id AND x.blob=?))
+ AND NOT EXISTS(SELECT 1 FROM drive_people_folders f WHERE f.org_id=b.org_id AND f.vault_id=b.vault_id AND (`+people+`
+   OR EXISTS(SELECT 1 FROM drive_people_members m WHERE m.org_id=f.org_id AND m.vault_id=f.vault_id AND m.user_id=d.user_id AND m.left_at<>0)))
  AND d.revoked_at=0 AND d.last_used>? AND `+activePrincipal("d.user_id")+`),`+userBar("?"),
 		user, device, org, id, file, binding, room, blob, time.Now().Add(-deviceIdle).Unix(), user).Scan(&ok, &bar)
 	if err != nil {
 		return err
 	}
 	if !ok {
+		if edit {
+			// So the editor can say what it waits for, and keep what was typed; only to who may read here.
+			if due, err := peopleMember(ctx, q, org, id, user); err == nil && due && checkVaultRelay(ctx, q, org, id, file, user, device, binding, room, blob, false) == nil {
+				return vault.ErrKeyChange
+			}
+		}
 		return bar.Or(vault.ErrDenied)
 	}
 	// A member who lost the bound workspace, or was demoted below editor for a write, is

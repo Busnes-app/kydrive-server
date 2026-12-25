@@ -99,6 +99,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("workspace purge blob cleanup: %s", qmark.LogText(err))
 		}
+		blobs, err = s.store.Drive().PurgePeopleFolders(ctx, time.Now(), days)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("people folder purge: %s", qmark.LogText(err))
+		}
+		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
+			log.Printf("people folder purge blob cleanup: %s", qmark.LogText(err))
+		}
 		blobs, err = s.store.Drive().SweepPublicLinks(ctx, s.stagingRoot())
 		if err != nil && ctx.Err() == nil {
 			log.Printf("public link sweep: %s", qmark.LogText(err))

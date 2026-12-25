@@ -242,7 +242,7 @@ async function start() {
     ready();
   }));
   create.addEventListener('click', action(create, async () => {
-    const record = wasm('createVault');
+    const record = wasm('createVault', { Kind: 'workspace' });
     const invite = { vault: record.vault, owner: wasm('identity') };
     await checked(await api('POST', recordsPath(invite.vault), record));
     localStorage.setItem(vaultStorage(), JSON.stringify(invite));

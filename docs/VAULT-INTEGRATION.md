@@ -4,6 +4,9 @@ KyDrive can store and commit signed vault membership records. A separate witness
 checkpoint those records. Linked devices can store immutable ciphertext versions and
 bind a CryptPad editing session to a signed vault head.
 
+Every record is signed for one kind of vault, for good. The server takes records of the kind
+`workspace` only. Clients can read the other kind, `people`, which is not in use yet.
+
 ## Start a fixture
 
 Install the command with `go install ./cmd/vault-witness` or build the local image with
@@ -271,7 +274,7 @@ everybody else with 409, as only a manager's device can confirm or restart it.
   again.
 - The server accepts a replay only for a restored vault. Each record must extend the log in
   order, signed by a manager as the log stood before it under the key that state pins
-  (`vault.VerifyRecord`). A replayed `rekey` must match the target's stored recovery chain
+  (`vault.Workspace.Verify`). A replayed `rekey` must match the target's stored recovery chain
   or a public proof in `recovery`, keyed by the rekey's sequence. The proof starts at the
   previous pinned key, validates its era start and each subsequent recovery authority
   transition for the same org and member, and ends at the replacement key. Self-rekey
@@ -383,7 +386,9 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   uploads or editor bindings to a workspace with no files that the caller manages, in the same
   org, for good. The vault's quota moves to the workspace. Audited `vault.bind_workspace`.
 - `GET /api/vaults/{id}/workspace-members`: the workspace's entitled accounts, groups expanded,
-  with workspace roles, and in `replayed` the sequences of the vault's records that a restore
+  with workspace roles. `gone` names the vault's members whose account was erased. A record with
+  a new vault key is answered 409 while it wraps that key for one of them, unless it removes one:
+  remove them first, one record each. `replayed` has the sequences of the vault's records that a restore
   lost and a device gave back. A client that keeps the members in step with this list must not
   undo what such a record took away (a removal, a lower role) unless a manager confirms it: after a
   restore the list is that of the backup.
@@ -391,6 +396,33 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   vault role above the workspace role, and only a workspace manager signs one. A member who
   loses access keeps only the records. The workspace refuses plaintext with 409.
 - Deleting a bound workspace is always recoverable; purging it deletes the vault.
+
+### People folders
+
+On a multi-tenant server people can share an encrypted folder with each other, without a workspace and
+without an administrator. Such a folder is a vault of its own kind, which its founder signs and nobody
+can change later. Its managers decide who is in it. There are no public links from it and no group is
+ever added to it.
+
+`KYDRIVE_PEOPLE_FOLDERS=true` lets people make them. It is off by default. **Switch it on only when
+every replica runs a release that has it, and don't go back to an older release afterwards.** An older
+replica can't add to such a folder (the database refuses it), but it knows neither who has left nor
+which folder is deleted. Switched off again, nobody makes a folder or gets into one; the
+folders that exist go on.
+
+- **Leaving:** whoever leaves can open nothing more, also in an editor that is open. They still know the
+  key, so from then on the others only read, until a manager's page has made a new key without
+  them. The same holds when an account is erased. The only manager must choose another one before
+  leaving. When the last person leaves, the folder is deleted.
+- **Without a manager** (the account was erased): the folder stays open for reading. Somebody has to copy
+  the files into a new folder. Name a second manager in time.
+- **Deleting:** a manager deletes a folder and can take it back until the server's trash age is over.
+- **After a restore:** any member can open it again for reading, if nothing that a member signed is
+  missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
+  backup may be in it again, and the server can't know. The confirmation names the list by the hash of
+  its signed head (`feed/confirm` with `members`) and is refused if that list has changed meanwhile.
+  Accepting lost files doesn't replace it. Without a manager the folder stays readable, and nobody can
+  save in it.
 
 ### Record caps
 

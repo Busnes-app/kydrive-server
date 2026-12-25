@@ -108,7 +108,7 @@ func (s *Store) VaultPurged(ctx context.Context, user, id string) (items []strin
 func (s *Store) ApplyVaultRetention(ctx context.Context, at time.Time, trashDays int) ([]OrgBlob, error) {
 	expired := `FROM drive_vault_file_states s JOIN drive_vaults va ON va.org_id=s.org_id AND va.id=s.vault_id
 LEFT JOIN drive_workspaces w ON w.id=va.workspace
-WHERE s.state='trashed' AND va.restored=0 AND va.feed_restored=0 AND COALESCE(w.deleted_at,'')='' AND ` + orgRetains("s") + ` AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
+WHERE s.state='trashed' AND va.restored=0 AND va.feed_restored=0 AND COALESCE(w.deleted_at,'')='' AND NOT EXISTS(SELECT 1 FROM drive_people_folders pf WHERE pf.org_id=s.org_id AND pf.vault_id=s.vault_id AND pf.deleted_at<>0) AND ` + orgRetains("s") + ` AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
 	now := at.Unix()
 	rows, err := s.db.QueryContext(ctx, `SELECT s.org_id,s.vault_id,s.file_id `+expired+` ORDER BY s.at LIMIT 500`, now, trashDays)
 	if err != nil {

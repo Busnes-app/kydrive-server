@@ -437,6 +437,18 @@ func TestTenancyMode(t *testing.T) {
 	}
 }
 
+func TestPeopleFoldersNeedMultiTenancy(t *testing.T) {
+	config.SingleTenantOnly(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	if cfg, err := config.LoadFromEnv(); err != nil || cfg.Database.PeopleFolders {
+		t.Fatalf("not off by default: %v", err)
+	}
+	t.Setenv("KYDRIVE_PEOPLE_FOLDERS", "true")
+	if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KYDRIVE_PEOPLE_FOLDERS") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestSessionSecretFile(t *testing.T) {
 	config.HostedBase(t)
 	t.Setenv("KY_DATA_DIR", t.TempDir())

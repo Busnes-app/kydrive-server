@@ -86,7 +86,7 @@ func TestBrowserVaultActions(t *testing.T) {
 	must(t, "identity", nil, &pin)
 	must(t, "publicKey", nil, &key)
 	var create vault.Record
-	must(t, "createVault", nil, &create)
+	must(t, "createVault", map[string]any{"Kind": vault.Workspace}, &create)
 	witness, _ := hybridsig.Generate()
 	head := vault.Head{Log: create.Link().Hash(), Sequence: 1, Hash: create.Link().Hash()}
 	cp := vault.Checkpoint{Head: head, IssuedMS: time.Now().UnixMilli()}
@@ -501,7 +501,7 @@ func TestBrowserReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	var create, add vault.Record
-	must(t, "createVault", nil, &create)
+	must(t, "createVault", map[string]any{"Kind": vault.Workspace}, &create)
 	witness, _ := hybridsig.Generate()
 	open := func(records ...vault.Record) vault.Head {
 		t.Helper()

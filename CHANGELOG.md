@@ -11,6 +11,11 @@ Interface and behaviour changes, newest first.
   write there any more, the page says so and offers another folder or to discard the file. After 30
   days the server deletes a file that is in no folder, and the page says that too. Signing out
   forgets the place.
+- **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
+  takes 0.14 s instead of 0.8 s.
+- **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
+  and `Session.Kind` says what the founder signed. KyDrive serves `Workspace` vaults only, so
+  nothing changes for people. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
 - **Several people saving in one encrypted workspace no longer get in each other's way.** Each save needs the
   newest state of the workspace, so of two at the same moment one was refused and had to start again. The page
   now waits for its turn first; when that takes more than five seconds, it says how many come before it. With an
@@ -153,6 +158,7 @@ Interface and behaviour changes, newest first.
   The page says so to everybody else, and only managers get the list of files until then. On a self-hosted server restored folders can be read meanwhile,
   as before.
 - **`kydrive-server storage-seq -all` gives every organization a new storage report number after a
+  restore**, instead of one command for each.
   restore**, instead of one command for each. It runs only while nobody else is connected to the database.
 - **An encrypted workspace opens faster the next time.** The browser now keeps the history it has
   checked, sealed with a key only the account has, and at the next opening reads only what is new.
@@ -160,6 +166,17 @@ Interface and behaviour changes, newest first.
   signed answer of that moment, and a workspace that is refused is read again from the start. On a
   50 Mbit/s line a workspace of 5,000 files opens again in 2 s and one of 10,000 files in 3 s. The first
   opening in a browser, the first one after the members change, and the first one after some updates
+  read everything. The histories of all workspaces take 64 MB at most. Signing out deletes them.
+- **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
+  takes 0.14 s instead of 0.8 s.
+- **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
+  and `Session.Kind` says what the founder signed. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
+- **The server side of encrypted folders that people share with each other**, for multi-tenant servers.
+  Off by default (`KYDRIVE_PEOPLE_FOLDERS`), and the pages to use it come later. Such a folder needs
+  no administrator and no workspace: its managers decide who is in it. Whoever leaves can open nothing
+  more at once, and the others only read until a manager's page has made a new key. Switch it on only
+  when every replica runs this release, and don't go back to an older one afterwards
+  (`docs/VAULT-INTEGRATION.md`, "People folders").
   read everything. The histories of all workspaces take 64 MB at most. Signing out in any tab, a wipe
   and a changed password delete them, and so does a browser that was removed or signed out from
   elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
@@ -331,6 +348,13 @@ Interface and behaviour changes, newest first.
   Drive schema 58 adds a table for these answers. During a rolling update, servers of the release
   before keep running and don't see it, but on PostgreSQL that release does not start again on the
   updated database. No configuration change.
+- **A shared folder stays open for its other members after one account is erased.** The others
+  check the folder's signed member history, so KyDrive keeps the erased account's ID and public
+  key while a folder names it, and deletes the key with the last such folder. The encrypted
+  recovery copy still goes at once. The audit entry says `vault_key=kept`. The next manager who
+  opens the folder takes the erased account out before anything else gets a new key. Hosted only; no
+  schema change. Stop every older replica before the first new one starts
+  (`docs/DEPLOYMENT.md`).
 - **`kydrive-server missing-files` finds files whose content is not in storage.** It only reads
   and can run beside the server. [Restore KyDrive](docs/RESTORE.md) says how to bring one back.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.

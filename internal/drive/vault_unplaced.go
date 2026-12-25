@@ -46,7 +46,8 @@ func (s *Store) PurgeUnplaced(ctx context.Context, at time.Time) ([]OrgBlob, err
 	if _, err := s.db.ExecContext(ctx, `UPDATE drive_vault_unplaced SET since=?1 WHERE purged=0 AND since<?1
 AND (NOT EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=drive_vault_unplaced.org_id AND `+orgServing("o")+`)
 OR EXISTS(SELECT 1 FROM drive_vaults va LEFT JOIN drive_workspaces w ON w.id=va.workspace
- WHERE va.org_id=drive_vault_unplaced.org_id AND va.id=drive_vault_unplaced.vault_id AND (va.restored<>0 OR va.feed_restored<>0 OR COALESCE(w.deleted_at,'')<>'')))`, at.Unix()); err != nil {
+ WHERE va.org_id=drive_vault_unplaced.org_id AND va.id=drive_vault_unplaced.vault_id AND (va.restored<>0 OR va.feed_restored<>0 OR COALESCE(w.deleted_at,'')<>''))
+OR EXISTS(SELECT 1 FROM drive_people_folders f WHERE f.org_id=drive_vault_unplaced.org_id AND f.vault_id=drive_vault_unplaced.vault_id AND (f.deleted_at<>0 OR `+keyChangeDue("f")+`)))`, at.Unix()); err != nil {
 		return nil, err
 	}
 	due := `FROM drive_vault_unplaced s WHERE s.purged=0 AND s.since<? AND ` + orgRetains("s") + `

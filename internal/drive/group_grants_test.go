@@ -42,7 +42,7 @@ func TestHostedGroupsGrantNothing(t *testing.T) {
 		if len(items) > 0 {
 			got = append(got, "shared with me")
 		}
-		if _, people, _, err := o.d.VaultWorkspaceMembers(o.ctx, "a2", v); err == nil && len(people) > 0 {
+		if _, people, _, _, err := o.d.VaultWorkspaceMembers(o.ctx, "a2", v); err == nil && len(people) > 0 {
 			got = append(got, "encrypted folder")
 		}
 		return got

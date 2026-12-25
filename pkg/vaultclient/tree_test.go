@@ -47,7 +47,9 @@ func openTest(t *testing.T, b *Session, records []vault.Record, keys map[string]
 	b.active = &openVault{verified, key, index, vault.Checkpoint{IssuedMS: time.Now().UnixMilli()}, nil}
 }
 
-func newTreeVault(t *testing.T) *treeVault {
+func newTreeVault(t *testing.T) *treeVault { t.Helper(); return newKindVault(t, vault.Workspace) }
+
+func newKindVault(t *testing.T, kind vault.Kind) *treeVault {
 	t.Helper()
 	org := uuid.NewString()
 	mi, _ := GenerateIdentity()
@@ -55,13 +57,13 @@ func newTreeVault(t *testing.T) *treeVault {
 	mgr, _ := NewSession("usr_mgr", org, mi)
 	ed, _ := NewSession("usr_ed", org, ei)
 	v := &treeVault{t: t, org: org, mgr: mgr, ed: ed, keys: map[string]MemberKey{"usr_mgr": mi.PublicKey(), "usr_ed": ei.PublicKey()}}
-	create, err := mgr.CreateVault()
+	create, err := mgr.CreateVault(kind)
 	if err != nil {
 		t.Fatal(err)
 	}
 	v.records = []vault.Record{create}
 	openTest(t, mgr, v.records, v.keys)
-	add, err := mgr.ChangeMembership(MembershipChange{Action: "add", Target: MemberPin{User: "usr_ed", Fingerprint: ei.PublicKey().Fingerprint()}, Key: ei.PublicKey()})
+	add, err := mgr.ChangeMembership(MembershipChange{Action: "add", Target: MemberPin{User: "usr_ed", Fingerprint: ei.PublicKey().Fingerprint()}, Key: ei.PublicKey(), Clicked: ei.PublicKey().Fingerprint()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +260,7 @@ func TestTreeFeedRefusesDemotedAndRemovedSigners(t *testing.T) {
 	if err := v.mgr.rotate(&role.State); err != nil {
 		t.Fatal(err)
 	}
-	role, err := role.Sign(v.mgr.signing)
+	role, err := vault.Workspace.Sign(role, v.mgr.signing)
 	if err != nil {
 		t.Fatal(err)
 	}

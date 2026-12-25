@@ -162,7 +162,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 
 	// Alice creates a shared vault and adds Bob.
 	aliceSession := must(vaultclient.NewSession(aliceID, org, aliceKey))
-	create := must(aliceSession.CreateVault())
+	create := must(aliceSession.CreateVault(vault.Workspace))
 	id := create.Vault
 	owner := pin(aliceID, aliceKey.PublicKey())
 	f.do(alice, "POST", "/api/vaults/"+id+"/records", create, 200)
@@ -248,7 +248,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	wider := rekey
 	wider.State.Members = append([]vault.Member(nil), rekey.State.Members...)
 	wider.State.Members[2].Fingerprint, wider.Signature = bobNew.PublicKey().Fingerprint(), nil
-	f.do(alice, "POST", "/api/vaults/"+id+"/records", must(wider.Sign(signingKey(t, aliceKey))), 409)
+	f.do(alice, "POST", "/api/vaults/"+id+"/records", must(vault.Workspace.Sign(wider, signingKey(t, aliceKey))), 409)
 	f.do(alice, "POST", "/api/vaults/"+id+"/records", rekey, 200)
 	keys[bobID] = bobNew.PublicKey()
 	chains := func() map[string][]vaultclient.RecoveryRecord {
@@ -292,7 +292,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	remove := must(aliceSession.ChangeMembership(vaultclient.MembershipChange{Action: "remove", Target: pin(bobID, bobNew.PublicKey())}))
 	f.do(alice, "POST", "/api/vaults/"+id+"/records", remove, 400)
 	remove.Signature = nil
-	f.do(alice, "POST", "/api/vaults/"+id+"/records", must(remove.Sign(signingKey(t, aliceNew))), 409)
+	f.do(alice, "POST", "/api/vaults/"+id+"/records", must(vault.Workspace.Sign(remove, signingKey(t, aliceNew))), 409)
 	// Revisions too: the old key's signature fails, the unpinned new key is refused.
 	vaultKey := must(age.GenerateHybridIdentity())
 	doc := vaultDocFixture{srv: srv, owner: alice, key: signingKey(t, aliceKey), identity: vaultKey, cp: f.cp, db: testdb.Open(t, cfg.Database),
@@ -337,7 +337,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	// A genesis must pin the invitation's fingerprint: a server-made owner key with its own
 	// self-signed chain does not stand in, even beside the trusted key.
 	fakeOwner := must(vaultclient.GenerateIdentity())
-	fakeGenesis := must(must(vaultclient.NewSession(aliceID, org, fakeOwner)).CreateVault())
+	fakeGenesis := must(must(vaultclient.NewSession(aliceID, org, fakeOwner)).CreateVault(vault.Workspace))
 	fakeChain := must(vaultclient.RegisterRecovery(org, aliceID, fakeOwner, must(vaultclient.GenerateRecoveryKey())))
 	if _, err := bobSession.VerifyHistory(vaultclient.HistoryInput{FirstOpen: true,
 		Invite: vaultclient.Invitation{Vault: fakeGenesis.Vault, Owner: owner}, Records: []vault.Record{fakeGenesis},

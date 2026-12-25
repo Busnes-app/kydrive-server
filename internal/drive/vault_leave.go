@@ -11,7 +11,8 @@ import (
 )
 
 // A vault outlives its founder (F9). Its quota moves to a remaining member's My files when the
-// founder's goes, and an erased member's keys, recovery copies and uploads go with them.
+// founder's goes, and an erased member's recovery copy and uploads go with them. Their public
+// keys stay while a vault's history names them (dropUnnamedKeys).
 
 var roleRank = map[string]int{vault.Manager: 3, vault.Editor: 2, vault.Reader: 1}
 
@@ -82,7 +83,7 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 	}
 	var blobs []string
 	for i, id := range ids {
-		last, err := lastMember(ctx, tx, org, user, members[i])
+		last, err := lastMember(ctx, tx, org, id, user, members[i])
 		if err != nil {
 			return nil, err
 		}
@@ -93,8 +94,14 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 				return nil, err
 			}
 			blobs = append(blobs, b...)
+			continue
 		case mine != "" && workspaces[i] == mine:
 			if _, err := rehomeVault(ctx, tx, org, id, user, keepsFiles); err != nil && !errors.Is(err, ErrQuota) {
+				return nil, err
+			}
+		}
+		if slices.ContainsFunc(members[i], func(m vault.Member) bool { return m.User == user }) {
+			if err := endVaultUploads(ctx, tx, org, id); err != nil { // a people folder: its key goes with them
 				return nil, err
 			}
 		}
@@ -114,23 +121,98 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND x.checkpoint_digest IS NOT NULL`, org, i
 	if _, err := tx.ExecContext(ctx, retireRooms+` WHERE b.org_id=? AND b.vault_id=? ON CONFLICT DO NOTHING`, org, id); err != nil {
 		return nil, err
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id)
-	return b, err
+	named, err := column(ctx, tx, goneKeys+` AND EXISTS(SELECT 1 FROM drive_vault_records r WHERE r.org_id=k.org_id AND r.vault_id=? AND `+namesKey+`)`, org, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM drive_vaults WHERE org_id=? AND id=?`, org, id); err != nil {
+		return nil, err
+	}
+	return b, dropUnnamedKeys(ctx, tx, org, named)
 }
 
-// lastMember is true when user is in members and no other member has an account in org.
-func lastMember(ctx context.Context, tx *sql.Tx, org, user string, members []vault.Member) (bool, error) {
+// goneKeys selects the accounts of an org that are gone and whose public vault key is still here;
+// namesKey is true for a record r that names the account of k. An ID is letters, digits, "_" and
+// "-" (vault.ValidUserID); LIKE takes "_" for any character.
+const (
+	goneKeys = `SELECT k.user_id FROM drive_vault_user_keys k WHERE k.org_id=? AND NOT EXISTS(SELECT 1 FROM users u WHERE u.id=k.user_id)`
+	namesKey = `r.body LIKE '%"user":"'||replace(k.user_id,'_','\_')||'"%' ESCAPE '\'`
+)
+
+// dropUnnamedKeys deletes the public keys (and their replacement chains, which cascade) of those
+// of users, all gone, that no record of a vault in org names. Every member checks a vault's whole
+// history, so a key it names stays readable until the last such vault is dropped. A vault still
+// waiting for its history after a restore may name anybody: until none does, every key stays, and
+// ReplayVault calls this again.
+func dropUnnamedKeys(ctx context.Context, tx *sql.Tx, org string, users []string) error {
+	if len(users) == 0 {
+		return nil
+	}
+	var waiting bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_vaults WHERE org_id=? AND restored<>0)`, org).Scan(&waiting); err != nil || waiting {
+		return err
+	}
+	for _, user := range users {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_user_keys AS k WHERE k.org_id=?1 AND k.user_id=?2
+AND NOT EXISTS(SELECT 1 FROM drive_vault_records r WHERE r.org_id=?1 AND `+namesKey+`)`, org, user); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// goneMembers are the members in record whose account was erased, and those who left a people
+// folder. A disabled or paused one has an account.
+func goneMembers(ctx context.Context, tx *sql.Tx, record vault.Record) ([]string, error) {
+	gone := []string{}
+	left, err := column(ctx, tx, `SELECT user_id FROM drive_people_members WHERE org_id=? AND vault_id=? AND left_at<>0`, record.Org, record.Vault)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range record.State.Members {
+		if slices.Contains(left, m.User) {
+			gone = append(gone, m.User)
+		} else if here, err := hasAccount(ctx, tx, record.Org, m.User); err != nil {
+			return nil, err
+		} else if !here {
+			gone = append(gone, m.User)
+		}
+	}
+	return gone, nil
+}
+
+func hasAccount(ctx context.Context, tx *sql.Tx, org, user string) (here bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND org_id=?)`, user, org).Scan(&here)
+	return here, err
+}
+
+// noKeyForTheGone refuses a record whose new vault key is wrapped for a member who is gone. Only a
+// record that takes one of them out may do it, since each takes out one member and several can be
+// gone at once.
+func noKeyForTheGone(ctx context.Context, tx *sql.Tx, before, record vault.Record) error {
+	if record.State.Generation == before.State.Generation {
+		return nil
+	}
+	gone, err := goneMembers(ctx, tx, record)
+	if err != nil || len(gone) == 0 {
+		return err
+	}
+	if record.Change == "remove" {
+		if out, err := goneMembers(ctx, tx, before); err != nil || slices.Contains(out, record.Target) {
+			return err
+		}
+	}
+	return vault.ErrConflict
+}
+
+// lastMember is true when user is in members of vault id and all the others are gone (goneMembers).
+func lastMember(ctx context.Context, tx *sql.Tx, org, id, user string, members []vault.Member) (bool, error) {
 	if !slices.ContainsFunc(members, func(m vault.Member) bool { return m.User == user }) {
 		return false, nil
 	}
-	for _, m := range members {
-		if m.User == user {
-			continue
-		}
-		var n int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=? AND org_id=?`, m.User, org).Scan(&n); err != nil || n > 0 {
-			return false, err
-		}
+	gone, err := goneMembers(ctx, tx, vault.Record{Org: org, Vault: id, State: vault.State{Members: members}})
+	if err != nil {
+		return false, err
 	}
-	return true, nil
+	return !slices.ContainsFunc(members, func(m vault.Member) bool { return m.User != user && !slices.Contains(gone, m.User) }), nil
 }

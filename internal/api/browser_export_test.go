@@ -40,7 +40,7 @@ func TestServeExportBrowser(t *testing.T) {
 	if _, err := m.db.Exec(`INSERT INTO users(id,username,email,role,status,sso_provider,sso_subject,created_at,updated_at,org_id) VALUES('usr_kim','kim','kim@local.test','user','active','kysignon','kim',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, org); err != nil {
 		t.Fatal(err)
 	}
-	v := &uploadVault{t: t, st: m.st, cfg: m.cfg, org: org}
+	v := &uploadVault{t: t, kind: vault.Workspace, st: m.st, cfg: m.cfg, org: org}
 	v.configure()
 	witness := httptest.NewTLSServer(v.witness.Handler())
 	t.Cleanup(witness.Close)

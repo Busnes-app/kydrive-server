@@ -910,7 +910,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		(r.URL.Path == vaultBrowserTokenPath || r.URL.Path == "/api/vault-keys" || r.URL.Path == "/api/vault-recovery" ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-keys/") || strings.HasPrefix(r.URL.Path, "/api/vaults/") ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-recovery/") || strings.HasPrefix(r.URL.Path, "/api/vault-witness/") ||
-			strings.HasPrefix(r.URL.Path, "/api/vault-uploads/"))
+			strings.HasPrefix(r.URL.Path, "/api/vault-uploads/") ||
+			r.URL.Path == peopleFoldersPath || strings.HasPrefix(r.URL.Path, peopleFoldersPath+"/"))
 	if vaultBrowser {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT")

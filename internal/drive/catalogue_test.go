@@ -200,9 +200,14 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 65 so older-schema upgrade tests
+// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 66 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
+	// schema 66
+	`DROP FUNCTION IF EXISTS drive_vaults_kind_fixed, drive_vault_records_kind, drive_workspace_vaults_kind CASCADE`,
+	`DROP TABLE IF EXISTS drive_people_members, drive_people_folders`,
+	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS kind`,
+	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS kind, DROP COLUMN IF EXISTS feed_read`,
 	`DROP TABLE IF EXISTS drive_vault_turns`,                                                       // schema 65
 	`DROP TABLE IF EXISTS drive_vault_unplaced`,                                                    // schema 64
 	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS export_allowed`,                                  // schema 63
@@ -278,6 +283,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP FUNCTION IF EXISTS drive_search_index_org_fixed()`,
 		`DROP TABLE drive_cells`,
 		`ALTER TABLE drive_orgs DROP COLUMN home_region`,
+		`DROP FUNCTION drive_vaults_kind_fixed, drive_vault_records_kind, drive_workspace_vaults_kind CASCADE`,
+		`DROP TABLE drive_people_members, drive_people_folders`,
 		`DROP TABLE drive_workspace_vaults`,
 		`DROP FUNCTION drive_workspace_vaults_org_fixed()`,
 		`DROP TABLE drive_vault_rates`,
