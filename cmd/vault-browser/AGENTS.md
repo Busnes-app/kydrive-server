@@ -33,11 +33,13 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
   restart into the given epoch. `treeHolds` takes a manifest and tells
   whether the tree has exactly that version, placed or not; `treeHoldsOp` takes a statement
-  `treeChange` signed and tells whether the feed holds exactly that one. `treeList`, both of these,
-  `treeChange` and `openBegin` refuse a
-  tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
+  `treeChange` signed and tells whether the feed holds exactly that one. `treeVersions` lists a
+  file's versions that are not purged, newest first. All of these, `treeList`, `treeChange` and
+  `openBegin` refuse a tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.
+- `localSeal` (`Vault`, `Device`, `Note`) and `localOpen` (with `Sealed` for `Note`) seal and open a
+  note the page keeps for itself (`vaultclient.SealLocal`).
 - `kyDriveVaultFeed(vault, device, bytes or null)` (`stored_js.go`): null seals the feed the last
   check left (`browser.kept`) for the page to store, bytes open one an earlier page stored as
   `browser.kept`, unconfirmed, for the next `rollbackOpen` to continue (`vaultclient.SealFeed`,
@@ -92,7 +94,7 @@ vault's included, and nothing opens otherwise. `TestWebSeenCost` times an open o
 `vaulttest.LargestRecord` (256 vaults, 5632 items, a full local list) through `kyDriveVaultAsync`
 against the launch budget, 500 ms per open and 200 MB for the instance, and the same spec checks
 the instance's linear memory; `TestWebSeenCatchUp` reports what a device pinned far behind pays.
-Both run in Chromium only.
+Both run in Chromium only, as does `TestWebReadOnly` (`read_only` in the page's config reaches the device).
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).

@@ -258,6 +258,9 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET grant_ceiling=NULL,grant_expires=0,report_inflight=0,report_due=1`); err != nil {
 		return err
 	}
+	if err := drive.KeepUnplaced(ctx, tx, time.Now()); err != nil {
+		return err
+	}
 	// Devices may hold vault records the snapshot lacks: every vault takes no write until a
 	// member replays them (drive.ReplayVault), so a removal made since stays in force; and no
 	// file or folder write until its feed is confirmed or restarted (drive.ConfirmVaultFeed).
@@ -1054,6 +1057,10 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_personal_workspaces SET owner_name = '' WHERE owner = ?`), id); err != nil {
+				return err
+			}
+			// Only the account's own recovery key opens this copy; nobody has it any more.
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_vault_recovery SET recovery_copy = NULL, keyring_envelope = '' WHERE user_id = ? AND org_id = ?`), id, org); err != nil {
 				return err
 			}
 			// The purge that removes these rows may have to wait; a device needs its row, not its name.

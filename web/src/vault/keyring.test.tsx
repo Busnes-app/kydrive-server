@@ -746,7 +746,7 @@ describe('hosted EncryptedDrive', () => {
 
   // openDrive opens a hosted vault workspace whose feed holds ops; answer(url, method) may replace
   // the server's answer for any vault request (null passes it through).
-  async function openDrive(ops: { file: string; kind: string; parent: string; name: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
+  async function openDrive(ops: { file: string; kind: string; parent: string; name: string; action?: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
     const bound = vi.fn(), w = fresh();
@@ -908,6 +908,137 @@ describe('hosted EncryptedDrive', () => {
     expect(title()).toBe('Mine');
     expect(page().hasAttribute('data-folder')).toBe(false);
     expect(page().hasAttribute('data-uploads')).toBe(false);
+    expectWiped();
+  });
+
+  it('lists a file\'s versions, saves an older one and deletes it for good', async () => {
+    const asked: string[] = [];
+    const vault = await openDrive([{ file: 'f1', kind: 'file', parent: '', name: 'report.pdf' }], url => {
+      if (!/\/versions\/1$/.test(url)) return null;
+      asked.push(url);
+      return new Response(new Uint8Array([1]), { headers: { 'KyDrive-Vault-Revision': btoa(JSON.stringify({ file: 'f1', number: 1 })) } });
+    });
+    fake.feed.set(vault, [...fake.feed.get(vault)!, { seq: 2, version: { file: 'f1', number: 2 } }]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+    await screen.findByText('report.pdf');
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for report.pdf' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Version history' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Version history' });
+    await waitFor(() => expect(within(dialog).getAllByRole('row').slice(1).map(r => r.querySelector('td')!.textContent)).toEqual(['Version 2 Current', 'Version 1']));
+    // The version everybody opens goes only with the file.
+    expect(within(dialog).queryByRole('button', { name: 'Delete version 2' })).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Download version 1' }));
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await waitFor(() => expect((within(dialog).getByRole('button', { name: 'Delete version 1' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete version 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete version' }));
+    await waitFor(() => expect(within(dialog).queryByText('Version 1')).toBeNull());
+    expect(fake.feed.get(vault)!.at(-1)!.op).toMatchObject({ action: 'purge', file: 'f1', revision: 1 });
+    expect(screen.getAllByText('report.pdf').length).toBeGreaterThan(0);
+  });
+
+  // openHistory opens the version list of the file name, which has versions 1 and 2 by then.
+  const openHistory = async (vault: string, file: string, name: string) => {
+    fake.feed.set(vault, [...fake.feed.get(vault)!, { seq: fake.feed.get(vault)!.length + 1, version: { file, number: 2 } }]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(await screen.findByRole('button', { name: `Actions for ${name}` }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Version history' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Version history' });
+    await within(dialog).findByText('Version 1');
+    return dialog;
+  };
+  const create = (file: string, name: string) => ({ file, kind: 'file', parent: '', name });
+
+  it('keeps one file\'s versions out of the list of another', async () => {
+    const g = gate();
+    const vault = await openDrive([create('f1', 'one.pdf'), create('f2', 'two.pdf')], async (url, method) => { if (method === 'POST' && url.includes('/items/f1')) await g.answer(); return null; });
+    let dialog = await openHistory(vault, 'f1', 'one.pdf');
+    g.arm();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete version 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete version' }));
+    fireEvent.click(within(dialog).getAllByRole('button', { name: 'Close' })[0]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for two.pdf' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Version history' }));
+    dialog = await screen.findByRole('dialog', { name: 'Version history' });
+    g.release();
+    await waitFor(() => expect(fake.feed.get(vault)!.at(-1)!.op).toMatchObject({ action: 'purge', file: 'f1' }));
+    await waitFor(() => expect((within(dialog).getByRole('button', { name: 'Download version 1' }) as HTMLButtonElement).disabled).toBe(false));
+    expect(within(dialog).getByText('two.pdf')).toBeTruthy();
+    expect(within(dialog).getAllByRole('row').slice(1).map(r => r.querySelector('td')!.textContent)).toEqual(['Version 1 Current']);
+  });
+
+  it('shows a refused deletion in the version list, with what is left', async () => {
+    let vault = '';
+    vault = await openDrive([create('f1', 'one.pdf')], (url, method) => {
+      if (method !== 'POST' || !url.includes('/items/f1')) return null;
+      // Somebody else saved a third version meanwhile.
+      fake.feed.set(vault, [...fake.feed.get(vault)!, { seq: fake.feed.get(vault)!.length + 1, version: { file: 'f1', number: 3 } }]);
+      return Response.json({ error: 'The store is unavailable' }, { status: 503 });
+    });
+    const dialog = await openHistory(vault, 'f1', 'one.pdf');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete version 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete version' }));
+    expect(await within(dialog).findByRole('alert')).toBeTruthy();
+    await waitFor(() => expect(within(dialog).getAllByRole('row').slice(1).map(r => r.querySelector('td')!.textContent)).toEqual(['Version 3 Current', 'Version 2', 'Version 1']));
+  });
+
+  it('closes the version list, and the question in front of it, once the file is in the trash', async () => {
+    const vault = await openDrive([create('f1', 'one.pdf')], () => null);
+    const dialog = await openHistory(vault, 'f1', 'one.pdf');
+    fake.feed.set(vault, [...fake.feed.get(vault)!, { seq: fake.feed.get(vault)!.length + 1, op: { vault, file: 'f1', kind: 'file', action: 'trash' } }]);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete version 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete version' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('withdraws the question and the version list on a wipe', async () => {
+    const g = gate();
+    const vault = await openDrive([create('f1', 'one.pdf')], g.answer);
+    const dialog = await openHistory(vault, 'f1', 'one.pdf');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete version 1' }));
+    await screen.findByRole('button', { name: 'Delete version' });
+    g.arm();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh', hidden: true }));
+    g.release();
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('says that the check did not finish, not that files are older, when versions are asked for after a lost connection', async () => {
+    let lost = false;
+    await openDrive([{ file: 'f1', kind: 'file', parent: '', name: 'report.pdf' }], url => { if (lost && url.includes('/vault-witness/feed-')) throw new TypeError('Failed to fetch'); return null; });
+    await screen.findByText('report.pdf');
+    lost = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('Failed to fetch');
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for report.pdf' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Version history' }));
+    expect(await screen.findByText(/its last check did not finish/)).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText('report.pdf')).toBeTruthy();
+  });
+
+  // Without an answer the trash lists too much, never too little.
+  it.each([['leaves out', 200, ['new.txt']], ['still lists, without an answer,', 503, ['old.txt', 'new.txt']]] as const)('%s what the server deleted at the trash age', async (_what, status, left) => {
+    const file = (file: string, name: string) => ['create', 'trash'].map(action => ({ file, kind: 'file', parent: '', name, action }));
+    let asked = 0;
+    await openDrive([...file('f1', 'old.txt'), ...file('f2', 'new.txt')], url => url.includes('/purged?after=') ? (asked++, Response.json({ items: ['f1'] }, { status })) : null);
+    fireEvent.click(await screen.findByRole('button', { name: 'Trash' }));
+    await waitFor(() => expect([asked, ['old.txt', 'new.txt'].filter(name => screen.queryByText(name))]).toEqual([1, left]));
+    expect(title()).toBe('Trash');
+  });
+
+  it('drops everything when the trash is the first to learn of a wipe', async () => {
+    let asked = 0;
+    await openDrive(['create', 'trash'].map(action => ({ file: 'f1', kind: 'file', parent: '', name: 'old.txt', action })), url => url.includes('/purged?after=') ? (asked++, wiped()) : null);
+    const trash = await screen.findByRole('button', { name: 'Trash' });
+    seedState();
+    fireEvent.click(trash);
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(asked).toBe(1);
+    expect(screen.queryByText('old.txt')).toBeNull();
     expectWiped();
   });
 

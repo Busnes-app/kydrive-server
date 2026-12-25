@@ -178,11 +178,14 @@ func unnamedFiles(ctx context.Context, db *sql.DB, files fileStorage, staff stri
 }
 
 // openUnmigrated opens cfg's database as it is, on one connection; SQLite read-only.
-func openUnmigrated(cfg *config.Config) (db *sql.DB, err error) {
+func openUnmigrated(cfg *config.Config) (*sql.DB, error) { return openAsItIs(cfg, "ro") }
+
+// openAsItIs opens the database without a store, which would migrate it. mode is SQLite's.
+func openAsItIs(cfg *config.Config, mode string) (db *sql.DB, err error) {
 	if cfg.Database.Driver != "sqlite" {
 		db, err = qmark.Open(cfg.Database.DSN)
 	} else {
-		db, err = sql.Open("sqlite", (&url.URL{Scheme: "file", Path: cfg.Database.SQLitePath(), RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}).String())
+		db, err = sql.Open("sqlite", (&url.URL{Scheme: "file", Path: cfg.Database.SQLitePath(), RawQuery: "mode=" + mode + "&_pragma=busy_timeout(5000)"}).String())
 	}
 	if err != nil {
 		return nil, errors.New("cannot open the database") // its error can quote the DSN

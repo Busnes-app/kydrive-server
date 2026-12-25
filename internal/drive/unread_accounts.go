@@ -22,7 +22,7 @@ import (
 // What depends on such an account waits, never for ever: a device that would wipe only if the access
 // has ended is told to try again (DeviceAuth) until PruneDevices drops the row after unreadKept, and
 // then keeps its files (forgetUnread); an erasure waits for a possible successor (waitsForHeir) and for the
-// members of a closed encrypted folder (waitsForFolder) for heirWait from resync_since. Then it passes
+// members of a closed encrypted folder (waitsForFolder) for heirWait from resync_since (resyncing). Then it passes
 // the first over (handOn), and the folder goes if the account was its last.
 //
 // A sign-in doesn't drop the row: the token carries no revision to compare with the account's, and
@@ -44,12 +44,19 @@ func unread(user string) string {
 	return `EXISTS(SELECT 1 FROM drive_unread_accounts un WHERE un.user_id=` + user + `)`
 }
 
+// resyncing is true while KyIdentity may still send the people of org row $O after a restore: for heirWait
+// from resync_since, and for as long as the org is stopped, when it sends nobody. Its argument is
+// heirsUnreadSince.
+func resyncing(o string) string {
+	return `(` + o + `.resync_since>? OR ` + o + `.resync_since>0 AND NOT(` + o + `.status='active' AND ` + o + `.enabled=1))`
+}
+
 // waitsForHeir is true while somebody whom user row $U shares something of their My files with is
 // unread; its argument is heirsUnreadSince. Whether they can keep it is not known yet.
 func waitsForHeir(u string) string {
 	return `EXISTS(SELECT 1 FROM drive_personal_workspaces hw JOIN drive_shares hs ON hs.workspace=hw.workspace AND hs.principal_kind='user'
 JOIN drive_unread_accounts hu ON hu.user_id=hs.principal_id JOIN drive_orgs ho ON ho.id=` + u + `.org_id
-WHERE hw.owner=` + u + `.id AND hs.principal_id<>` + u + `.id AND ho.resync_since>?)`
+WHERE hw.owner=` + u + `.id AND hs.principal_id<>` + u + `.id AND ` + resyncing("ho") + `)`
 }
 
 // waitsForFolder is true, for as long, while an encrypted folder that the restore closed names user among
@@ -58,7 +65,7 @@ WHERE hw.owner=` + u + `.id AND hs.principal_id<>` + u + `.id AND ho.resync_sinc
 func (s *Store) waitsForFolder(ctx context.Context, tx *sql.Tx, org, user, mine string) (bool, error) {
 	heads, err := column(ctx, tx, `SELECT r.body FROM drive_vaults v JOIN drive_orgs o ON o.id=v.org_id
 JOIN drive_vault_records r ON r.org_id=v.org_id AND r.vault_id=v.id AND r.sequence=v.sequence
-WHERE v.org_id=? AND v.restored<>0 AND o.resync_since>? AND NOT EXISTS(SELECT 1 FROM drive_workspace_vaults b WHERE b.org_id=v.org_id AND b.vault_id=v.id AND b.workspace=?)`,
+WHERE v.org_id=? AND v.restored<>0 AND `+resyncing("o")+` AND NOT EXISTS(SELECT 1 FROM drive_workspace_vaults b WHERE b.org_id=v.org_id AND b.vault_id=v.id AND b.workspace=?)`,
 		org, s.heirsUnreadSince(), mine)
 	if err != nil {
 		return false, err

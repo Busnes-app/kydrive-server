@@ -204,6 +204,9 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "treeHolds", sealed.Manifest, nil); e == "" {
 		t.Fatal("told a version of an unconfirmed tree")
 	}
+	if e := call(t, "treeVersions", map[string]string{"File": file}, nil); e == "" {
+		t.Fatal("listed the versions of an unconfirmed tree")
+	}
 	if e := call(t, "treeHoldsOp", op, nil); e == "" {
 		t.Fatal("told a statement of an unconfirmed tree")
 	}
@@ -218,6 +221,12 @@ func TestBrowserVaultActions(t *testing.T) {
 	if !held || other1 || next {
 		t.Fatalf("treeHolds answered %v, %v, %v", held, other1, next)
 	}
+	var listed, none []treeVersion
+	must(t, "treeVersions", map[string]string{"File": file}, &listed)
+	must(t, "treeVersions", map[string]string{"File": uuid.NewString()}, &none)
+	if len(listed) != 1 || listed[0] != (treeVersion{1, int64(len(body))}) || none == nil || len(none) != 0 {
+		t.Fatalf("treeVersions answered %+v and %+v", listed, none)
+	}
 	// The statement itself, not another one that says the same.
 	var said, unsaid bool
 	must(t, "treeHoldsOp", op, &said)
@@ -226,6 +235,20 @@ func TestBrowserVaultActions(t *testing.T) {
 	must(t, "treeHoldsOp", twin, &unsaid)
 	if !said || unsaid {
 		t.Fatalf("treeHoldsOp answered %v, %v", said, unsaid)
+	}
+	// A note for this browser itself: only the vault and browser it was made for open it.
+	var sealedNote []byte
+	var note string
+	at := func(vaultID, device string) map[string]any {
+		return map[string]any{"Vault": vaultID, "Device": device, "Note": "a place", "Sealed": sealedNote}
+	}
+	must(t, "localSeal", at(create.Vault, "this browser"), &sealedNote)
+	must(t, "localOpen", at(create.Vault, "this browser"), &note)
+	if note != "a place" || bytes.Contains(sealedNote, []byte(note)) {
+		t.Fatalf("localOpen gave %q for %q", note, sealedNote)
+	}
+	if e := call(t, "localOpen", at(create.Vault, "another"), nil); e == "" {
+		t.Fatal("opened another browser's note")
 	}
 	must(t, "treeList", map[string]string{"Parent": ""}, &items)
 	if len(items) != 1 || items[0].Size == nil || *items[0].Size != int64(len(body)) {

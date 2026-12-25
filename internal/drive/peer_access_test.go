@@ -33,20 +33,20 @@ var (
 		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetPauseHook", "SetVaultMeter",
 		// Vault routes require a signed device, which a KyPost peer never holds.
 		"BrowserLoginTokens", "SetLoginTokens", "RefreshLoginTokens",
-		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "ReplayVault",
+		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault",
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
 		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault",
 		"ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
-		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed", "CancelVaultIntent", "ApplyVaultRetention",
+		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed", "CancelVaultIntent", "ApplyVaultRetention", "PurgeUnplaced", "VaultWitnessLog", "VaultPurged",
 		"VaultNotices", "LoadVaultNotices", "FencedVaultFeeds", "PendingVaultRestartReports", "SettleVaultRestartReport", "VaultRestartReportBacklog", "CheckVaultFeeds", "RecordVaultSelfCheck",
 		"ObjectPrefix", "OrgHomeRegion", "SetObjectStorage", "StoragePrefixes", "FenceWrites", "RecordPendingWrite", "ClearPendingWrite", "ReconcileWrites",
-		"ExportPrincipal", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgStanding", "Standing", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "UnreadAccounts", "HoldOrg", "OrgHolds", "OrgsRead", "ReleaseOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "AdvanceReportSeqs", "AdvanceRestoredReports", "ApplyRetention", "DeviceAuth", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
+		"ExportPrincipal", "ExportUntil", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgStanding", "Standing", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "UnreadAccounts", "HoldOrg", "OrgHolds", "OrgsRead", "ReleaseOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "AdvanceReportSeqs", "AdvanceRestoredReports", "ApplyRetention", "DeviceAuth", "DeviceUser", "ExpireTickets", "ExpireUploads", "GuestFile", "GuestUpload", "GuestView",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
 		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "FirstPaymentsRead", "RecordFirstPayment", "RecordFirstPayments", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
-		"PruneChanges", "PruneDevices", "PruneVaultIntents", "PurgeDeletedWorkspaces", "ReconcileLogoutFences", "ReconcileSuiteGroups", "RedeemLink", "ReleaseFiles", "RedeemPhone", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeLinkedDevices", "RevokeSessionGrants", "RevokeUserCredentials", "RequireSignInAgain", "EndUserAccess", "AccessRead", "AccessConfirmed", "Unread", "DropOldWipes", "EraseUserAccess", "KeepFinalWipes", "EndDeletedUser", "KeepRemoval", "ForgetRemoval", "Removal", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
+		"PruneChanges", "PruneDevices", "PruneVaultIntents", "PurgeDeletedWorkspaces", "DropGoneKeys", "ReconcileLogoutFences", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeLinkedDevices", "RevokeSessionGrants", "RevokeUserCredentials", "RequireSignInAgain", "EndUserAccess", "AccessRead", "AccessConfirmed", "Unread", "DropOldWipes", "EraseUserAccess", "KeepFinalWipes", "EndDeletedUser", "KeepRemoval", "ForgetRemoval", "Removal", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
 	}
 )
 

@@ -224,7 +224,7 @@ func writeSegment(ctx context.Context, segments objects.Store, name string, k Ke
 	segments = objects.Scope(segments, k.org)
 	ctx, cancel, inTime := fenceWrite(context.WithoutCancel(ctx))
 	defer cancel()
-	w, err := segments.Create(ctx)
+	w, err := segments.Create(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -239,7 +239,7 @@ func writeSegment(ctx context.Context, segments objects.Store, name string, k Ke
 	if err := inTime(); err != nil {
 		return err
 	}
-	return w.Publish(name)
+	return w.Publish()
 }
 
 // CompleteUpload publishes a fully received session as a file version and removes it. It waits

@@ -77,10 +77,15 @@ type treeEntry struct {
 	NameError bool   `json:"name_error,omitempty"`
 }
 
+type treeVersion struct {
+	Number int64 `json:"number"`
+	Size   int64 `json:"size"` // plaintext bytes
+}
+
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
-		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate":
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "localSeal", "localOpen":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -288,15 +293,30 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, nil
 		}
 		return feedFrom{b.kept.Resume(), b.kept.Lengths()}, nil
-	case "treeVerify", "treeList", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
+	case "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeChange", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart":
 		if b.tree == nil {
 			return nil, errors.New("Reset the vault tree first")
 		}
 		// Nothing is shown from, or signed on, a tree whose feed CheckFeed has not accepted.
-		if (action == "treeList" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeChange") && !b.tree.Confirmed() {
+		if (action == "treeList" || action == "treeVersions" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeChange") && !b.tree.Confirmed() {
 			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
+	case "localSeal":
+		var in struct{ Vault, Device, Note string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.SealLocal(in.Vault, in.Device, in.Note)
+	case "localOpen":
+		var in struct {
+			Vault, Device string
+			Sealed        []byte
+		}
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.OpenLocal(in.Vault, in.Device, in.Sealed)
 	case "sealBegin":
 		var in vaultclient.RevisionInput
 		if err := json.Unmarshal(input, &in); err != nil {
@@ -455,6 +475,16 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 			return nil, err
 		}
 		return b.tree.HoldsOp(in), nil
+	case "treeVersions":
+		var in struct{ File string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		versions := []treeVersion{} // newest first
+		for _, r := range slices.Backward(b.tree.Versions(in.File)) {
+			versions = append(versions, treeVersion{r.Number, vaultclient.PlainSize(r.Size)})
+		}
+		return versions, nil
 	case "treeList":
 		var in struct{ Parent string }
 		if err := json.Unmarshal(input, &in); err != nil {

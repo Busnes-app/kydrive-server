@@ -99,13 +99,12 @@ func insertVaultFeedRow(ctx context.Context, tx *sql.Tx, org, id, kind, body str
 	return err
 }
 
-// purgeVaultSubtree purges item and everything under it, in a fixed number of statements, and
+// purgeVaultSubtree purges item, in the tree or not, and everything under it, in a fixed number of statements, and
 // returns the blobs to remove after commit: the versions, and checkpoints, which are blobs of
 // their own.
 func purgeVaultSubtree(ctx context.Context, tx *sql.Tx, org, id, item string) ([]string, error) {
 	const sub = `(WITH RECURSIVE sub(id) AS (
- SELECT file_id FROM drive_vault_file_states WHERE org_id=?1 AND vault_id=?2 AND file_id=?3
- UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
+ SELECT CAST(?3 AS TEXT) UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
 SELECT id FROM sub)`
 	blobs, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id IN `+sub+` UNION ALL
 SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
@@ -219,6 +218,12 @@ func applyVaultOp(ctx context.Context, tx *sql.Tx, d vault.Deletion, statement s
 		if found && (item.kind != "" || item.state == vaultPurged) {
 			return nil, vault.ErrConflict
 		}
+		if gone, err := cleanedUp(ctx, tx, org, id, d.File); err != nil || gone {
+			return nil, cmp.Or(err, vault.ErrConflict)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_vault_unplaced WHERE org_id=? AND vault_id=? AND file_id=?`, org, id, d.File); err != nil {
+			return nil, err
+		}
 		// Versions uploaded before placement make the ID a file's.
 		if latest, err := vaultLatest(ctx, tx, org, id, d.File); err != nil || (latest > 0 && d.Kind == vault.FolderItem) {
 			return nil, cmp.Or(err, vault.ErrConflict)
@@ -312,14 +317,15 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 			return err
 		}
 		// The feed names files and versions, and a restored list of members may still name someone
-		// removed since. Only a manager's device can open the vault again, so only it gets the feed.
+		// removed since. Only a manager's device can open the vault again, so only it gets the feed,
+		// and not in an export-only sign-in, which opens nothing again.
 		if err := s.vaultReadable(ctx, tx, record.Org, id); errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
 			member, _ := record.State.Member(user)
 			ceiling, cerr := vaultCeiling(ctx, tx, record.Org, id, user)
 			if cerr != nil {
 				return cerr
 			}
-			if min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] {
+			if Exporting(ctx) || min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] {
 				return err
 			}
 		} else if err != nil {

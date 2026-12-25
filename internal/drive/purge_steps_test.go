@@ -405,7 +405,7 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 				t.Error("the item was not handed on")
 			}
 		}},
-		{"the organization is suspended", func(e env) { e.o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`) }, func(e env) {
+		{"the organization is due for deletion", func(e env) { e.o.exec(t, `UPDATE drive_orgs SET status='deletion_scheduled' WHERE id='org-a'`) }, func(e env) {
 			if owner(e, "drive_files", e.second.ID) != "a1" || owner(e, "drive_files", e.unshared.ID) != "a1" || e.o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 {
 				t.Error("it went on")
 			}
@@ -445,10 +445,10 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 			_, err := o.d.EraseMembers(o.ctx)
 			noErr(t, "erase", err)
 			o.d.SetPauseHook(nil)
-			if c.name == "the organization is suspended" && n != 1 {
+			if c.name == "the organization is due for deletion" && n != 1 {
 				t.Errorf("%d steps, it tried the others too", n)
 			}
-			if c.name != "the organization is suspended" && o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+			if c.name != "the organization is due for deletion" && o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
 				t.Fatal("not erased")
 			}
 			c.check(e)
@@ -670,6 +670,8 @@ func TestPurgesReadOneWorkspace(t *testing.T) {
 	noErr(t, "snapshot", tx.QueryRow(`SELECT COUNT(*) FROM drive_blob_retire`).Scan(&n))
 	o.fill(t, o.teamB.ID, "", "other-", 3000, false)
 	o.fill(t, o.teamB.ID, "", "gone-", 3000, true)
+	o.exec(t, `INSERT INTO drive_shares(id,workspace,resource_kind,resource_id,principal_kind,principal_id,role,created_by,created)
+SELECT 'other-share-'||i,?,'folder','other-folder-'||i,'user','b2','reader','b1','now' FROM generate_series(1,3000) i`, o.teamB.ID)
 	cfg := o.cfg
 	cfg.DSN += "&enable_seqscan=off" // tables this small are read whole otherwise
 	d, err := drive.OpenMulti(o.ctx, testdb.Open(t, cfg), testdb.Key)
@@ -692,10 +694,10 @@ func TestPurgesReadOneWorkspace(t *testing.T) {
 		}
 		before := strings.Join(strs(t, o.db, `SELECT DISTINCT virtualtransaction FROM pg_locks WHERE mode='SIReadLock'`), ",")
 		noErr(t, c.name, c.run())
-		much := strs(t, o.db, `SELECT c.relname||' '||l.locktype||' '||COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace
+		much := strs(t, o.db, `SELECT c.relname||' '||l.locktype||' '||COUNT(DISTINCT (l.page,l.tuple)) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_namespace n ON n.oid=c.relnamespace
 LEFT JOIN pg_index i ON i.indexrelid=c.oid JOIN pg_class o ON o.oid=COALESCE(i.indrelid,c.oid)
-WHERE l.mode='SIReadLock' AND n.nspname=current_schema() AND o.relname IN ('drive_folders','drive_files')
-AND l.virtualtransaction<>ALL(string_to_array('`+before+`',',')) GROUP BY c.relname,l.locktype HAVING l.locktype='relation' OR COUNT(*)>12 ORDER BY 1`)
+WHERE l.mode='SIReadLock' AND n.nspname=current_schema() AND o.relname IN ('drive_folders','drive_files','drive_shares')
+AND l.virtualtransaction<>ALL(string_to_array('`+before+`',',')) GROUP BY c.relname,l.locktype HAVING l.locktype='relation' OR COUNT(DISTINCT (l.page,l.tuple))>12 ORDER BY 1`)
 		if len(much) > 0 {
 			t.Errorf("%s reads others' too: %v", c.name, much)
 		}

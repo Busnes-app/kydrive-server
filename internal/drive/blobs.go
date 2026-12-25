@@ -96,7 +96,7 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 	st = objects.Scope(st, k.org)
 	ctx, cancel, inTime := fenceWrite(ctx)
 	defer cancel()
-	w, err := st.Create(ctx)
+	w, err := st.Create(ctx, name)
 	if err != nil {
 		return v, err
 	}
@@ -115,7 +115,7 @@ func writeObject(ctx context.Context, st objects.Store, k Keys, name, bind strin
 	if err := inTime(); err != nil {
 		return v, err
 	}
-	if err = w.Publish(name); err != nil {
+	if err = w.Publish(); err != nil {
 		return v, err
 	}
 	return Version{Digest: hex.EncodeToString(h.Sum(nil)), Size: n}, nil
@@ -224,10 +224,11 @@ func RemoveOrgBlobs(st objects.Store, blobs []OrgBlob) error {
 }
 
 // OrphanGrace is the age SweepOrphans leaves every blob alone for: the longest a blob can wait
-// for its commit, or for the answer to one that was lost. S3 dates a multipart object from its
+// for its commit, or for the answer to one that was lost, and a quarter of an hour, as a write that
+// landed at the end of WriteFence still has its commit before it. S3 dates a multipart object from its
 // start, so a long upload is already old when it lands, but only multi-tenant installs use S3, and
 // there MaxWriteAge bounds it. A single-tenant blob is a local file, dated by its last write.
-func OrphanGrace() time.Duration { return WriteFence() }
+func OrphanGrace() time.Duration { return WriteFence() + 15*time.Minute }
 
 // SweepOrphans removes staging files left by a crash and blobs no version names. Only files
 // older than grace are touched, so an upload between its rename and its commit is safe; only

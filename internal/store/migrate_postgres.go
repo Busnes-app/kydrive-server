@@ -43,7 +43,7 @@ var migrationTables = []string{
 	"drive_vault_versions", "drive_vault_bindings", "drive_vault_rooms", "drive_vault_editor_blobs",
 	"drive_vault_recovery",
 	"drive_vault_uploads", "drive_vault_upload_segments", "drive_vault_file_states",
-	"drive_vault_version_purges", "drive_vault_nonces", "drive_vault_retired_rooms", "drive_vault_feed",
+	"drive_vault_version_purges", "drive_vault_nonces", "drive_vault_retired_rooms", "drive_vault_feed", "drive_vault_unplaced",
 	"drive_vault_intents",
 	"drive_vault_notices", "drive_vault_restart_reports", "drive_vault_selfcheck", "drive_vault_window_probes",
 	"drive_completions",

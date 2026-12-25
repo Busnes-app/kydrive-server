@@ -22,10 +22,10 @@ const json = (v: unknown, status = 200, headers: Record<string, string> = {}) =>
 
 type Member = { user: string; fingerprint: string; role: string };
 type Rec = { vault: string; sequence: number; signer: string; change?: string; state: { members: Member[] } };
-type Op = { vault: string; file: string; action: string; kind: string; parent?: string; name?: string };
+type Op = { vault: string; file: string; action: string; revision?: number; kind: string; parent?: string; name?: string };
 // A feed entry is a tree statement or a manager's restart into a later epoch.
 // intent is the write's intent ID, which the fake server keeps with the entry it committed.
-type FeedEntry = { seq: number; op?: Op; restart?: { epoch: number } & Record<string, unknown>; intent?: string };
+type FeedEntry = { seq: number; op?: Op; version?: { file: string; number: number }; restart?: { epoch: number } & Record<string, unknown>; intent?: string };
 type Head = { log: string; sequence: number };
 export const feedLog = (vault: string, epoch: number) => epoch === 0 ? 'feed-' + vault : `feed-${vault}-${epoch}`;
 type Node = { id: string; kind: string; parent: string; state: string; latest: number; sealed: string };
@@ -40,6 +40,7 @@ export class FakeVault {
   versions = new Map<string, { manifest: Record<string, unknown>; bytes: Uint8Array }>();
   uploads = new Map<string, { vault: string; file: string; manifest: Record<string, unknown>; parts: Uint8Array[]; done?: boolean }>();
   members: { user_id: string; name: string; role: string }[] = [];
+  gone: string[] = []; // erased accounts
   bound = new Map<string, string>();
   bindStatus = 204;
   requests: { method: string; url: string; headers: Record<string, string>; body: Uint8Array }[] = [];
@@ -62,6 +63,7 @@ export class FakeVault {
   conflicts = 0;
   closed: number[] = [];
   private tree = new Map<string, Node>();
+  private purgedVersions = new Set<string>();
   private cursor = 0;
   private said = new Set<string>(); // every statement in the verified feed
   // confirmed: as the adapter, nothing is listed or signed until the device showed the feed.
@@ -283,6 +285,8 @@ export class FakeVault {
       if (notice?.restore_id === 'refused') return { code: 'restore_notice' };
       return { code: 'ok', restart: { from: { log, sequence: at }, lost: pin ?? cp?.head, epoch: this.epoch + 1, signer: this.user, ...notice ? { notice: notice.restore_id } : {} } };
     }
+    // As a read-only device: it asks for no cancellation and pins and records nothing.
+    const reading = (input.Config as { read_only?: boolean }).read_only === true;
     if (this.readSeen) await t.seenHeads('null');
     const scripted = this.outcomes.shift();
     // As the adapter: the tree is installed whenever a head is shown, a held one's too.
@@ -292,7 +296,7 @@ export class FakeVault {
     const dead = cancelled.map(id => this.signed.get(id) ?? id);
     if (entries.some(e => e.intent && dead.includes(this.signed.get(e.intent) ?? e.intent))) return { code: 'cancelled_saved' };
     let held = false;
-    for (const key of Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
+    for (const key of reading ? [] : Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
       const id = key.split(':').at(-1)!;
       try { if ((JSON.parse(localStorage.getItem(key)!) as { intent_id: string }).intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
       if (entries.some(e => e.intent === id)) { localStorage.removeItem(key); continue; }
@@ -305,7 +309,7 @@ export class FakeVault {
     // As the device: a restart past this browser's floor opens only with its own hash acknowledged.
     const restart = entries.filter(e => e.restart).at(-1)?.restart, ack = 'restart-' + this.epoch;
     if (pin && pin.log !== log && !(input.Acknowledge as string[]).includes(ack)) return { code: 'ack_required', ack, acknowledge: restart };
-    localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
+    if (!reading) localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
     if (this.crashAfterFloor && !pin) { this.crashAfterFloor = false; throw new Error('the page stopped'); }
     this.confirmed = true;
     return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...this.reduceUnfloored && !pin && { reduced: true } };
@@ -387,6 +391,7 @@ export class FakeVault {
           this.cursor = e.seq;
           this.confirmed = false;
           if (e.restart) { this.epoch = e.restart.epoch; this.epochStart = e.seq - 1; this.epochs.push(this.epoch); continue; }
+          if (e.version) this.tree.get(e.version.file)!.latest = e.version.number;
           if (!e.op) continue; // a version's revision entry
           this.said.add(JSON.stringify(e.op));
           const op = e.op, node = this.tree.get(op.file);
@@ -394,14 +399,22 @@ export class FakeVault {
           else if (op.action === 'move' && node) Object.assign(node, { parent: op.parent ?? '', sealed: op.name });
           else if (op.action === 'trash' && node) node.state = 'trashed';
           else if (op.action === 'restore' && node) node.state = 'live';
+          else if (op.action === 'purge' && op.revision) this.purgedVersions.add(`${op.file}:${op.revision}`);
           else if (op.action === 'purge') this.tree.delete(op.file);
         }
         return { head: { sequence: this.cursor, hash: 'x' }, cursor: this.cursor };
       }
+      case 'localSeal': if (this.locked) throw new Error('locked'); return toBase64(xor(enc.encode(JSON.stringify(input))));
+      case 'localOpen': {
+        const n = JSON.parse(dec.decode(xor(fromBase64(String(input.Sealed))))) as Record<string, unknown>;
+        if (this.locked || n.Vault !== input.Vault || n.Device !== input.Device) throw new Error('The note cannot be opened');
+        return n.Note;
+      }
       case 'treeHolds': { if (!this.confirmed) throw new Error('unconfirmed tree'); return JSON.stringify(this.versions.get(String(input.file))?.manifest) === JSON.stringify(input); }
       case 'treeHoldsOp': if (!this.confirmed) throw new Error('unconfirmed tree'); return this.said.has(JSON.stringify(input));
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
-      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID() };
+      case 'treeVersions': { if (!this.confirmed) throw new Error('unconfirmed tree'); const f = String(input.File), n = this.tree.get(f)?.latest ?? 0; return Array.from({ length: n }, (_, i) => ({ number: n - i, size: 1536 })).filter(v => !this.purgedVersions.has(`${f}:${v.number}`)); }
+      case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, revision: input.Revision, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID() };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
       case 'sealEnd': {
         const h = this.handles.get(Number(input.Handle))!;
@@ -511,6 +524,8 @@ export class FakeVault {
       return json({ head: { log: 'seen-0', sequence: this.seenWitness, hash: 'h' + this.seenWitness }, issued_ms: Date.now() + this.clock, ...this.seenRestored && { restored_ms: this.seenRestored }, signature: 'c2ln' });
     }
     if ((m = path.match(/^\/api\/vault-witness\/(.+)$/))) {
+      if (!headers['kydrive-vault']) return json({ error: 'KyDrive was updated. Reload the page to go on.' }, 400);
+      if (!decodeURIComponent(m[1]).includes(headers['kydrive-vault'])) return json({ error: 'Not found' }, 404);
       const log = decodeURIComponent(m[1]);
       const signed = () => { const cp = this.checkpoints.get(log)!; return json({ ...cp, issued_ms: cp.issued_ms + this.clock }); };
       if (method === 'GET') return this.checkpoints.has(log) ? signed() : json({ error: 'Not found' }, 404);
@@ -522,10 +537,12 @@ export class FakeVault {
       const [, vault, rest] = m;
       const recs = this.records.get(vault) ?? [];
       if (rest === 'records' && method === 'POST' && this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
-      if (rest === 'records' && method === 'POST') { const r = text() as Rec; this.records.set(vault, [...recs, r]); return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' }); }
+      if (rest === 'records' && method === 'POST') { const r = text() as Rec, out = r.change === 'remove' && recs.at(-1)!.state.members.some(m => this.gone.includes(m.user) && !r.state.members.some(x => x.user === m.user));
+        if (r.change !== 'add' && !out && r.state.members.some(m => this.gone.includes(m.user))) return json({ error: 'Vault state changed' }, 409);
+        this.records.set(vault, [...recs, r]); return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' }); }
       if (rest === 'records') return json({ records: recs.slice(after), receipts: recs.slice(after).map(r => ({ log: 'log-' + vault, link: { sequence: r.sequence } })), head: { log: 'log-' + vault, sequence: recs.length, hash: 'h' + recs.length }, restored: this.restored.has(vault) });
       if (rest === 'workspace') { if (this.bindStatus === 204) this.bound.set(vault, text().workspace); return json(this.bindStatus === 204 ? null : { error: 'Workspace holds files' }, this.bindStatus); }
-      if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members, replayed: this.given.get(vault) ?? [] });
+      if (rest === 'workspace-members') return json({ workspace: this.bound.get(vault), members: this.members, gone: recs.at(-1)!.state.members.map(m => m.user).filter(u => this.gone.includes(u)), replayed: this.given.get(vault) ?? [] });
       if (rest === 'feed/receipts') {
         // Each epoch's links: its anchor, then its entries (a restart is the next epoch's link 2).
         const epoch = Number(new URL(url, 'http://x').searchParams.get('epoch') ?? 0), log = feedLog(vault, epoch);
@@ -601,10 +618,13 @@ export class FakeVault {
 // time, in the order asked, and is free again once a callback settles (a closed tab's too).
 export class FakeLocks {
   private tails = new Map<string, Promise<unknown>>();
+  private held = new Map<string, number>();
   asked: string[] = [];
-  request<T>(name: string, _options: unknown, callback: () => Promise<T>): Promise<T> {
+  request<T>(name: string, options: unknown, callback: (lock: object | null) => Promise<T>): Promise<T> {
     this.asked.push(name);
-    const run = (this.tails.get(name) ?? Promise.resolve()).then(() => callback());
+    if ((options as LockOptions).ifAvailable && this.held.get(name)) return Promise.resolve().then(() => callback(null));
+    this.held.set(name, (this.held.get(name) ?? 0) + 1);
+    const run = (this.tails.get(name) ?? Promise.resolve()).then(() => callback({ name })).finally(() => { this.held.set(name, this.held.get(name)! - 1); });
     this.tails.set(name, run.catch(() => {}));
     return run;
   }
@@ -615,4 +635,40 @@ export function installLocks(): FakeLocks {
   const locks = new FakeLocks();
   Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
   return locks;
+}
+
+// FakeFolder is a folder the person picked (File System Access), in memory. As the browser: what a
+// writable got shows only after close, and a missing name is a NotFoundError. full: the disk is.
+export class FakeFolder {
+  full = false;
+  private readonly at = new Map<string, Uint8Array>();
+  private readonly dirs = new Set<string>(['']);
+  constructor(files: Record<string, string> = {}) { for (const [p, c] of Object.entries(files)) this.write(p, c); }
+  write(path: string, content: string) { this.at.set(path, enc.encode(content)); for (let d = path; d; d = d.slice(0, Math.max(0, d.lastIndexOf('/')))) if (d !== path) this.dirs.add(d); }
+  remove(path: string) { this.at.delete(path); }
+  files(): Record<string, string> { return Object.fromEntries([...this.at].map(([p, c]) => [p, dec.decode(c)])); }
+  get handle(): FileSystemDirectoryHandle { return this.dir(''); }
+  private dir(path: string): FileSystemDirectoryHandle {
+    const join = (n: string) => path ? `${path}/${n}` : n, none = () => new DOMException('none', 'NotFoundError');
+    return {
+      getDirectoryHandle: async (n: string, o?: { create?: boolean }) => { const p = join(n); if (!this.dirs.has(p)) { if (!o?.create) throw none(); this.dirs.add(p); } return this.dir(p); },
+      getFileHandle: async (n: string, o?: { create?: boolean }) => {
+        const p = join(n);
+        if (this.dirs.has(p)) throw new DOMException('a folder', 'TypeMismatchError');
+        if (!this.at.has(p)) { if (!o?.create) throw none(); this.at.set(p, new Uint8Array()); }
+        return {
+          getFile: async () => ({ size: this.at.get(p)!.length }),
+          createWritable: async () => {
+            const parts: Uint8Array[] = [];
+            return {
+              write: async (b: Uint8Array | Blob) => { if (this.full) throw new DOMException('full', 'QuotaExceededError'); parts.push(ArrayBuffer.isView(b) ? b as Uint8Array : enc.encode('a list'));  },
+              abort: async () => {},
+              close: async () => { const all = new Uint8Array(parts.reduce((n2, x) => n2 + x.length, 0)); let i = 0; for (const x of parts) { all.set(x, i); i += x.length; } this.at.set(p, all); },
+            };
+          },
+        };
+      },
+      removeEntry: async (n: string) => { this.at.delete(join(n)); },
+    } as unknown as FileSystemDirectoryHandle;
+  }
 }

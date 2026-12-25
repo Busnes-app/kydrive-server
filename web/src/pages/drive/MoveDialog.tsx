@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Dialog } from '../../components/Dialog';
 import { Alert } from '../../components/Alert';
+import { KnownEncrypted, knownVault } from '../../vault/known';
 import { change, folder, list, type DriveFile, type Folder, type Workspace } from './client';
 
 export type Item = { kind: 'file'; file: DriveFile } | { kind: 'folder'; folder: Folder };
+const REFUSED = new KnownEncrypted().message;
 export type Mode = 'rename' | 'move' | 'copy';
 
 function descendants(folders: Folder[], root: string): Set<string> {
@@ -12,9 +14,12 @@ function descendants(folders: Folder[], root: string): Set<string> {
   return out;
 }
 
-export function MoveDialog({ mode, item, workspaceID, workspaces, onClose, onDone }: { mode: Mode; item: Item; workspaceID: string; workspaces: Workspace[]; onClose: () => void; onDone: () => void }) {
+// Nothing readable is copied or moved into a workspace that is encrypted, or that this browser knows as
+// encrypted for user whatever the server says now, and none of its readable folders are listed.
+export function MoveDialog({ mode, item, user = '', workspaceID, workspaces, onClose, onDone }: { mode: Mode; item: Item; user?: string; workspaceID: string; workspaces: Workspace[]; onClose: () => void; onDone: () => void }) {
   const original = item.kind === 'file' ? item.file : item.folder;
-  const writable = workspaces.filter(w => w.role === 'editor' || w.role === 'manager');
+  const encrypted = (id: string) => !!workspaces.find(w => w.id === id)?.vault || knownVault(user, id) !== null;
+  const writable = workspaces.filter(w => (w.role === 'editor' || w.role === 'manager') && !encrypted(w.id));
   // Moving a file across workspaces needs manager rights on the source; copying does not.
   const crossWorkspace = item.kind === 'file' && (mode === 'copy' || (mode === 'move' && workspaces.find(w => w.id === workspaceID)?.role === 'manager'));
   const [name, setName] = useState(original.name);
@@ -28,12 +33,14 @@ export function MoveDialog({ mode, item, workspaceID, workspaces, onClose, onDon
     if (mode === 'rename') return;
     let live = true;
     setFolders([]);
+    if (encrypted(target)) { setError(REFUSED); return; }
     list(`/api/drive/workspaces/${target}/folders`, folder).then(fs => { if (live) setFolders(fs); }).catch(e => { if (live) setError(e instanceof Error ? e.message : 'Folders unavailable'); });
     return () => { live = false; };
   }, [mode, target]);
   const hidden = item.kind === 'folder' ? descendants(folders, item.folder.id) : new Set<string>();
   const verb = { rename: 'Rename', move: 'Move', copy: 'Copy' }[mode];
   async function submit() {
+    if (encrypted(target) || encrypted(workspaceID)) { setError(REFUSED); return; }
     setBusy(true); setError('');
     try {
       if (item.kind === 'folder') await change(`/api/drive/folders/${item.folder.id}/location`, 'PUT', { parent, name });

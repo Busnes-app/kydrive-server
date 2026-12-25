@@ -87,7 +87,7 @@ pins the S3 version of every blob the database references. The deposit refuses a
 without versioning (it probes with one object under `<app>/versioning-probe/`, since the hosted
 key may not read the bucket's versioning setting), and a referenced blob that has no current version or the wrong size.
 Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
-An org purge hides that org's blobs behind delete markers, and the lifecycle expires them 35
+An org purge hides that org's blobs behind delete markers, and the lifecycle expires them 32
 days later. The purge also destroys the org key, and the next poll that reports the org
 deleted purges a restored copy again.
 
@@ -131,7 +131,7 @@ is sent and cleared only in the transaction that repoints the database to it, so
 between the write and the repoint leaves it recorded for the next run to hide; a copy that failed, timed out or is not
 wanted stays recorded, and the restore hides it and confirms it is no longer current before it
 reports success. If it cannot, the command fails: rerun it before importing. The records go
-with the import, and the cell rechecks them for 35 days. It refuses a pinned version that is gone. The drill writes nothing. It
+with the import, and the cell rechecks them for 32 days. It refuses a pinned version that is gone. The drill writes nothing. It
 checks that every pinned version exists at its size, then reads the smallest one back whole
 and checks its length (and its MD5, for a single-part upload). It does not decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
@@ -264,18 +264,24 @@ and member lists from the time of the backup.
    database doesn't name it any more. Usually a server deletes such files within an hour. After step 3
    it doesn't, and logs `ALERT restore: the clean-up of files … is held since a restore` once an hour
    instead. `missing-files` counts them for each organization (`not in the database`), and `newest`
-   says until when they were saved. When nobody needs them any more, let the server delete them:
+   says until when they were saved. A file younger than about three hours is `too new to say`, so a run
+   soon after the restore can show 0: run it again later, before you decide. When nobody needs them any
+   more, let the server delete them:
 
    ```sh
-   /app/kydrive-server release-file-clean-up -restore-id <the same label as in step 3> \
-     -reason "<why they are not needed>"
+   /app/kydrive-server release-file-clean-up            # only says which cell, which restore and when
+   /app/kydrive-server release-file-clean-up -confirm <the cells of KY_CELLS> \
+     -restore-id <the same label as in step 3> -reason "<why they are not needed>"
    ```
 
-   It can run beside the servers, and the platform log keeps the reason. Until then:
+   It can run beside the servers, and the platform log keeps the reason. It refuses until KyDrive has
+   read KyIdentity's lists from the start (customers are served then). Until the release:
 
-   - No other leftover is deleted either, such as what a broken upload left behind. The bucket grows a little.
-   - An erased person's files are deleted as always, but the erasure isn't counted as complete: it waits for
-     the first clean-up after the release.
+   - No other file that the database doesn't name is deleted either, and a write that was unclear at the
+     backup stays as it is. The bucket grows a little. Unfinished uploads (`staging/`) are cleaned up as always.
+   - An erasure is carried out as always and counts as done. Only the date on which the storage loses the
+     hidden files waits, for the first clean-up after the release. `GET /api/drive/erasure-status` says so
+     (`storage_erasure_waits_for`, `held_since_restore`).
    - A server from an older release doesn't know this rule and deletes them. Start none on this database.
 
 If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
@@ -369,6 +375,12 @@ Somebody who was removed from the folder after the backup, but still has access 
 the restored list too. They get what they could already read at the time of the backup, and nothing
 newer. This ends when the later records are back, or when the folder has been opened and they are removed again.
 
+**A workspace whose encrypted folder isn't in the backup** is refused in every browser that has shown the folder
+before: "This isn't the encrypted folder this browser knows". Find out first whether a later backup has it.
+If it is really lost, a manager starts a new one there by typing the workspace's name. The other members
+then clear this site's data in their browsers and sign in again; on a self-hosted server they need
+their recovery key for that.
+
 ## Finding and bringing back missing file content
 
 `kydrive-server missing-files` looks up the content of everything the database names: file
@@ -398,15 +410,17 @@ printed. If some could not be checked, the reason is on standard error and the e
 run it again.
 
 `not in the database` are files that no row names. After a restore they are what was saved after the backup;
-`newest` says until when. The server's hourly clean-up deletes such files, on a hosted
-database only after `release-file-clean-up` (step 7 above). A hosted bucket keeps what it
+`newest` says until when. The server's hourly clean-up deletes such files. Only after
+`fence-restored-database` does it wait for `release-file-clean-up` (step 7 above); restoring a capsule
+sets no such hold. A hosted bucket keeps what it
 deletes until the lifecycle rule for noncurrent versions removes it; a data directory doesn't, so copy `blobs/` before you
 start a server on a restored database if you still need them. Without a restore a few such files are
-normal. One that may belong to a save that is still running is `too new to say`.
+normal. One that may belong to a save that is still running, so every file younger than about three hours,
+is `too new to say`: soon after a restore run it again later.
 
 To bring one back on a hosted cell, use an operator's credentials for the bucket. The
 server's own key may not delete versions. A plain delete leaves the bytes in the bucket, behind a
-delete marker, until the lifecycle rule for noncurrent versions removes them after 35 days.
+delete marker, until the lifecycle rule for noncurrent versions removes them after 32 days.
 
 1. Set the bucket and the key, copied from `object=`:
 

@@ -27,7 +27,8 @@ const uploadLimit int64 = 128 << 20
 
 func (s *Server) driveRoutes() {
 	if s.multi() {
-		s.mux.HandleFunc("GET /api/export", s.requireAuthenticated(s.driveExport))
+		s.mux.HandleFunc("GET /api/export", s.requireAuthenticated(unhurried(s.driveExport)))
+		s.mux.HandleFunc("GET /api/export/workspaces", s.requireAuthenticated(s.exportWorkspaces))
 	}
 	s.mux.HandleFunc("GET /api/drive/status", s.platformAdmin(s.driveStatus))
 	if s.multi() {
@@ -143,7 +144,7 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		status, message = 503, storageGrantPending(w, err)
 	case errors.Is(err, drive.ErrUnclear):
 		status, message = 503, "The server can't tell yet whether this was saved. Check before you try again"
-	case qmark.Interrupted(err) != "": // every attempt was interrupted and nothing was kept
+	case qmark.Interrupted(err) != "", qmark.TimedOut(err): // nothing was kept
 		s.writeUnavailable(w, err)
 		return
 	}
@@ -755,7 +756,8 @@ func (s *Server) driveStatus(w http.ResponseWriter, r *http.Request) {
 // estimate of when the hidden objects leave storage, never a deletion receipt or a latest
 // deletion time: it holds only if the bucket's noncurrent-version rule is in force and the
 // provider did not commit a write after KyDrive gave up on it. storage_erasure_due_basis says
-// so in every reply that carries a date, and a date can be withdrawn (drive.ReconcileWrites).
+// so in every reply that carries a date, and a date can be withdrawn (drive.ReconcileWrites). While a
+// restore holds the clean-up of files, the reply says which one and what ends that.
 func (s *Server) driveErasureStatus(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	org, subject := q.Get("org"), q.Get("subject")
@@ -782,6 +784,9 @@ func (s *Server) driveErasureStatus(w http.ResponseWriter, r *http.Request) {
 	if st.StorageDue != nil {
 		out["storage_erasure_due_at"] = st.StorageDue.Format(time.RFC3339)
 		out["storage_erasure_due_basis"] = "conditional_lifecycle_estimate"
+	} else if st.Held != "" {
+		out["storage_erasure_waits_for"] = "release-file-clean-up"
+		out["held_since_restore"] = st.Held
 	}
 	s.writeJSON(w, http.StatusOK, out)
 }

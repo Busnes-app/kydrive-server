@@ -39,7 +39,7 @@ func contract(t *testing.T, st objects.Store) {
 	if _, err := read("missing"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a missing object: %v", err)
 	}
-	w, err := st.Create(ctx)
+	w, err := st.Create(ctx, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func contract(t *testing.T, st objects.Store) {
 	if _, err := read("a"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a draft is visible before Publish: %v", err)
 	}
-	if err := w.Publish("a"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := read("a"); err != nil || got != "hello" {
@@ -60,16 +60,16 @@ func contract(t *testing.T, st objects.Store) {
 		t.Fatal("Discard after Publish removed the object")
 	}
 
-	w, _ = st.Create(ctx)
+	w, _ = st.Create(ctx, "a")
 	io.WriteString(w, "replaced")
-	if err := w.Publish("a"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := read("a"); got != "replaced" {
 		t.Fatalf("Publish over an object left %q", got)
 	}
 
-	w, _ = st.Create(ctx)
+	w, _ = st.Create(ctx, "b")
 	io.WriteString(w, "dropped")
 	if err := w.Discard(); err != nil {
 		t.Fatal(err)
@@ -79,9 +79,8 @@ func contract(t *testing.T, st objects.Store) {
 	}
 
 	for _, bad := range []string{"", ".hidden", "a/b", `a\b`, ".."} {
-		w, _ := st.Create(ctx)
-		if err := w.Publish(bad); err == nil {
-			t.Errorf("published under %q", bad)
+		if _, err := st.Create(ctx, bad); err == nil {
+			t.Errorf("created %q", bad)
 		}
 		if _, err := st.Open(ctx, bad); err == nil {
 			t.Errorf("opened %q", bad)
@@ -117,7 +116,7 @@ func TestDir(t *testing.T) {
 func TestDirFilesAsBefore(t *testing.T) {
 	root := t.TempDir()
 	st := objects.Dir(root)
-	w, err := st.Create(context.Background())
+	w, err := st.Create(context.Background(), "name")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +125,7 @@ func TestDirFilesAsBefore(t *testing.T) {
 	if len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), ".upload-") {
 		t.Fatalf("draft files: %v", entries)
 	}
-	if err := w.Publish("name"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(filepath.Join(root, "name"))
@@ -153,23 +152,23 @@ func treeContract(t *testing.T, tr objects.Tree) {
 		t.Fatalf("a new tree lists %v", got)
 	}
 	for _, name := range []string{"one", "two"} {
-		w, err := tr.Sub(name).Create(ctx)
+		w, err := tr.Sub(name).Create(ctx, "segment")
 		if err != nil {
 			t.Fatal(err)
 		}
 		io.WriteString(w, name)
-		if err := w.Publish("segment"); err != nil {
+		if err := w.Publish(); err != nil {
 			t.Fatal(err)
 		}
 	}
 	contract(t, tr.Sub("three"))
 	// A Sub with no objects may vanish from List (S3 has no empty directories), so the
 	// contract, which empties "three", is followed by one more object there.
-	w, err := tr.Sub("three").Create(ctx)
+	w, err := tr.Sub("three").Create(ctx, "segment")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Publish("segment"); err != nil {
+	if err := w.Publish(); err != nil {
 		t.Fatal(err)
 	}
 	if got := subs(); !slices.Equal(got, []string{"one", "three", "two"}) {
@@ -193,7 +192,7 @@ func treeContract(t *testing.T, tr objects.Tree) {
 		if err := tr.RemoveAll(ctx, bad); err == nil {
 			t.Errorf("RemoveAll(%q)", bad)
 		}
-		if _, err := tr.Sub(bad).Create(ctx); err == nil {
+		if _, err := tr.Sub(bad).Create(ctx, "segment"); err == nil {
 			t.Errorf("Sub(%q) took a draft", bad)
 		}
 	}

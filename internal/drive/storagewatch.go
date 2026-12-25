@@ -112,7 +112,8 @@ func keyOrg(key string) string {
 
 // ReconcileWrites hides each unresolved publish once it has settled, and rechecks it on every
 // pass until the bucket lifecycle would have expired it. A key found current is hidden again,
-// reopens the storage dates of its org it may affect, and raises an alert.
+// reopens the storage dates of its org it may affect, and raises an alert. It waits while a restore holds
+// the clean-up of files.
 func (s *Store) ReconcileWrites(ctx context.Context) error {
 	if s.storage == nil {
 		return nil
@@ -120,6 +121,10 @@ func (s *Store) ReconcileWrites(ctx context.Context) error {
 	// A bulk restore's copies are recorded here while it holds the fence: hidden only if it
 	// lapses (restorefence.go).
 	if fenced, err := s.restoreFenced(ctx, s.db); err != nil || fenced {
+		return err
+	}
+	// After a restore a write that was unclear at the backup may be a saved file (held_files.go).
+	if _, held, err := FilesHeld(ctx, s.db); err != nil || held {
 		return err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT key,org,at,hidden FROM drive_unresolved_writes ORDER BY at,key`)

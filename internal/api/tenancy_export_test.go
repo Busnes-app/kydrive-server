@@ -98,7 +98,7 @@ func TestExportOnlySessionAndPersonalArchive(t *testing.T) {
 	f.exportOnly = true
 	w := ssoLogin(t, m.srv, f, "alice", "export")
 	cookie := sessionCookie(w)
-	if w.Code != 302 || cookie == nil || w.Header().Get("Location") != "/api/export" {
+	if w.Code != 302 || cookie == nil || w.Header().Get("Location") != "/" {
 		t.Fatalf("export login: %d %s", w.Code, w.Body)
 	}
 	sess, err := m.st.Sessions().GetSession(ctx, crypto.SHA256Hex([]byte(cookie.Value)))

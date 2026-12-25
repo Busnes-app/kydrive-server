@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -49,6 +50,10 @@ func (s *Server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	if decodeDrive(r, &in) != nil || in.State == "" || len(in.State) > 256 {
 		s.driveError(w, drive.ErrInvalid)
+		return
+	}
+	if sess, _ := r.Context().Value(sessionKey{}).(*store.Session); sess != nil && sess.ExportOnly && in.Platform != drive.VaultBrowserPlatform {
+		s.writeAuthFailure(w, auth.ErrExportOnly)
 		return
 	}
 	redirect := in.Redirect
@@ -371,6 +376,9 @@ func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string
 		return drive.DevicePrincipal{}, false
 	case errors.Is(err, drive.ErrDenied):
 		s.writeError(w, 401, "Invalid device credential")
+		return drive.DevicePrincipal{}, false
+	case errors.Is(err, drive.ErrExportOnly):
+		s.writeError(w, http.StatusForbidden, "Only personal data export is available")
 		return drive.DevicePrincipal{}, false
 	case err != nil:
 		s.writeUnavailable(w, err)

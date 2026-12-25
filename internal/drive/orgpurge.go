@@ -512,10 +512,12 @@ SELECT blob FROM drive_public_links WHERE org_id=?1 AND blob<>'' AND released=0`
 
 // ErasureStatus is how far an org purge or a member erasure has gone. Done means its rows
 // are gone (for an org, its key too). StorageDue is when its objects leave object storage: an
-// estimate from the bucket lifecycle, not a deletion receipt; nil while not yet known.
+// estimate from the bucket lifecycle, not a deletion receipt; nil while not yet known. Held is the restore
+// whose hold on the clean-up of files (held_files.go) keeps the date back, or "".
 type ErasureStatus struct {
 	Done       bool
 	StorageDue *time.Time
+	Held       string
 }
 
 func erasureStatus(done bool, due sql.NullInt64) ErasureStatus {
@@ -536,7 +538,18 @@ func (s *Store) OrgPurgeStatus(ctx context.Context, org string) (ErasureStatus, 
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErasureStatus{}, ErrNotFound
 	}
-	return erasureStatus(purged == 1, due), err
+	if err != nil {
+		return ErasureStatus{}, err
+	}
+	st := erasureStatus(purged == 1, due)
+	if st.Done && st.StorageDue == nil { // only a publish of unclear outcome is held (ReconcileWrites)
+		var unclear bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_unresolved_writes WHERE org=? AND hidden=0)`, org).Scan(&unclear); err != nil || !unclear {
+			return st, err
+		}
+		st.Held, _, err = FilesHeld(ctx, s.db)
+	}
+	return st, err
 }
 
 // MemberErasureStatus reports a recorded Delete everything by its KyIdentity subject; it is
@@ -549,17 +562,32 @@ e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&l
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErasureStatus{}, ErrNotFound
 	}
-	return erasureStatus(left == 0, due), err
+	if err != nil {
+		return ErasureStatus{}, err
+	}
+	st := erasureStatus(left == 0, due)
+	if st.Done && st.StorageDue == nil {
+		st.Held, _, err = FilesHeld(ctx, s.db)
+	}
+	return st, err
+}
+
+// erasable is true while org row $O can carry out an erasure: it is active or suspended, with KyDrive on
+// or off, as nobody would be left to ask for it again, and its status was read lately and is not held. One
+// due for deletion waits: it goes as a whole, or comes back.
+func erasable(o string) string {
+	return o + `.status IN ('active','suspended') AND NOT ` + orgHeld(o) + ` AND ` + orgsRead(OrgsPurgeAge)
 }
 
 // EraseMembers carries out every recorded Delete everything (drive_erasures) whose account is
-// still here and whose org is active and enabled (D11), one member per transaction. Each
+// still here and whose org can take it (erasable), one member per transaction. Each
 // topmost shared item of the member's My files moves, with its subtree and its person and group
 // shares, into a "Handover from" folder in the My files of its
 // successor: the other active member its share records name with the strongest role, then
 // the earliest account. Guest links on moved items are revoked. Everything else of the
 // member's goes: My files, credentials, devices, links they made, their shares, their
-// memberships and their account. It returns the blobs left unreferenced.
+// memberships and their account. Only their public vault keys stay, while a vault of the others
+// names them (DropGoneKeys). It returns the blobs left unreferenced.
 func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
@@ -568,7 +596,7 @@ func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 		return nil, err // a bulk restore holds the fence: erase after it (restorefence.go)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT e.subject,u.id,e.org_id FROM drive_erasures e JOIN users u ON u.sso_provider='kysignon' AND u.sso_subject=e.subject AND u.org_id=e.org_id
-JOIN drive_orgs o ON o.id=e.org_id WHERE o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+` AND NOT `+waitsForHeir("u")+` ORDER BY e.revision`, s.heirsUnreadSince())
+JOIN drive_orgs o ON o.id=e.org_id WHERE `+erasable("o")+` AND NOT `+waitsForHeir("u")+` ORDER BY e.revision`, s.heirsUnreadSince())
 	if err != nil {
 		return nil, err
 	}
@@ -704,7 +732,7 @@ func (s *Store) erasing(ctx context.Context, tx *sql.Tx, e erasure) (erasure, er
 	}
 	err := tx.QueryRowContext(ctx, `SELECT u.org_id FROM users u
 WHERE u.id=? AND u.sso_subject=? AND EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id)
-AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND o.status='active' AND o.enabled=1 AND NOT `+orgHeld("o")+` AND `+orgsRead(OrgsPurgeAge)+`) AND NOT `+waitsForHeir("u"), e.user, e.subject, s.heirsUnreadSince()).Scan(&e.org)
+AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=u.org_id AND `+erasable("o")+`) AND NOT `+waitsForHeir("u"), e.user, e.subject, s.heirsUnreadSince()).Scan(&e.org)
 	if errors.Is(err, sql.ErrNoRows) {
 		return e, errErasureOver
 	}
@@ -809,7 +837,8 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 		{"", `DELETE FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_upload_receipts WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
-		{"", `DELETE FROM drive_vault_user_keys WHERE user_id=?1 AND org_id=?2`}, // their recovery rows cascade
+		{"", `DELETE FROM drive_vault_usage WHERE user_id=?1 AND org_id=?2`},                                          // their share of the allowance; the org's own row keeps the sum
+		{"", `UPDATE drive_vault_recovery SET recovery_copy=NULL,keyring_envelope='' WHERE user_id=?1 AND org_id=?2`}, // dropUnnamedKey below takes the public rest
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},
 		{"", `DELETE FROM drive_link_users WHERE link IN (SELECT id FROM drive_links WHERE created_by=?1)`},
 		{"links", `DELETE FROM drive_links WHERE created_by=?1`},
@@ -842,6 +871,16 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 			counts += fmt.Sprintf(" %s=%d", st.label, n)
 		}
 	}
+	if err := dropUnnamedKey(ctx, tx, org, user); err != nil {
+		return nil, err
+	}
+	var named bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_vault_user_keys WHERE org_id=? AND user_id=?)`, org, user).Scan(&named); err != nil {
+		return nil, err
+	}
+	if named {
+		counts += " vault_key=kept"
+	}
 	blobs = append(blobs, vaultBlobs...)
 	// HideErasureBlobs removes these after commit, and dates the erasure once each is gone.
 	if _, err := tx.ExecContext(ctx, `UPDATE drive_erasures SET erased_at=?,storage_erasure_due=NULL WHERE subject=? AND org_id=?`, s.now().UnixMilli(), subject, org); err != nil {
@@ -853,6 +892,10 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 	return blobs, event(WithOrg(ctx, org), tx, "system", "member.erased", user+purged+counts)
 }
 
+// keepsFiles is the principal test of who can take over what an erased member shared: user u has an
+// account that is not disabled. Whether their org is served now doesn't matter (erasable).
+const keepsFiles = `u.status IN ('active','` + UserPaused + `')`
+
 // heirShares are the share records of ?1's My files that name somebody who can keep the item,
 // with their rank. Records are read whether or not they work now: a deactivated owner's shares still
 // count, and an heir the app is turned off for is still an heir; links do not (organisation links are
@@ -862,7 +905,7 @@ var heirShares = `(SELECT x.resource_id,u.id AS heir,CASE x.role WHEN 'manager' 
 SELECT s.resource_id,s.principal_id AS uid,s.role FROM drive_shares s WHERE s.principal_kind='user' AND s.workspace=(SELECT workspace FROM drive_personal_workspaces WHERE owner=?1)
 UNION ALL SELECT s.resource_id,m.user_id,s.role FROM drive_shares s JOIN ` + groupMembers + ` m ON m.group_id=s.principal_id WHERE s.principal_kind='group' AND s.workspace=(SELECT workspace FROM drive_personal_workspaces WHERE owner=?1)) x
 JOIN users o ON o.id=?1 JOIN users u ON u.id=x.uid AND u.org_id=o.org_id
-WHERE u.id<>?1 AND u.status IN ('active','` + UserPaused + `') AND NOT ` + unread("u.id") + `)`
+WHERE u.id<>?1 AND ` + keepsFiles + ` AND NOT ` + unread("u.id") + `)`
 
 // toHandOn are the items in user's My files that somebody can keep.
 func (s *Store) toHandOn(ctx context.Context, q RowsQueryer, user string) ([]string, error) {
@@ -897,7 +940,7 @@ ORDER BY up.n DESC,h.strength DESC,h.since,h.heir LIMIT 1`, e.user, item, e.mine
 	if folders > 0 {
 		kind = "folder"
 	}
-	target, err := ensurePersonalIf(ctx, tx, heir, presentPrincipal("u.id"))
+	target, err := ensurePersonalIf(ctx, tx, heir, keepsFiles)
 	if err != nil {
 		return err
 	}

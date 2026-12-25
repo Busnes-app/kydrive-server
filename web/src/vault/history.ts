@@ -6,9 +6,9 @@
 export type History<R, K> = { records: R[]; keys: Record<string, K>; recovery: Record<string, unknown[]> };
 export type Histories = {
   get(user: string, vault: string): Promise<unknown>;
-  put(user: string, vault: string, history: History<unknown, unknown>): Promise<void>;
-  // forget drops every history of the account (a wipe) and refuses new ones, from every tab, until
-  // allow, at the account's next link.
+  put(user: string, vault: string, history: unknown): Promise<void>;
+  // forget drops everything kept for the account, the record of downloads (export.ts) too (a wipe),
+  // and refuses new entries, from every tab, until allow, at the account's next link.
   forget(user: string): Promise<void>;
   allow(user: string): Promise<void>;
 };

@@ -179,6 +179,11 @@ to one replica (with `maxSurge: 0` the one old pod stops before the new one star
 strategy to `Recreate`; restore the replica count and strategy once every pod runs the new
 release. Later releases roll as usual. See [VAULT-INTEGRATION.md](VAULT-INTEGRATION.md).
 
+**Deploy the release that keeps an erased member's public key without overlapping versions.** An
+older replica still deletes that key, and the encrypted workspaces the member was in then open for
+nobody. Stop every older replica before the first new one starts (scale to one with
+`maxSurge: 0`, or `Recreate`, as above).
+
 **Upgrade hosted fixtures to drive schema 45 offline.** Drain and stop every Drive replica
 before starting the new build, and bring all replicas back on the new version. A running
 older replica does not count the new upload reservations and must not share this database.
@@ -207,8 +212,17 @@ configuration fingerprint; credential rotation does not change the destination i
 Every object is under `<KYDRIVE_S3_PREFIX>/cells/<home_region>/orgs/<org_id>/` (owner, 2026-11-28: one bucket per cell can serve every suite app; a KyDrive purge, list or GC never addresses keys outside the prefix, `TestS3PurgeLeavesAnotherAppsObjectsInASharedBucket`; no live hosted install existed, so no object moved): `blobs/`, `staging/` or `view/`. The home is fixed after KyIdentity assigns it. The replica configuration check must approve the cell list before activation; a refused
 startup leaves serving cells and directory freshness untouched. Dropping a
 cell at a validated restart immediately blocks its existing principals and exports; a regioned KyPost
-peer resolves only through that org's `home_region`. Configure a bucket lifecycle rule to
-abort incomplete multipart uploads left by a killed process.
+peer resolves only through that org's `home_region`.
+
+The bucket needs an enabled lifecycle rule for the whole bucket that aborts incomplete multipart
+uploads after at most 3 days (`AbortIncompleteMultipartUpload`, `DaysAfterInitiation`). A killed
+process leaves such uploads; they cost storage and appear in no list of objects. No write of KyDrive
+lasts longer than three hours, so never set less than one day. Setting a lifecycle configuration
+replaces the whole one: add the rule to those the bucket has.
+
+A file larger than 64 MiB goes to the bucket in parts while it arrives, so an upload takes at most
+64 MiB in `<KY_DATA_DIR>/object-spool`. Drafts a killed process left there are removed hourly, once
+they are over two and a half hours old.
 
 Only a sealed blob of at most 64 MiB gets a hedged PUT. A primary still pending at the
 configured delay can start one second PUT, with the same key and sealed bytes. The first
@@ -223,11 +237,11 @@ started; `started` and wins are logged when the race ends. Events have sealed by
 but no object identifiers. Track them by replica; `started` also counts races that fail.
 
 A cancelled request may already have committed. In a versioned bucket, two commits leave
-one extra noncurrent version with the same bytes. Use the cell's 35-day noncurrent-version
+one extra noncurrent version with the same bytes. Use the cell's 32-day noncurrent-version
 lifecycle, subject to the [capsule retention requirements](RESTORE.md). Budget the sum of
-`sealed_bytes` on `started` events across all replicas over 35 days as extra provider storage
+`sealed_bytes` on `started` events across all replicas over 32 days as extra provider storage
 if every hedge commits; allow additional headroom for SDK retries after ambiguous responses.
-For example, 10 GiB/day of hedged bytes adds up to 350 GiB before that retry allowance.
+For example, 10 GiB/day of hedged bytes adds up to 320 GiB before that retry allowance.
 These copies affect the provider bill, not logical tenant quota. Check actual noncurrent
 bytes against the estimate during cell qualification.
 
@@ -235,7 +249,7 @@ An org purge hides every current object under the org prefix with plain deletes,
 delete markers. The server never deletes an object version or a marker, so it needs
 `s3:DeleteObject` and `s3:GetObjectVersion` but not `s3:DeleteObjectVersion`, matching the
 hosted policy; `bulk-restore` writes only fresh names (RESTORE.md). The deposit does not need
-`s3:GetBucketVersioning` either: it checks versioning with a probe object. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
+`s3:GetBucketVersioning` either: it checks versioning with a probe object. The bucket's 32-day noncurrent-version lifecycle is the only thing that erases
 the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
 Member erasure and file purges also use plain deletes.
 
@@ -259,18 +273,38 @@ marked purged without a storage estimate. Later passes hide the objects again. P
 `{"done": bool, "storage_erasure_due_at": RFC 3339, "storage_erasure_due_basis":
 "conditional_lifecycle_estimate"}`, and the date is absent until the objects are confirmed
 hidden. It is a conditional estimate, never a deletion receipt or a latest deletion time: it
-holds only while the bucket's 35-day noncurrent-version rule is in force and the provider
+holds only while the bucket's 32-day noncurrent-version rule is in force and the provider
 does not commit a write after KyDrive gave up on it. KyDrive cannot prove the second, so it
 records every S3 publish in its database before sending it and clears the record only once
 the service confirms it. If the database cannot take the record, the upload is refused and
 sent again by the client. A failed, timed-out or interrupted publish stays recorded, is
-hidden before any date in its org, and is rechecked for 35 days; dated purged orgs' prefixes are rechecked too. An object found current again is
+hidden before any date in its org, and is rechecked for 32 days; dated purged orgs' prefixes are rechecked too. An object found current again is
 hidden, its dates are withdrawn and given again later, and the server logs
 `ALERT storage:`, raises the `kydrive_storage_reappeared` counter and writes a
 `platform.storage_reappeared` platform event. Clocks of replicas, the worker and the
 provider are assumed within five minutes of each other. Erasures recorded before this release
 stay undated. Provider-managed backups need their own retention policy and become
 unreadable when the org key is destroyed.
+
+**What stays of an erased member.** Four things name them, and none of them opens a file:
+
+- their account ID in the signed records of every encrypted workspace of others that they were in or
+  changed: its members, and who made which change;
+- while such a workspace exists, their public encryption key and the public record of its replacements.
+  The other members need both to check that history and open the workspace. The `member.erased` audit
+  entry then ends with `vault_key=kept`. An hourly job deletes them once no workspace names the member
+  any more. After a restore it waits until every encrypted workspace of the organisation has its history
+  back or is deleted;
+- the erasure list: KyIdentity's ID for the account, the organisation and the times;
+- the activity log, with the account ID.
+
+The encrypted copy of their keys for the recovery key goes as soon as KyIdentity reports the erasure,
+before the rest of their data.
+
+The erased member gets no new key of an encrypted workspace: the next manager who opens it takes them
+out, and until then the server takes no other change that gives out a new key. One exception: a manager
+who has replaced their own key puts the new one in first, if no other manager can take anybody out.
+Otherwise nobody could change that workspace any more.
 
 Provider durability/read-after-write, cold-fetch costs,
 restore against object storage, real desktop clients and hosted Office remain unqualified.

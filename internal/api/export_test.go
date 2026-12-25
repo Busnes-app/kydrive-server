@@ -245,3 +245,6 @@ func SetVaultSelfCheckDeadlineForTest(d time.Duration) (undo func()) {
 	vaultSelfCheckDeadline = d
 	return func() { vaultSelfCheckDeadline = old }
 }
+
+// SetStatementLimitForTest ends each database statement of s's requests after d.
+func SetStatementLimitForTest(s *Server, d time.Duration) { s.statementLimit = d }
