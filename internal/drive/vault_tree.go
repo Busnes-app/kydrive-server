@@ -317,14 +317,15 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 			return err
 		}
 		// The feed names files and versions, and a restored list of members may still name someone
-		// removed since. Only a manager's device can open the vault again, so only it gets the feed.
+		// removed since. Only a manager's device can open the vault again, so only it gets the feed,
+		// and not in an export-only sign-in, which opens nothing again.
 		if err := s.vaultReadable(ctx, tx, record.Org, id); errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
 			member, _ := record.State.Member(user)
 			ceiling, cerr := vaultCeiling(ctx, tx, record.Org, id, user)
 			if cerr != nil {
 				return cerr
 			}
-			if min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] {
+			if Exporting(ctx) || min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] {
 				return err
 			}
 		} else if err != nil {

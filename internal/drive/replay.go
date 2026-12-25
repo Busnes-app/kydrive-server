@@ -279,6 +279,9 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				return err
 			}
 			head = end
+			if err := noteGoneKeys(ctx, tx, org); err != nil {
+				return err
+			}
 		}
 		return event(WithOrg(ctx, org), tx, user, "vault.replay", id)
 	})

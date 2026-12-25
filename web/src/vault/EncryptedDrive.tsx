@@ -144,9 +144,11 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const [everything, setEverything] = useState(false);
   const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
   const [history, setHistory] = useState<{ item: Item; versions: Version[] } | null>(null);
+  const historyNow = useRef(history);
+  historyNow.current = history;
   const [linksAllowed, setLinksAllowed] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
-  const [confirm, confirmNode] = useConfirm();
+  const [confirm, confirmNode, withdraw] = useConfirm();
   const uploadInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const shown = useRef({ workspace: workspace.id, vault: workspace.vault });
@@ -199,7 +201,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (closes(e) && !(e instanceof DeviceWiped)) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setUploads([]);
-      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null);
+      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null); withdraw();
       setClash(c => { c?.answer('cancel'); return null; });
       setPhase('opening');
       if (e instanceof PinChanged) setPin(e);
@@ -216,7 +218,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (e instanceof DeviceWiped) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
-      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null); setPin(null);
+      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null); withdraw(); setPin(null);
       setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setOther(null); setNotice(''); setLate('');
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
@@ -225,13 +227,13 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     // Self-hosted: the user links the browser again with the passphrase (hosted accounts: relink).
     if (staleDevice(e) && !keyringScope()) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
-      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null);
+      setNewFolder(null); setEdit(null); setSharing(null); setHistory(null); withdraw();
       setPhase('relink');
     }
     // What was left behind never takes the place of what is wrong with the workspace on the screen.
     if (e instanceof VaultChanged) { setMessage(m => m || e.message); return; }
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
-  }, [gone]);
+  }, [gone, withdraw]);
 
   const purged = useRef(new Set<string>());
   const show = useCallback((s: VaultSession, place = parent, inTrash = trash) => {
@@ -245,7 +247,10 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setAssurance(a);
     // Reduced assurance is asked before use on every path: a refresh or a write whose check
     // reports it (or finds it still unanswered) takes the files off the screen until Open.
-    if (a.reduced) setPhase(p => p === 'ready' ? 'reduced' : p);
+    if (a.reduced) { setPhase(p => p === 'ready' ? 'reduced' : p); withdraw(); }
+    // The open version list is of the file as it is now; one that is gone or in the trash has none.
+    const of = historyNow.current?.item.id, item = a.reduced ? undefined : all.find(i => i.id === of && i.state === 'live');
+    if (of) { const next = item ? { item, versions: s.versions(of) } : null; setHistory(h => h?.item.id === of ? next : h); }
   }, [parent, trash]);
   // A batch shows each file in whatever folder is open by then.
   const showNow = useRef(show);
@@ -255,6 +260,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // again is somebody a manager lets in once more after a restore (reconcile).
   const open = useCallback(async (s: VaultSession, again?: Entitled) => {
     const { workspace: id, vault } = shown.current;
+    purged.current = new Set();
     if (!vault) {
       setPhase('opening');
       s.expectKnown(id, '');
@@ -285,7 +291,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setHistory(null);
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files'); setHistory(null); withdraw();
     // Try again keeps the uploads; another workspace does not.
     const place = `${workspace.id}/${workspace.vault ?? ''}`;
     if (tried.current === tries || visited.current !== place) { visit.current++; setUploads([]); stopped.current = []; }
@@ -598,10 +604,18 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     return false;
   };
 
-  const showVersions = (item: Item) => { try { if (session) setHistory({ item, versions: session.versions(item.id) }); } catch (e) { fail(e, now()); } };
+  const showVersions = (item: Item) => { try { if (session) { setMessage(''); setHistory({ item, versions: session.versions(item.id) }); } } catch (e) { fail(e, now()); } };
   const deleteVersion = async ({ item }: { item: Item }, v: Version) => {
     if (!await asked({ title: `Delete version ${v.number} permanently?`, body: `${label(item)} keeps its other versions. Only a backup can bring this one back.`, confirm: 'Delete version', danger: true })) return;
-    void act(async (s, vault) => { await s.change({ Action: 'purge', Kind: 'file', Item: item.id, Revision: v.number }, vault); setHistory(h => h && { ...h, versions: s.versions(item.id) }); });
+    const at = now();
+    void act(async (s, vault, id) => {
+      try { await s.change({ Action: 'purge', Kind: 'file', Item: item.id, Revision: v.number }, vault); } catch (e) {
+        // The list says what is left, unless the check that reads it finds something worse.
+        if (closes(e) || deviceMessage(e)) throw e;
+        try { if (!s.isChecked(vault)) await s.renew(id, vault); if (!gone(at)) show(s); } catch (worse) { if (closes(worse) || deviceMessage(worse)) throw worse; }
+        throw e;
+      }
+    });
   };
   const actions = (item: Item): MenuEntry[] => [
     ...(item.kind === 'folder' ? [{ label: 'Open', icon: <FolderOpen size={16} />, onSelect: () => go(item.id, item.name) }] : [{ label: 'Download', icon: <Download size={16} />, onSelect: () => void saveFile(item) },
@@ -836,7 +850,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         <input ref={folderInput} type="file" hidden aria-label="Choose folder to upload" {...{ webkitdirectory: '' }} onChange={e => { const chosen = e.target.files; if (chosen) { const tree = fromFolderInput(chosen); e.target.value = ''; void upload(tree); } }} />
       </>}
     </header>
-    {message && <div style={{ marginBottom: '1rem' }}><Alert>{message}</Alert></div>}
+    {message && !history && <div style={{ marginBottom: '1rem' }}><Alert>{message}</Alert></div>}
     {notice && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{notice}</p>}
     {late && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>{late}</p>}
     {settings ? <Tabs.Root value={view} onValueChange={v => setView(v as typeof view)}>
@@ -873,7 +887,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}
-    {history && <VersionList item={history.item} versions={history.versions} busy={busy} canDelete={canPurge} onClose={() => setHistory(null)}
+    {history && <VersionList item={history.item} name={label(history.item)} versions={history.versions} busy={busy} error={message || clock} canDelete={canPurge && canEdit}
+      note={!canPurge ? 'Only a manager can delete them.' : canEdit ? '' : 'They can be deleted once an earlier change from this browser is checked.'} onClose={() => setHistory(null)}
       onDownload={v => void saveFile({ ...history.item, latest: v.number })} onDelete={v => void deleteVersion(history, v)} />}
     {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={e => fail(e, now())}
       seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}

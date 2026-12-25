@@ -53,6 +53,7 @@ export const App: React.FC = () => {
   const [paused, setPaused] = useState(false);
   // The organization stopped and this sign-in may only take the person's files out.
   const [exportOnly, setExportOnly] = useState(false);
+  const [exportUntil, setExportUntil] = useState('');
   const [loading, setLoading] = useState<boolean>(true);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState('');
@@ -93,6 +94,7 @@ export const App: React.FC = () => {
         const scope = a.keyring_scope;
         setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
         setExportOnly(a.export_only === true);
+        setExportUntil(typeof a.export_until === 'string' ? a.export_until : '');
         setUser(a.user);
         if (typeof a.open_in_new_tab === 'boolean') setOpenInNewTab(a.open_in_new_tab);
         if (typeof a.version === 'string') setVersion(a.version);
@@ -233,7 +235,7 @@ export const App: React.FC = () => {
     }} /></>;
   }
 
-  if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} onLogout={() => void handleLogout()} /></>;
+  if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} until={exportUntil} onLogout={() => void handleLogout()} /></>;
 
   if (linking) return <LinkDevice onClose={() => setLinking(false)} />;
 

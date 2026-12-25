@@ -115,6 +115,10 @@ func NewBucket(cfg S3Config, spool string) (*Bucket, error) {
 		// Send PUT bodies at once: waiting for 100 Continue costs a round trip on every body
 		// over 2 MB, and a refusal then only wastes bytes already bounded by the part size.
 		ContinueHeaderThresholdBytes: -1,
+		// Over HTTPS the library would add a checksum behind every body, which not every service takes.
+		// The signature covers a body's SHA-256 over HTTP, TLS its bytes over HTTPS.
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	})
 	if err := os.MkdirAll(spool, 0700); err != nil {
 		return nil, err
@@ -362,7 +366,9 @@ func (w *s3Draft) Discard() error {
 	if w.upload != nil {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), 30*time.Second)
 		defer cancel()
-		_, _ = w.st.b.c.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(w.st.b.bucket), Key: aws.String(w.key), UploadId: w.upload})
+		if _, err := w.st.b.c.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(w.st.b.bucket), Key: aws.String(w.key), UploadId: w.upload}); err != nil {
+			log.Printf("S3 upload of %s could not be aborted; the bucket's lifecycle rule removes its parts: %s", w.rel(), qmark.LogText(err))
+		}
 	}
 	if !w.asked {
 		if err := w.end(); err != nil {

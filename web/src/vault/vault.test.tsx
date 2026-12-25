@@ -2254,6 +2254,21 @@ describe('vault client', () => {
     expect(last.state.members.map(m => m.user)).toEqual(['u1']);
   });
 
+  it('takes erased people out before any other change, although the server gives each one a new key', async () => {
+    const { s, vault } = await readyVault();
+    const person = (user_id: string, role = 'editor') => ({ user_id, name: user_id, role });
+    for (const u of ['a1', 'b2', 'c3', 'd4', 'e5']) fake.keys.set(u, { recipient: 'age1pq' + u, signing: 'dTI=' });
+    fake.members = [person('u1', 'manager'), ...['a1', 'b2', 'c3', 'd4'].map(u => person(u))];
+    await s.reconcile();
+    const before = fake.records.get(vault)!.length;
+    fake.members = [person('u1', 'manager'), person('a1', 'reader'), person('e5')]; // b2 left; c3 and d4 were erased
+    fake.gone = ['c3', 'd4'];
+    await s.reconcile();
+    const recs = fake.records.get(vault)!, left = recs.slice(before - 1).map(r => r.state.members.map(m => m.user).sort().join(' '));
+    expect(recs.slice(before).map(r => r.change)).toEqual(['remove', 'remove', 'remove', 'role', 'add']);
+    expect(left).toEqual(['a1 b2 c3 d4 u1', 'a1 b2 d4 u1', 'a1 b2 u1', 'a1 u1', 'a1 u1', 'a1 e5 u1']);
+  });
+
   it('finishes a restore although the people of the workspace changed since the backup', async () => {
     const { s, vault } = await readyVault();
     fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });

@@ -17,6 +17,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -51,6 +52,10 @@ func newExportVault(t *testing.T) *exportVault {
 	f.org = org
 	f.seen = func(w http.ResponseWriter, r *http.Request) {
 		v.seen = append(v.seen, r.Method+" "+r.Header.Get("Authorization"))
+		if r.Method != http.MethodGet && r.Header.Get("Authorization") == "Bearer export-token" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized) // KyIdentity's docs/SEEN-HEADS.md
+			return
+		}
 		_, _ = io.WriteString(w, `{"entries":[]}`)
 	}
 	m.srv = api.NewServer(m.cfg, m.st)
@@ -230,7 +235,7 @@ func TestExportOnlyBrowserReadsEncryptedFiles(t *testing.T) {
 	}
 	v.call(b, "GET", v.version(), nil, 401, "Origin", b.origin)
 	v.stop("suspended", true)
-	v.call(b, "GET", v.version(), nil, 403, "Origin", b.origin)
+	v.call(b, "GET", v.version(), nil, 401, "Origin", b.origin)
 
 	// It opens only what the person is a member of.
 	v.stop("active", false)
@@ -250,14 +255,14 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 	id, item := v.head.Vault, "/api/vaults/"+v.head.Vault+"/files/"+v.file
 	reads := []string{
 		"GET /api/vault-keys/usr_upmgr", "GET /api/vaults/" + id + "/records", "GET " + item + "/versions/1",
-		"GET /api/vaults/" + id + "/feed", "GET /api/vaults/" + id + "/feed/receipts?epoch=1&after=0", "GET /api/vaults/" + id + "/notices",
+		"GET /api/vaults/" + id + "/feed", "GET /api/vaults/" + id + "/feed/receipts?epoch=1&after=0", "GET /api/vaults/" + id + "/notices", "GET /api/vaults/" + id + "/purged",
 		"GET /api/vault-recovery", "GET /api/vault-recovery/usr_upmgr/records",
 		"GET /api/vault-witness/" + v.receipts[0].Log, "POST /api/vault-witness/" + v.receipts[0].Log,
 		"GET /api/vault-seen-heads/token", "GET /api/vault-seen-heads?log=0&after=0",
 	}
 	refused := []string{
 		"GET /api/vault/account", "PUT /api/vault-keys", "POST /api/vaults/" + id + "/records", "POST /api/vaults/" + id + "/replay", "POST /api/vaults/" + id + "/check",
-		"PUT " + item + "/versions/2", "POST " + item + "/uploads", "POST " + item + "/deletions", "GET /api/vaults/" + id + "/deletions", "GET /api/vaults/" + id + "/purged",
+		"PUT " + item + "/versions/2", "POST " + item + "/uploads", "POST " + item + "/deletions", "GET /api/vaults/" + id + "/deletions",
 		"GET /api/vault-uploads/x", "PUT /api/vault-uploads/x", "POST /api/vault-uploads/x/complete", "DELETE /api/vault-uploads/x",
 		"POST /api/vaults/" + id + "/items/" + v.file, "POST /api/vaults/" + id + "/feed/restart", "POST /api/vaults/" + id + "/feed/confirm",
 		"POST /api/vaults/" + id + "/intents/x/cancel", "GET /api/vaults/" + id + "/tree",
@@ -276,6 +281,12 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 	for _, route := range reads {
 		if w := call(route); strings.Contains(w.Body.String(), exportRefusal) || w.Code == 401 {
 			t.Errorf("%s: %d %s", route, w.Code, w.Body)
+		}
+	}
+	// The page checks the members and each feed epoch against the witness before it shows a file.
+	for _, log := range []string{v.receipts[0].Log, vault.FeedLog(v.receipts[0].Log, 0)} {
+		if w := call("GET /api/vault-witness/" + log); w.Code != 200 {
+			t.Errorf("a witness log of the folder: %d %s", w.Code, w.Body)
 		}
 	}
 	for _, route := range refused {
@@ -374,6 +385,7 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 		"browser: GET /api/vaults/{id}/feed/receipts 200",
 		"browser: GET /api/vaults/{id}/files/{file}/versions/{revision} 200",
 		"browser: GET /api/vaults/{id}/notices 200",
+		"browser: GET /api/vaults/{id}/purged 200",
 		"browser: GET /api/vaults/{id}/records 200",
 		"browser: POST /api/vault-browser/token 400", // trades the code of an approved link
 		"browser: POST /api/vault-witness/{log} 200",

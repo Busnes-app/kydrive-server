@@ -206,6 +206,8 @@ const MEMBERS_OLDER = 'This workspace\'s list of members is older than this brow
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
 // RESTORE_CLOSED: a hosted server gives out nothing of a restored vault before that (409).
 export const RESTORE_CLOSED = 'This workspace was restored from a backup. It stays closed until a manager of the workspace opens it. Then it opens here too.';
+// EXPORT_CLOSED is the same to an export-only sign-in: nobody can open it again while the organization is stopped.
+export const EXPORT_CLOSED = 'This folder is closed after a restore. Write to us; your files are still there.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
 // TOO_MANY: the cancelled list or the record's evidence for this vault is full (rollback spec
@@ -343,7 +345,7 @@ export const removedDevice = (e: unknown): boolean => e instanceof DeviceWiped |
   && (e.message === 'device_wipe_pending' || e.message === 'device_revoked' && e.wipe !== false);
 
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
-export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
+export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string, readonly fingerprint = '') { super(message); } }
 
 // refuses is an answer of the device that names something wrong other than this device's clock, and
 // refusal the same of an error that ended its run: every one but an answer that did not come, or a
@@ -823,7 +825,7 @@ export class VaultSession {
   private savePins(p: Pins) { localStorage.setItem(pinName(this.user), JSON.stringify(p)); }
   private pinKey(user: string, fp: string) {
     const p = this.pins();
-    if (p.keys[user] && p.keys[user] !== fp) throw new PinChanged(`The encryption key of account ${user} is not the one this browser saw before. Someone may be trying to read these files. Continue only if that person told you they reset their key.`, 'key', user);
+    if (p.keys[user] && p.keys[user] !== fp) throw new PinChanged(`The encryption key of account ${user} is not the one this browser saw before. Someone may be trying to read these files. Continue only if that person told you they reset their key.`, 'key', user, fp);
     p.keys[user] = fp;
     this.savePins(p);
   }
@@ -1183,8 +1185,10 @@ export class VaultSession {
     return this.active?.vault === vault ? this.refresh() : this.reopen(vault);
   }
 
-  // reconcile, run by a manager, makes the vault's members match the workspace's: it adds
-  // entitled people with enrolled keys, changes roles and removes (rotating the key) the rest.
+  // reconcile, run by a manager, makes the vault's members match the workspace's: it removes
+  // whoever is not entitled, changes roles (both rotate the key) and adds entitled people with
+  // enrolled keys. Erased accounts come out first, one record each: until then the server takes no
+  // other new key, since it would be wrapped for them too.
   // It returns the people still waiting to set up encryption. After a restore the workspace's list is
   // that of the backup: it gives nobody back what a record that the restore lost (replayed) took away.
   // Those are undecided until a manager confirms one (again), or the workspace's list no longer says so.
@@ -1209,6 +1213,9 @@ export class VaultSession {
       return true;
     };
     const change = async (input: Record<string, unknown>) => { await this.commit(vault, this.b.call('changeMembership', input)); await this.open(vault); };
+    const keep = new Set(entitled.map(m => m.user_id)), gone = new Set(Array.isArray(v.gone) ? v.gone : []);
+    const out = this.need().state.members.filter(m => m.user !== this.user && !keep.has(m.user));
+    for (const m of [...out.filter(m => gone.has(m.user)), ...out.filter(m => !gone.has(m.user))]) await change({ Action: 'remove', Target: { user: m.user, fingerprint: m.fingerprint } });
     for (const m of entitled) {
       if (m.user_id === this.user) continue;
       const current = this.need().state.members.find(x => x.user === m.user_id);
@@ -1225,8 +1232,6 @@ export class VaultSession {
       this.pinKey(m.user_id, fp);
       await change({ Action: 'add', Target: { user: m.user_id, fingerprint: fp }, Key: key, Role: m.role });
     }
-    const keep = new Set(entitled.map(m => m.user_id));
-    for (const m of [...this.need().state.members]) if (m.user !== this.user && !keep.has(m.user)) await change({ Action: 'remove', Target: { user: m.user, fingerprint: m.fingerprint } });
     return { waiting, undecided };
   }
 
@@ -1431,10 +1436,12 @@ export class VaultSession {
     }
   }
 
+  private closedByRestore() { return new VaultRefused(this.config.read_only ? EXPORT_CLOSED : RESTORE_CLOSED); }
+
   // feedPage reads one page; next is where the following one starts, null after the last.
   private async feedPage(vault: string, after: number, stop?: AbortSignal): Promise<{ entries: unknown[]; next: number | null; pending: Pending }> {
     const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop)
-      .catch(e => { throw e instanceof HttpError && e.status === 409 ? new VaultRefused(RESTORE_CLOSED) : e; });
+      .catch(e => { throw e instanceof HttpError && e.status === 409 ? this.closedByRestore() : e; });
     if (!record(page) || !Array.isArray(page.entries)) throw invalid();
     const pending = { feed: page.restored === true, membership: page.membership_restored === true };
     if (!page.entries.length || page.more !== true) return { entries: page.entries, next: null, pending };
@@ -1810,8 +1817,16 @@ export class VaultSession {
   // purged names what the server's trash age deleted: the signed history still has it in the trash.
   // It only shortens the trash's list, so a wrong answer hides nothing that a refusal could not.
   async purged(vault: string): Promise<Set<string>> {
-    const v = await this.api('GET', `/api/vaults/${vault}/purged`);
-    return new Set(record(v) && Array.isArray(v.items) ? v.items as string[] : []);
+    const out = new Set<string>();
+    for (let after = '', more = true; more;) {
+      const v = await this.api('GET', `/api/vaults/${vault}/purged?after=${encodeURIComponent(after)}`);
+      const items = record(v) && Array.isArray(v.items) ? v.items as string[] : [];
+      for (const id of items) out.add(id);
+      const last = items.at(-1);
+      more = record(v) && v.more === true && typeof last === 'string' && last > after; // each page moves on
+      if (more) after = last!;
+    }
+    return out;
   }
 
   // all lists every item that is not purged, folders before what they hold.
@@ -2078,6 +2093,7 @@ export class VaultSession {
     const { vault } = this.need(target);
     if (!Number.isSafeInteger(item.latest) || item.latest < 1) throw new Error('This file has no version yet.');
     const r = await this.request('GET', `/api/vaults/${vault}/files/${item.id}/versions/${item.latest}`);
+    if (r.status === 409) throw this.closedByRestore();
     if (!r.ok) await response(r);
     const header = r.headers.get('KyDrive-Vault-Revision');
     if (!header) throw invalid();

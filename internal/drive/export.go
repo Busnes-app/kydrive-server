@@ -11,8 +11,10 @@ import (
 // orgExportSchema is drive schema 63: whether KyIdentity's list lets the members of an org that is
 // not active sign in to take their data out (suitedir.Org.Export), and whether a device was linked
 // from such a sign-in. The device keeps that itself: its session's row may go before it does.
+// export_until is when that ends because the org is deleted (Unix seconds), 0 while unknown.
 // The index lets an erasure read the shares of one workspace alone (heirShares).
 const orgExportSchema = `ALTER TABLE drive_orgs ADD COLUMN export_allowed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_orgs ADD COLUMN export_until BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_devices ADD COLUMN export_only BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX drive_shares_workspace ON drive_shares(workspace);`
 
@@ -61,6 +63,17 @@ func (s *Store) ExportPrincipal(ctx context.Context, user string) (bool, error) 
 	var ok bool
 	err := s.db.QueryRowContext(ctx, `SELECT `+exportPrincipal("?"), user).Scan(&ok)
 	return ok, err
+}
+
+// ExportUntil is when user's org is deleted, for the export page to show; zero while KyIdentity named
+// no date.
+func (s *Store) ExportUntil(ctx context.Context, user string) (time.Time, error) {
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT o.export_until FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=?`, user).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && at == 0 {
+		return time.Time{}, nil
+	}
+	return time.Unix(at, 0).UTC(), err
 }
 
 // ExportPrincipalSQL is ExportPrincipal as a boolean SQL expression of the user ID expression

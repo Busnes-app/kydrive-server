@@ -91,7 +91,8 @@ type browserIdentity struct {
 	mu     sync.Mutex
 	export bool
 	signed int
-	key    []byte // the account's record key
+	issued map[string]bool // access token -> of an export-only sign-in
+	key    []byte          // the account's record key
 	log    []seenPut
 }
 
@@ -116,6 +117,10 @@ func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 	b.f.idToken = b.f.sign(b.t, "", claims)
 	b.f.tokens = []map[string]any{{"access_token": code, "expires_in": 3600}}
+	if b.issued == nil {
+		b.issued = map[string]bool{}
+	}
+	b.issued[code] = b.export
 	back := q.Get("redirect_uri") + "?" + url.Values{"code": {code}, "state": {q.Get("state")}}.Encode()
 	if pk := q.Get("keyring_pk"); pk != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(pk)
@@ -140,7 +145,9 @@ func (b *browserIdentity) authorize(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, back, http.StatusFound)
 }
 
-// record is the seen-heads record in one log. It checks If-Match; the page verifies every entry.
+// record is the seen-heads record in one log. It checks If-Match; the page verifies every entry. As
+// KyIdentity does (its docs/SEEN-HEADS.md), it takes only a token it issued, and only the read from an
+// export-only sign-in.
 func (b *browserIdentity) record(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -151,10 +158,13 @@ func (b *browserIdentity) record(w http.ResponseWriter, r *http.Request) {
 		last := b.log[len(b.log)-1].Link
 		return map[string]any{"log_index": 0, "log": b.log[0].Link.Hash(), "sequence": last.Sequence, "hash": last.Hash()}
 	}
+	export, known := b.issued[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
 	switch {
-	case r.Method == http.MethodPut && b.export:
+	case !known:
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+	case r.Method != http.MethodGet && export:
 		b.t.Error("an export-only sign-in wrote to the account's record")
-		http.Error(w, `{"error":"export_only"}`, http.StatusForbidden)
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 	case strings.Contains(r.URL.Path, "/pins/"):
 		_, _ = w.Write([]byte(`{}`))
 	case r.Method == http.MethodPut:
