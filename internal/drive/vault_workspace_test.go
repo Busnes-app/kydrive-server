@@ -210,7 +210,8 @@ func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
 	}
 }
 
-// TestWorkspaceMembersNamesTheErased: only a member without an account is gone, not a disabled one.
+// TestWorkspaceMembersNamesTheErased: a member without an account is gone, and one whose
+// erasure is recorded, not a disabled one.
 func TestWorkspaceMembersNamesTheErased(t *testing.T) {
 	t.Parallel()
 	f := newBoundFixture(t)
@@ -220,8 +221,15 @@ func TestWorkspaceMembersNamesTheErased(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, gone, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id); err != nil || !slices.Equal(gone, []string{"wout"}) {
-		t.Fatalf("gone: %v %v", gone, err)
+	for _, want := range [][]string{{"wout"}, {"wout", "wrd"}} {
+		if _, _, gone, _, err := f.d.VaultWorkspaceMembers(f.ctx, "wmgr", id); err != nil || !slices.Equal(gone, want) {
+			t.Fatalf("gone: %v %v, want %v", gone, err, want)
+		}
+		for _, q := range []string{`UPDATE users SET sso_provider='kysignon',sso_subject='sub-wrd' WHERE id='wrd'`, `INSERT INTO drive_erasures(subject,org_id,revision) SELECT sso_subject,org_id,1 FROM users WHERE id='wrd' ON CONFLICT DO NOTHING`} {
+			if _, err := f.db.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

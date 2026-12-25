@@ -1056,6 +1056,10 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_personal_workspaces SET owner_name = '' WHERE owner = ?`), id); err != nil {
 				return err
 			}
+			// Only the account's own recovery key opens this copy; nobody has it any more.
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_vault_recovery SET recovery_copy = NULL, keyring_envelope = '' WHERE user_id = ? AND org_id = ?`), id, org); err != nil {
+				return err
+			}
 			// The purge that removes these rows may have to wait; a device needs its row, not its name.
 			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_devices SET name = '' WHERE user_id = ? AND org_id = ?`), id, org); err != nil {
 				return err

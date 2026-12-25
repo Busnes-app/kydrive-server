@@ -135,7 +135,7 @@ type WorkspaceMember struct {
 // replayed are the sequences of the vault's records that a restore lost and a device gave back:
 // whom those took out, the browser adds again only when the manager says so.
 func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (workspace string, members []WorkspaceMember, gone []string, replayed []int64, err error) {
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		workspace, members, gone, replayed = "", []WorkspaceMember{}, nil, []int64{}
 		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		if err != nil {

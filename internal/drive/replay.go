@@ -279,11 +279,7 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				return err
 			}
 			head = end
-			gone, err := column(ctx, tx, goneKeys, org)
-			if err != nil {
-				return err
-			}
-			if err := dropUnnamedKeys(ctx, tx, org, gone); err != nil {
+			if err := noteGoneKeys(ctx, tx, org); err != nil {
 				return err
 			}
 		}

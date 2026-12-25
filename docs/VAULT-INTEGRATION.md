@@ -376,7 +376,8 @@ own origin is the vault browser origin: the browser links with the PKCE approval
 - `GET /api/vaults/{id}/workspace-members`: the workspace's entitled accounts, groups expanded,
   with workspace roles. `gone` names the vault's members whose account was erased. A record with
   a new vault key is answered 409 while it wraps that key for one of them, unless it removes one:
-  remove them first, one record each. `replayed` has the sequences of the vault's records that a restore
+  remove them first, one record each. A manager's own `rekey` is taken too while no other manager can
+  sign (none with an account in use, the manager's role in the workspace and the key the log names). `replayed` has the sequences of the vault's records that a restore
   lost and a device gave back. A client that keeps the members in step with this list must not
   undo what such a record took away (a removal, a lower role) unless a manager confirms it: after a
   restore the list is that of the backup.

@@ -437,6 +437,24 @@ func BoundMembership(ctx context.Context, s *Store, org string, r vault.Record) 
 	return boundMembership(ctx, s.db, org, r)
 }
 
+// NoKeyForTheGone is noKeyForTheGone after the statements set, none of which stays.
+func NoKeyForTheGone(ctx context.Context, s *Store, before, after vault.Record, set ...string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range set {
+		if q == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	return noKeyForTheGone(ctx, tx, before, after)
+}
+
 // LogoutStatements are the statements one logout runs, keyed by name.
 var LogoutStatements = map[string]string{
 	"codes of session":       codesOfSessionSQL,

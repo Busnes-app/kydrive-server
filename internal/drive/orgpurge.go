@@ -560,7 +560,7 @@ e.storage_erasure_due FROM drive_erasures e WHERE e.subject=?`, subject).Scan(&l
 // the earliest account. Guest links on moved items are revoked. Everything else of the
 // member's goes: My files, credentials, devices, links they made, their shares, their
 // memberships and their account. Only their public vault keys stay, while a vault of the others
-// names them (dropUnnamedKeys). It returns the blobs left unreferenced.
+// names them (DropGoneKeys). It returns the blobs left unreferenced.
 func (s *Store) EraseMembers(ctx context.Context) (blobs []OrgBlob, err error) {
 	if !s.Multi() {
 		return nil, nil
@@ -811,7 +811,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 		{"", `DELETE FROM drive_upload_receipts WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_vault_usage WHERE user_id=?1 AND org_id=?2`},                                          // their share of the allowance; the org's own row keeps the sum
-		{"", `UPDATE drive_vault_recovery SET recovery_copy=NULL,keyring_envelope='' WHERE user_id=?1 AND org_id=?2`}, // dropUnnamedKeys below takes the public rest
+		{"", `UPDATE drive_vault_recovery SET recovery_copy=NULL,keyring_envelope='' WHERE user_id=?1 AND org_id=?2`}, // dropUnnamedKey below takes the public rest
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},
 		{"", `DELETE FROM drive_link_users WHERE link IN (SELECT id FROM drive_links WHERE created_by=?1)`},
 		{"links", `DELETE FROM drive_links WHERE created_by=?1`},
@@ -844,7 +844,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 			counts += fmt.Sprintf(" %s=%d", st.label, n)
 		}
 	}
-	if err := dropUnnamedKeys(ctx, tx, org, []string{user}); err != nil {
+	if err := dropUnnamedKey(ctx, tx, org, user); err != nil {
 		return nil, err
 	}
 	var named bool
