@@ -10,6 +10,8 @@ export type Histories = {
   // forget drops everything kept for the account, the record of downloads (export.ts) too (a wipe),
   // and refuses new entries, from every tab, until allow, at the account's next link.
   forget(user: string): Promise<void>;
+  // drop removes single entries.
+  drop(user: string, vaults: string[]): Promise<void>;
   allow(user: string): Promise<void>;
 };
 
@@ -50,5 +52,6 @@ export const histories: Histories = {
   forget: async user => {
     await run('readwrite', s => { s.put(true, wiped(user)); return s.delete(IDBKeyRange.bound(name(user, ''), name(user, '\uffff'))); });
   },
+  drop: async (user, vaults) => { await run('readwrite', s => { for (const v of vaults.slice(1)) s.delete(name(user, v)); return s.delete(name(user, vaults[0])); }); },
   allow: async user => { await run('readwrite', s => s.delete(wiped(user))); },
 };
