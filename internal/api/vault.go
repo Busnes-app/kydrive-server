@@ -154,7 +154,7 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		}
 		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)
 		ctx = context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID)
-		handle(w, r.WithContext(ctx), p.UserID)
+		handle(w, r.WithContext(drive.WithVaultDevice(ctx, p.DeviceID)), p.UserID)
 	}
 }
 
