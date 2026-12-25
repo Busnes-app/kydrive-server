@@ -5,6 +5,7 @@ import type { DriveFile, Folder } from './client';
 import { UploadInterrupted, freeName, makeFolders, sendUpload, startUpload } from './upload';
 import type { Entry, Session, Target } from './upload';
 import { names } from '../../brand';
+import { KnownEncrypted, refuseReadable } from '../../vault/known';
 
 type Upload = { key: number; file: File; workspace: string; parent: string; target: Target; done: number; finished: boolean; error: string; conflict: boolean; paused?: boolean; session?: Session };
 
@@ -30,8 +31,9 @@ function targetFor(choice: 'replace' | 'keep', name: string, existing: DriveFile
   return { name: free };
 }
 
-// useUploads runs uploads one at a time and calls onIdle when the queue drains.
-export function useUploads(onIdle: () => void, listing: Listing = workspaceListing) {
+// useUploads runs uploads one at a time and calls onIdle when the queue drains. Nothing is sent, not even
+// what was begun before, into a workspace that this browser knows as encrypted for user.
+export function useUploads(onIdle: () => void, user: string, listing: Listing = workspaceListing) {
   const listed = useRef(listing);
   listed.current = listing;
   const [items, setItems] = useState<Upload[]>([]);
@@ -46,9 +48,10 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
       let session = u.session, acked = 0;
       try {
         const onPaused = (paused: boolean) => update(u.key, { paused });
-        session ??= await startUpload(u.workspace, u.parent, u.file, u.target, { onPaused });
+        const before = () => refuseReadable(user, u.workspace);
+        session ??= await startUpload(u.workspace, u.parent, u.file, u.target, { onPaused, before });
         update(u.key, { session, error: '', conflict: false });
-        await sendUpload(session, u.file, done => { acked = done; update(u.key, { done }); }, { onPaused });
+        await sendUpload(session, u.file, done => { acked = done; update(u.key, { done }); }, { onPaused, before });
         update(u.key, { finished: true, done: u.file.size, session: undefined });
       } catch (e) {
         if (e instanceof UploadInterrupted) {
@@ -56,7 +59,7 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
         } else if (!session && e instanceof HttpError && e.status === 409) {
           // The name was taken (or the file changed) after the batch was checked: ask again.
           update(u.key, { conflict: true, error: '' });
-        } else if (session && (!(e instanceof HttpError) || [502, 503, 504].includes(e.status) || (e.status === 409 && e.message.includes('already completing')))) {
+        } else if (session && !(e instanceof KnownEncrypted) && (!(e instanceof HttpError) || [502, 503, 504].includes(e.status) || (e.status === 409 && e.message.includes('already completing')))) {
           // Not refused: no answer, a proxy or restart in the way, or a completion still running
           // (the server will not cancel that either). Any other 409, such as a file changed since
           // the start, never clears and is freed below. The bytes stay staged, so Retry resumes
@@ -68,7 +71,7 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
           // can tell, so say so instead of inviting a second copy.
           update(u.key, { error: `The connection dropped while ${names.drive} was saving this file, so it may already be in the folder. Check there before uploading it again.`, session: undefined });
         } else {
-          // A refused upload cannot be resumed; free its session now rather than at expiry.
+          // A refused upload, here or by the server, cannot be resumed; free its session now rather than at expiry.
           if (session) void secureFetch(`/api/drive/upload-sessions/${session.id}`, { method: 'DELETE' }).catch(() => {});
           update(u.key, { error: e instanceof Error ? e.message : 'Upload failed', session: undefined });
         }
@@ -76,9 +79,10 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
         if (--pending.current === 0) onIdle();
       }
     });
-  }, [onIdle]);
+  }, [onIdle, user]);
 
   const add = useCallback(async (workspace: string, parent: string, tree: { dirs: string[][]; files: Entry[] }, folders: Folder[], decide: Decide) => {
+    refuseReadable(user, workspace);
     const ids = await makeFolders(workspace, parent, tree.dirs, folders);
     if (tree.files.length === 0) { onIdle(); return; }
     const existing = (await listed.current(workspace, parent)).files;
@@ -86,6 +90,7 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
     const clash = (p: { file: File; parent: string }) => existing.find(f => f.parent === p.parent && f.name === p.file.name);
     const clashing = placed.filter(clash);
     const choice = clashing.length ? await decide(clashing.map(p => p.file.name)) : 'cancel';
+    refuseReadable(user, workspace);
     const taken = new Map<string, Set<string>>();
     const namesIn = (folder: string) => { let s = taken.get(folder); if (!s) taken.set(folder, s = new Set(existing.filter(f => f.parent === folder).map(f => f.name))); return s; };
     const fresh: Upload[] = [];
@@ -99,13 +104,14 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
     if (fresh.length === 0) { onIdle(); return; }
     setItems(xs => [...xs, ...fresh]);
     fresh.forEach(enqueue);
-  }, [enqueue, onIdle]);
+  }, [enqueue, onIdle, user]);
 
   const retry = useCallback((u: Upload) => { update(u.key, { error: '' }); enqueue(u); }, [enqueue]);
   // resolve answers a clash found by the server for one upload.
   const resolve = useCallback(async (u: Upload, choice: Choice) => {
     if (choice === 'cancel') { setItems(xs => xs.filter(x => x.key !== u.key)); return; }
     try {
+      refuseReadable(user, u.workspace);
       const { files: existing, folders } = await listed.current(u.workspace, u.parent);
       const found = existing.find(f => f.parent === u.parent && f.name === u.target.name);
       const siblings = [...existing, ...folders].filter(x => x.parent === u.parent);
@@ -118,7 +124,7 @@ export function useUploads(onIdle: () => void, listing: Listing = workspaceListi
       update(u.key, next);
       enqueue(next);
     } catch (e) { update(u.key, { error: e instanceof Error ? e.message : 'Upload failed' }); }
-  }, [enqueue]);
+  }, [enqueue, user]);
   const clear = useCallback(() => setItems(xs => xs.filter(x => !x.finished)), []);
   return { items, add, retry, resolve, clear };
 }

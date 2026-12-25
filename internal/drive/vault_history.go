@@ -73,7 +73,11 @@ func (s *Store) ReserveVaultHistory(ctx context.Context, grant VaultRelayGrant, 
 			if err := grant.check(ctx, tx, room, "", true, clock); err != nil {
 				return err
 			}
-			if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, bytes, s.pg, true); err != nil || len(room) != 32 {
+			if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, bytes, s.pg, true); err != nil {
+				return err
+			}
+			// It may have waited for the organization's row.
+			if err := grant.check(ctx, tx, room, "", true, clock); err != nil || len(room) != 32 {
 				return err
 			}
 			n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_vault_rooms SET history_pending=history_pending+?,history_pending_at=unixepoch()

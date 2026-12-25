@@ -24,7 +24,9 @@ import type { MenuEntry } from '../components/Menu';
 import { When } from '../components/When';
 import { names } from '../brand';
 import { EncryptedDrive } from '../vault/EncryptedDrive';
+import { OtherVault } from '../vault/OtherVault';
 import { vaultConfigFrom } from '../vault/client';
+import { knownVault } from '../vault/known';
 import type { VaultConfig } from '../vault/client';
 
 export type { Workspace } from './drive/client';
@@ -157,7 +159,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     if (stale()) return;
     setFiles(fs); setFolders(ds); setGrants(gs);
   }, [admin, selected, trash, onWorkspacesChange, onSelectWorkspace]);
-  const uploads = useUploads(useCallback(() => { void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable')); }, [reload]));
+  const uploads = useUploads(useCallback(() => { void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable')); }, [reload]), userId ?? '');
   useEffect(() => { setTrashDays(current?.trash_days ?? 0); setKeepVersions(current?.keep_versions ?? 0); }, [current?.id, current?.trash_days, current?.keep_versions]);
   useEffect(() => { if (current) setQuota(Math.round(current.quota / 1048576)); }, [current?.id, current?.quota]);
   // A search result in another workspace opens its folder once that workspace is selected.
@@ -184,7 +186,17 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     setMessage('');
     setNewDocument({ kind, name });
   }
-  async function run(action: () => Promise<unknown>) { setBusy(true); setMessage(''); try { await action(); await reload(); } catch (e) { setMessage(e instanceof Error ? e.message : 'Operation failed'); } finally { setBusy(false); } }
+  // Every workspace is a vault (D14: one that still holds plaintext files stays as it is).
+  const encrypted = current?.vault ? vaultConfig !== null : vaultConfig && current?.items === 0 && !plaintext.has(current.id);
+  // A workspace this browser knows as encrypted never gets the plaintext view, whatever the server says.
+  // Another tab may learn it at any time, so what the view offered asks shut again when it is used.
+  const shut = () => !!current?.role && !!userId && !current.vault && !encrypted && knownVault(userId, current.id) !== null;
+  const refused = shut();
+  // The question goes with the view that asked it: it would keep the page busy.
+  useEffect(() => { if (refused && clash) { clash.answer('cancel'); setClash(null); } }, [refused, clash]);
+  // run changes nothing in a workspace that is shut by now: it only reads the list again, and the refusal shows.
+  const run = (action: () => Promise<unknown>) => attempt(shut() ? async () => {} : action);
+  async function attempt(action: () => Promise<unknown>) { setBusy(true); setMessage(''); try { await action(); await reload(); } catch (e) { setMessage(e instanceof Error ? e.message : 'Operation failed'); } finally { setBusy(false); } }
   // role '' takes the access away. Before a confirmation leaves the page, the choice in the form is kept.
   function setPermission(group: string, to: string) {
     void run(async () => {
@@ -366,8 +378,13 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     </div>
     {(current.role ? filesPanel : <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>No access to files yet</h3><p>Assign a group permission in Workspace settings to open this workspace's files.</p></div>)}
   </>;
-  // Every workspace is a vault (D14: one that still holds plaintext files stays as it is).
-  const encrypted = current?.vault ? vaultConfig !== null : vaultConfig && current?.items === 0 && !plaintext.has(current.id);
+  if (refused && current) {
+    return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
+      {vaultConfig === undefined ? <p role="status">Loading…</p> : <OtherVault now="readable" name={current.name} busy={busy} onCheck={() => void attempt(async () => {
+        setVaultConfig(vaultConfigFrom(await response(await fetch('/api/vault/config'))));
+        setPlaintext(p => { const next = new Set(p); next.delete(current.id); return next; });
+      })} />}{message && <Alert>{message}</Alert>}</section>;
+  }
   // Hosted never shows the plaintext view of a workspace with files: only a state saying why.
   if (hosted && current?.role && vaultConfig !== undefined && !(userId && encrypted)) {
     const [title, body] = vaultConfig ? ['Encrypted files only', 'This workspace holds files that are not end-to-end encrypted, and this server stores only encrypted files.'] : ['Encrypted files are unavailable on this server right now', 'Try again later.'];
@@ -376,8 +393,8 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   }
   if (current?.role && (hosted || userId && encrypted)) {
     return vaultConfig && userId ? <EncryptedDrive workspace={current} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === current.id}
-      onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}
-      onPlaintext={() => setPlaintext(p => new Set(p).add(current.id))} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
+      onBound={reload}
+      onPlaintext={() => { setPlaintext(p => new Set(p).add(current.id)); void reload().catch(() => {}); }} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
   }
   const vaultNote = vaultConfig && current?.role && !current.vault ? 'This workspace already holds files that are not end-to-end encrypted, so it stays as it is.' : '';
   if (current?.vault && vaultConfig === null) return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
@@ -418,6 +435,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
 
     {newDocument && <Dialog title={`New ${documentKinds.find(([k]) => k === newDocument.kind)?.[1].slice(4) ?? newDocument.kind}`} description={`Create in ${current?.name ?? 'this workspace'}`} onClose={() => setNewDocument(null)}
       onSubmit={() => {
+        if (shut()) { setNewDocument(null); void run(reload); return; }
         // Open the tab inside the submit so pop-up blockers allow it; point it at the editor once the file exists.
         const tab = openInNewTab ? window.open('about:blank', '_blank') : null;
         if (tab) tab.opener = null;
@@ -448,7 +466,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version; earlier versions stay in Version history. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}; other files still upload.</p>
       {clash.names.length > 1 && <ul className="drive-conflict-list" aria-label="Files that already exist">{clash.names.map((n, i) => <li key={i}>{n}</li>)}</ul>}
     </Dialog>}
-    {dialog && current && <MoveDialog {...dialog} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
+    {dialog && current && <MoveDialog {...dialog} user={userId} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
     {sharing && <ShareDialog {...sharing} hosted={hosted} groups={canManage ? groups : []} maxRole={canPurge ? 'manager' : 'editor'} onClose={() => setSharing(null)} />}
     {history && <Versions file={history.file} versions={history.versions} busy={busy} canRestore={canEdit && !history.file.trashed} canDelete={canPurge}
       onClose={() => setHistory(null)}
