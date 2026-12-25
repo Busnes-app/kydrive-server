@@ -449,7 +449,7 @@ func (s *Store) CompletePublicLink(ctx context.Context, staging objects.Tree, bl
 	if err != nil {
 		return l, admissionLookupErr(lookup, err)
 	}
-	ctx, admitted, err := s.admit(ctx, k.org, id, l.Size)
+	ctx, admitted, _, err := s.admit(ctx, k.org, id, l.Size)
 	if err != nil {
 		return l, err
 	}

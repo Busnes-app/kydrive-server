@@ -36,6 +36,7 @@ func decodeVaultHeader(r *http.Request, name string, out any) error {
 }
 
 func (s *Server) writeVaultVersion(w http.ResponseWriter, r *http.Request, user string) {
+	s.answerAfterBody(w)
 	var rev vault.Revision
 	var cp vault.Checkpoint
 	number, err := strconv.ParseInt(r.PathValue("revision"), 10, 64)
@@ -189,21 +190,20 @@ func (s *Server) vaultRelayCheck(w http.ResponseWriter, r *http.Request) {
 		s.vaultError(w, vault.ErrDenied)
 		return
 	}
-	if err := s.store.Drive().CheckVaultRelay(r.Context(), session.Org, session.Vault, session.File,
-		session.User, session.Device, session.Binding, in.Room, in.Blob, in.Edit); err != nil {
+	switch {
+	case !in.Edit || in.Room == "":
+		err = s.store.Drive().CheckVaultRelay(r.Context(), session.Org, session.Vault, session.File,
+			session.User, session.Device, session.Binding, in.Room, in.Blob, in.Edit)
+	case s.config.Vault.Gateway == nil:
+		err = vault.ErrDenied
+	default:
+		// A room write adds CryptPad history: reserved here, with the same checks, and measured by the
+		// gateway's signed reports.
+		err = s.store.Drive().ReserveVaultHistory(r.Context(), session, in.Room, in.Bytes, s.now)
+	}
+	if err != nil {
 		s.vaultError(w, err)
 		return
-	}
-	// A room write adds CryptPad history: reserved here, measured by the gateway's signed reports.
-	if in.Edit && in.Room != "" {
-		if s.config.Vault.Gateway == nil {
-			s.vaultError(w, vault.ErrDenied)
-			return
-		}
-		if err := s.store.Drive().ReserveVaultHistory(r.Context(), session, in.Room, in.Bytes); err != nil {
-			s.vaultError(w, err)
-			return
-		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
