@@ -211,13 +211,14 @@ export function People({ session, folder, members, checked, user, manager, uncon
   session: VaultSession; folder: string; members: FolderMember[]; checked: Checked[]; user: string; manager: boolean; unconfirmed: boolean; invited: Invite[];
   act: Act; onVerify: (p: Checked) => void; onClose: () => void;
 }) {
-  // manages is what was ticked beside a key: beside another one it starts anew.
+  // manages is what was ticked beside a key. A tick counts for that key only, a tick taken away for the person.
   const [manages, setManages] = useState<Record<string, boolean>>({});
   const beside = (who: Candidate) => `${who.user} ${who.fingerprint}`;
   // Somebody chosen with the new folder keeps the role chosen then, as long as the key is the same. With
   // another one a manager says first that this is the person.
   const otherThanChosen = (who: Candidate) => invited.some(i => i.user === who.user && i.fingerprint !== who.fingerprint);
-  const managing = (who: Candidate) => manages[beside(who)] ?? invited.find(i => i.user === who.user)?.role !== 'editor';
+  const unticked = (user: string) => Object.entries(manages).some(([key, on]) => !on && key.startsWith(`${user} `));
+  const managing = (who: Candidate) => manages[beside(who)] ?? (invited.find(i => i.user === who.user)?.role !== 'editor' && !unticked(who.user));
   const { busy, error, run, remove, confirmNode } = usePeopleChange(session, act);
   const at = (id: string) => members.find(m => m.user_id === id), me = at(user), changes = manager && !unconfirmed;
   return <><Dialog wide title={`People in ${folder}`} onClose={onClose} footer={<>{busy && <span role="status">{busy}</span>}<button type="button" className="btn-secondary" onClick={onClose}>Done</button></>}>

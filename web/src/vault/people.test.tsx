@@ -699,6 +699,22 @@ describe('people folders: the pages', () => {
     await waitFor(() => expect(who([...fake.folders.keys()][0])).toEqual(['ben:manager', 'cleo:editor', 'u1:manager']));
   });
 
+  it('keeps a tick taken away when another key is shown', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben', 'manager')]);
+    await page('Budget');
+    await click('People');
+    const manages = async () => await screen.findByRole('checkbox', { name: 'Cleo can also manage people' }) as HTMLInputElement;
+    expect((await manages()).checked).toBe(true);
+    fireEvent.click(await manages());
+    const old = fp.cleo.slice(0, 4).toUpperCase(), other = await fingerprint(keyOf('mallory'));
+    fake.keys.set('cleo', keyOf('mallory'));
+    fireEvent.change(screen.getByLabelText('Find a person'), { target: { value: 'cl' } });
+    await screen.findByText(new RegExp(`key ${other.slice(0, 4)}`, 'i'));
+    expect([screen.queryByText(new RegExp(`key ${old}`, 'i')), (await manages()).checked]).toEqual([null, false]);
+    fireEvent.click(await button('Add Cleo'));
+    await waitFor(() => expect(who()).toEqual(['ben:manager', 'cleo:editor', 'u1:manager']));
+  });
+
   it('is not offered where the server has it off, but folders are still listed', async () => {
     fake.peopleOn = false;
     fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
