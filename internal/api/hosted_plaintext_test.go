@@ -163,7 +163,7 @@ func TestHostedRefusesPlaintext(t *testing.T) {
 		cookie *http.Cookie
 		bearer string
 	}{{"anonymous", nil, ""}, {"session", m.session["a1"], ""}, {"staff session", m.session["staff"], ""}, {"device", nil, device}, {"service token", nil, service}}
-	want := `{"code":"e2e_only","error":"This service stores only end-to-end encrypted files. Use the KyDrive app."}`
+	want := `{"code":"e2e_only","error":"This service stores only end-to-end encrypted files. Use the Krotri Drive app."}`
 	for _, rt := range routes {
 		for _, c := range credentials {
 			got, read := callPlaintext(m.srv, rt, c.cookie, c.bearer)
