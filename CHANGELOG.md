@@ -4,12 +4,6 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **A two-step reset in KyIdentity, or a changed or reset local KyDrive password, only asks the person to sign in
-  again.** Their guest and public links and
-  the links' contents stay; before, all were revoked. Linked computers and phones get the plain refusal of an
-  expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
-  before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
-  serve nothing until it is active again. Disabling or deleting an account still ends all of them.
 - **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
   that it is empty and what to do if you expected files, and opens with **Start**. Every other first
   opening still asks, in plainer words.
@@ -32,7 +26,7 @@ Interface and behaviour changes, newest first.
   anyway". The page now encrypts and uploads the file again, once by itself, and never sends a cancelled version.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
-  database ended, or a changed or reset local password. It gets
+  database ended; a changed local password ends a link as before. It gets
   the same plain refusal as before, is not listed and takes no place. If the account is then signed out
   everywhere, disabled or deleted, the device hears the same as one that was still linked. **Stop every older
   KyDrive server before the first one of this release starts, and don't go back to an older one:** it
