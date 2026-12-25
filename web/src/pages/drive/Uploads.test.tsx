@@ -1,17 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { UploadList, useUploads } from './Uploads';
 import type { Choice } from './Uploads';
 import { freeName, numbered } from './upload';
 import { PAUSED } from './client';
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); localStorage.clear(); vi.unstubAllGlobals(); });
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
 const existing = (name: string, id = 'f1', revision = 3) => ({ id, name, parent: '', revision, size: 1, trashed: false });
 
 function Harness({ files, onIdle, decide = async () => 'cancel' }: { files: File[]; onIdle: () => void; decide?: (names: string[]) => Promise<Choice> }) {
-  const uploads = useUploads(onIdle);
+  const uploads = useUploads(onIdle, 'u1');
   return <><button onClick={() => void uploads.add('w1', '', { dirs: [], files: files.map(file => ({ dirs: [], file })) }, [], decide)}>Go</button><UploadList {...uploads} /></>;
 }
 
@@ -169,6 +170,70 @@ describe('upload queue', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Go' }));
     await screen.findByRole('button', { name: 'Retry' });
     await waitFor(() => expect(calls).toContain('DELETE /api/drive/upload-sessions/ok.txt'));
+  });
+});
+
+describe('an upload into a workspace this browser knows as encrypted', () => {
+  const know = () => localStorage.setItem('kydrive-vault-workspace:u1:w1', 'v');
+  const writes = (calls: string[]) => calls.filter(c => !c.startsWith('GET'));
+  const KNOWN = /knows this workspace as encrypted/;
+  // Queue shows what add refused, as the pages do.
+  function Queue({ dirs = [], decide }: { dirs?: string[][]; decide?: () => Promise<Choice> }) {
+    const uploads = useUploads(() => {}, 'u1'), [error, setError] = useState('');
+    return <><button onClick={() => void uploads.add('w1', '', { dirs, files: [{ dirs: dirs[0] ?? [], file: new File(['ok'], 'ok.txt') }] }, [], decide ?? (async () => 'cancel')).catch(e => setError(e.message))}>Go</button><p>{error}</p><UploadList {...uploads} /></>;
+  }
+
+  it('makes no folder', async () => {
+    const { calls } = server();
+    know();
+    render(<Queue dirs={[['New']]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    expect(await screen.findByText(KNOWN)).toBeTruthy();
+    expect(calls).toEqual([]);
+  });
+
+  it('sends nothing after the question about a taken name', async () => {
+    const { calls } = server({ listing: [existing('ok.txt')] });
+    render(<Queue decide={async () => { know(); return 'replace'; }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    expect(await screen.findByText(KNOWN)).toBeTruthy();
+    expect([writes(calls), screen.queryByRole('list')]).toEqual([[], null]);
+  });
+
+  // The upload began before another tab learned it, up to the named request.
+  it.each([['the start', 'POST /api/drive/workspaces/w1/upload-sessions', 0], ['a part', 'PUT', 0], ['the end', 'POST /api/drive/upload-sessions/ok.txt/complete', 1]] as const)('stops before %s and takes back what was sent', async (_, stopped, sent) => {
+    const { calls } = server();
+    const answer = globalThis.fetch;
+    const last = stopped === 'PUT' ? '/upload-sessions' : stopped.endsWith('complete') ? 'PUT' : '/folders?trash=false';
+    vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => { const r = await answer(i, o); if (last === 'PUT' ? o?.method === 'PUT' : String(i).endsWith(last)) know(); return r; });
+    render(<Queue />);
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    expect(await screen.findByText(KNOWN)).toBeTruthy();
+    expect(calls.filter(c => c.startsWith(stopped))).toEqual([]);
+    expect(calls.filter(c => c.startsWith('PUT'))).toHaveLength(sent);
+    if (stopped === 'PUT' || sent) await waitFor(() => expect(calls).toContain('DELETE /api/drive/upload-sessions/ok.txt'));
+  });
+
+  it('sends nothing with Retry', async () => {
+    const { calls } = server({ completeFails: ['network'] });
+    render(<Queue />);
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    know(); calls.length = 0;
+    fireEvent.click(retry);
+    expect(await screen.findByText(KNOWN)).toBeTruthy();
+    expect(writes(calls)).toEqual(['DELETE /api/drive/upload-sessions/ok.txt']);
+  });
+
+  it.each(['Replace (new version)', 'Keep both'])('sends nothing with %s', async (choice) => {
+    const { calls } = server({ refuse: () => true });
+    render(<Queue />);
+    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
+    const button = await screen.findByRole('button', { name: choice });
+    know(); calls.length = 0;
+    fireEvent.click(button);
+    expect(await screen.findByText(KNOWN)).toBeTruthy();
+    expect(calls).toEqual([]);
   });
 });
 
