@@ -3,6 +3,7 @@ package vaultclient
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -36,6 +37,13 @@ func roleVault(t *testing.T) (*treeVault, *Session) {
 	return v, rd
 }
 
+// treeAt is a tree on which r is its file's next version.
+func treeAt(r vault.Revision) *Tree {
+	t := NewTree(r.Vault)
+	t.latest[r.File] = r.Number - 1
+	return t
+}
+
 // sealStream seals size bytes of seeded plaintext in pieces into w.
 func sealStream(b *Session, in RevisionInput, size int64, w io.Writer, peak *uint64) (vault.Revision, [32]byte, error) {
 	plain := sha256.New()
@@ -59,7 +67,11 @@ func sealStream(b *Session, in RevisionInput, size int64, w io.Writer, peak *uin
 	}
 	sealed, err := s.End()
 	w.Write(sealed.Body)
-	return sealed.Manifest, [32]byte(plain.Sum(nil)), err
+	if err != nil {
+		return vault.Revision{}, [32]byte{}, err
+	}
+	signed, err := b.SignRevision(treeAt(sealed.Manifest), sealed.Manifest)
+	return signed, [32]byte(plain.Sum(nil)), err
 }
 
 // openStream opens ciphertext from r in pieces and returns the plaintext's digest and size.
@@ -149,6 +161,7 @@ func TestStreamMatchesWholeRevisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sealed.Manifest = must(v.ed.SignRevision(treeAt(sealed.Manifest), sealed.Manifest))
 	read := RevisionRead{File: file, Number: 1, Manifest: sealed.Manifest}
 	got, n, err := openStream(v.mgr, read, bytes.NewReader(sealed.Body), nil)
 	if err != nil || got != sha256.Sum256(body) || n != int64(len(body)) {
@@ -276,23 +289,41 @@ func TestStreamSealRefuses(t *testing.T) {
 	}
 	s.Write([]byte("hello"))
 	v.ed.active.checkpoint.IssuedMS = stale
-	if sealed, err := s.End(); err == nil || sealed.Manifest.Signature != nil {
+	old := must(s.End())
+	if _, err := v.ed.SignRevision(treeAt(old.Manifest), old.Manifest); err == nil {
 		t.Fatal("signed a revision on a stale checkpoint")
 	}
 	v.ed.active.checkpoint = fresh
 
-	// The head moves (the reader becomes an editor) between begin and end.
+	// The head moves (a member is added, which keeps the key) between begin and end.
 	s, err = v.ed.BeginSeal(RevisionInput{File: file, Number: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	promote, err := v.mgr.ChangeMembership(MembershipChange{Action: "role", Target: MemberPin{User: "usr_rd"}, Role: vault.Editor})
-	if err != nil {
-		t.Fatal(err)
+	oi, _ := GenerateIdentity()
+	v.keys["usr_other"] = oi.PublicKey()
+	v.commit(must(v.mgr.ChangeMembership(MembershipChange{Action: "add", Target: MemberPin{User: "usr_other", Fingerprint: oi.PublicKey().Fingerprint()}, Key: oi.PublicKey(), Role: vault.Reader})))
+	sealed := must(s.End())
+	signed, err := v.ed.SignRevision(treeAt(sealed.Manifest), sealed.Manifest)
+	if err != nil || signed.Head != v.ed.active.head || signed.Head == sealed.Manifest.Head || signed.Digest != sealed.Manifest.Digest {
+		t.Fatalf("after a membership change: %+v, %v", signed.Head, err)
 	}
-	v.commit(promote)
-	if _, err := s.End(); err == nil {
-		t.Fatal("signed a revision across a membership change")
+	for name, spoil := range map[string]func(*vault.Revision){"another head for its rooms": func(r *vault.Revision) { r.Binding = vault.Digest([]byte("rooms")) }, "another key": func(r *vault.Revision) { r.Generation++ }} {
+		r := sealed.Manifest
+		spoil(&r)
+		if _, err := v.ed.SignRevision(treeAt(r), r); !errors.Is(err, ErrRekeyed) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	taken := treeAt(sealed.Manifest)
+	taken.latest[file] = 1
+	if _, err := v.ed.SignRevision(taken, sealed.Manifest); !errors.Is(err, ErrRevisionTaken) {
+		t.Fatalf("a number that is taken: %v", err)
+	}
+	// A new role changes the key.
+	v.commit(must(v.mgr.ChangeMembership(MembershipChange{Action: "role", Target: MemberPin{User: "usr_rd"}, Role: vault.Editor})))
+	if _, err := v.ed.SignRevision(treeAt(sealed.Manifest), sealed.Manifest); !errors.Is(err, ErrRekeyed) {
+		t.Fatalf("after the key changed: %v", err)
 	}
 	if _, err := s.Write([]byte("x")); err == nil {
 		t.Fatal("an ended sealer took more data")
@@ -358,7 +389,7 @@ func TestMembershipRoles(t *testing.T) {
 	}
 }
 
-// A file sealed again has nothing of the first try: a page does so when that one was lost.
+// A file sealed again has nothing of the first try: a page does so when the key changed meanwhile.
 func TestSealAgainIsFresh(t *testing.T) {
 	v := newTreeVault(t)
 	file := uuid.NewString()
@@ -379,7 +410,7 @@ func TestSealAgainIsFresh(t *testing.T) {
 	}
 	a, first := seal()
 	b, second := seal()
-	if first.Manifest.Digest == second.Manifest.Digest || bytes.Equal(first.Manifest.Signature, second.Manifest.Signature) {
+	if first.Manifest.Digest == second.Manifest.Digest {
 		t.Fatal("two seals share a manifest")
 	}
 	// The recipient's stanza holds the file key, and each 64 KiB chunk is sealed under a key of its own.

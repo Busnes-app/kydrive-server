@@ -20,6 +20,9 @@ import (
 	"github.com/google/uuid"
 )
 
+// GrantingMembers is what counts as membership in a server (not test) binary.
+func GrantingMembers() string { return grantingMembers(false) }
+
 func PurgeFileUnauthorized(ctx context.Context, s *Store, id string) ([]string, error) {
 	var blobs []string
 	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
@@ -135,8 +138,14 @@ func EndAccess(ctx context.Context, s *Store, user string) error {
 		if err := s.DropOldWipes(ctx, tx, user, ForbiddenWipes); err != nil {
 			return err
 		}
-		var first bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status<>'inactive')`, user).Scan(&first); err != nil {
+		first, err := s.Unread(ctx, tx, user)
+		if err == nil && !first {
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=? AND status<>'inactive')`, user).Scan(&first)
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.AccessRead(ctx, tx, user); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
@@ -150,6 +159,9 @@ func EndAccess(ctx context.Context, s *Store, user string) error {
 func EraseAccess(ctx context.Context, s *Store, user string, first bool) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		if err := s.DropOldWipes(ctx, tx, user, ComputerWipes); err != nil {
+			return err
+		}
+		if err := s.AccessRead(ctx, tx, user); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET status='inactive' WHERE id=?`, user); err != nil {
@@ -394,7 +406,8 @@ func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error
 
 // Admit is the completion admission CompleteUpload and CompleteVaultUpload wait in.
 func Admit(ctx context.Context, s *Store, org, session string, size int64) (context.Context, func(), error) {
-	return s.admit(ctx, org, session, size)
+	ctx, done, _, err := s.admit(ctx, org, session, size)
+	return ctx, done, err
 }
 
 // AdmissionLookupErr exposes admissionLookupErr for unit testing. Test-only.
@@ -436,7 +449,7 @@ var LogoutStatements = map[string]string{
 	"browsers of sid":        browsersOfSIDSQL,
 	"browsers of subject":    browsersOfSubjectSQL,
 	"link codes of subject":  linkCodesOfSubjectSQL,
-	"devices of subject":     linkedDevicesOfSubjectSQL,
+	"devices of subject":     endLinkedDevicesSQL,
 	"devices elsewhere":      otherOrgDevicesSQL,
 	"expired session fences": expiredSessionFencesSQL,
 	"expired sid fences":     expiredSIDFencesSQL,
@@ -563,3 +576,26 @@ func SetSettleFor(s *Store, d time.Duration) { s.settleFor = d }
 
 // CommitErr is what a transaction on s returns when its COMMIT fails with err.
 func CommitErr(s *Store, err error) error { return s.commitErr(err) }
+
+// EraseBatch is how many files one transaction of an erasure deletes.
+const EraseBatch = eraseBatch
+
+// ExpireLink ends one linked device as a logout that only asks for a new sign-in does.
+func ExpireLink(ctx context.Context, s *Store, id string) error {
+	return ExecSQL(ctx, s, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=?`, s.nowTime().Unix(), linkExpired, id)
+}
+
+// Now is the store's time.
+func Now(s *Store) time.Time { return s.nowTime() }
+
+// The editor's waits for a storage report.
+const (
+	CheckpointPoolWait = checkpointPoolWait
+	HistoryPoolWait    = historyPoolWait
+)
+
+// FeedAfter is the hash of a vault's feed head: the place its next change is signed for.
+func FeedAfter(ctx context.Context, s *Store, org, id string) (string, error) {
+	head, _, _, err := vaultFeedHead(ctx, s.db, org, id)
+	return head.Hash, err
+}

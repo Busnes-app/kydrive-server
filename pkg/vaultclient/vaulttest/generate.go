@@ -32,6 +32,7 @@ type world struct {
 	witness, seen, operator *hybridsig.PrivateKey
 	entries                 []vault.FeedEntry
 	tree                    *vaultclient.Tree // the manager's own tree of entries
+	placed                  bool              // new entries name their place; else they are as before that
 }
 
 func (w *world) vaultID() string { return w.records[0].Vault }
@@ -128,12 +129,34 @@ func (w *world) push(e vault.FeedEntry) error {
 
 func (w *world) change(tree *vaultclient.Tree, in vaultclient.TreeChange) (vault.FeedEntry, error) {
 	op, err := w.mgr.SignTreeChange(tree, in)
+	if err == nil && !w.placed {
+		op.After = ""
+		op, err = op.Sign(w.managerKey())
+	}
 	return vault.FeedEntry{Op: &op}, err
+}
+
+func (w *world) managerKey() *hybridsig.PrivateKey {
+	s := w.secrets(managerUser)
+	key, err := hybridsig.FromSeeds(s.ML, s.Ed)
+	if err != nil {
+		panic(err)
+	}
+	return key
 }
 
 func (w *world) version(file string, n int64) (vault.FeedEntry, error) {
 	sealed, err := w.mgr.SealRevision(vaultclient.RevisionInput{File: file, Number: n, Body: []byte("contents " + fmt.Sprint(n))})
-	return vault.FeedEntry{Revision: &sealed.Manifest}, err
+	if err != nil {
+		return vault.FeedEntry{}, err
+	}
+	signed := sealed.Manifest
+	if w.placed {
+		signed, err = w.mgr.SignRevision(w.tree, signed)
+	} else {
+		signed, err = signed.Sign(w.managerKey())
+	}
+	return vault.FeedEntry{Revision: &signed}, err
 }
 
 func renumber(entries []vault.FeedEntry) []vault.FeedEntry {

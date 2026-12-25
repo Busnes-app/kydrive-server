@@ -2,8 +2,10 @@ package api_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +56,7 @@ type uploadVault struct {
 	mgrPrint, edPrint string
 	tree              vault.TreeHead
 	kind              vault.Kind
+	opened            sync.Map // each upload session's version, by ID
 }
 
 func newUploadVault(t *testing.T) *uploadVault {
@@ -85,20 +89,33 @@ func newUploadVaultOn(t *testing.T, st store.Store, cfg *config.Config) *uploadV
 func newVaultOn(t *testing.T, st store.Store, cfg *config.Config, kind vault.Kind) *uploadVault {
 	t.Helper()
 	v := &uploadVault{t: t, kind: kind, org: st.Drive().LocalOrg(), st: st, cfg: cfg}
-	var err error
-	publisher, witnessKey := mustHybrid(t), mustHybrid(t)
-	v.publisher, v.witnessKey = publisher, witnessKey
-	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), witnessKey, publisher.Public()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { v.witness.Close() })
-	cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+	v.configure()
 	v.srv = api.NewServer(cfg, st)
-	srv := v.srv
+	v.found(loginAs(t, v.srv, st, "upmgr", "user"), loginAs(t, v.srv, st, "upzed", "user"))
+	return v
+}
+
+// configure gives the server's configuration the vault keys and starts their witness.
+func (v *uploadVault) configure() {
+	v.t.Helper()
+	var err error
+	publisher, witnessKey := mustHybrid(v.t), mustHybrid(v.t)
+	v.publisher, v.witnessKey = publisher, witnessKey
+	if v.witness, err = vault.InitializeWitness(v.t.Context(), filepath.Join(v.t.TempDir(), "witness.db"), witnessMarker(v.t), witnessKey, publisher.Public()); err != nil {
+		v.t.Fatal(err)
+	}
+	v.t.Cleanup(func() { v.witness.Close() })
+	v.cfg.Vault = config.VaultConfig{Publisher: publisher, Witness: witnessKey.Public()}
+}
+
+// found links the devices of usr_upmgr (session mgr) and usr_upzed (session ed), and creates the
+// vault the first manages and the second edits.
+func (v *uploadVault) found(mgr, ed *http.Cookie) {
+	t, srv := v.t, v.srv
+	t.Helper()
 	origin := api.DeviceOriginForTest(srv)
-	mgr := loginAs(t, srv, st, "upmgr", "user")
 	v.mgrA, v.mgrB = linkSigned(t, srv, mgr, origin), linkSigned(t, srv, mgr, origin)
-	v.ed = linkSigned(t, srv, loginAs(t, srv, st, "upzed", "user"), origin)
+	v.ed = linkSigned(t, srv, ed, origin)
 	v.mgrKey, v.edKey = mustHybrid(t), mustHybrid(t)
 	v.mgrAge, v.edAge, v.gen = mustAge(t), mustAge(t), mustAge(t)
 	mk := drive.VaultKey{Recipient: v.mgrAge.Recipient().String(), Signing: v.mgrKey.Public().Bytes()}
@@ -116,7 +133,6 @@ func newVaultOn(t *testing.T, st store.Store, cfg *config.Config, kind vault.Kin
 	add.Sequence, add.Previous, add.Change, add.Target, add.Signature = 2, v.head.Link().Hash(), "add", "usr_upzed", nil
 	add.State.Members = append(slices.Clone(add.State.Members), vault.Member{User: "usr_upzed", Fingerprint: v.edPrint, Role: vault.Editor, Wrap: v.wrap(v.edAge, v.gen.String())})
 	v.commit(add)
-	return v
 }
 
 func mustHybrid(t *testing.T) *hybridsig.PrivateKey {
@@ -199,24 +215,63 @@ func (v *uploadVault) remove() {
 func (v *uploadVault) revision(user string, key *hybridsig.PrivateKey, file string, number int64, digest string, size int64) vault.Revision {
 	v.t.Helper()
 	r, err := (vault.Revision{Document: vault.Document{Org: v.org, Vault: v.head.Vault, File: file,
-		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, Number: number, Digest: digest, Size: size}).Sign(key)
+		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, Number: number, Digest: digest, Size: size, After: v.after()}).Sign(key)
 	if err != nil {
 		v.t.Fatal(err)
 	}
 	return r
 }
 
+// after is the hash of the feed's head: the place the next change is signed for.
+func (v *uploadVault) after() string {
+	v.t.Helper()
+	after, err := feedAfter(testdb.Open(v.t, v.cfg.Database), v.head.Vault)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return after
+}
+
+func feedAfter(db *sql.DB, id string) (string, error) {
+	var log, hash string
+	err := db.QueryRow(`SELECT log_id,feed_head_hash FROM drive_vaults WHERE id=?`, id).Scan(&log, &hash)
+	return cmp.Or(hash, vault.FeedGenesis(log, 0).Hash), err
+}
+
+// signed is the version session id was opened for, signed for the feed's head as it is now.
+func (v *uploadVault) signed(id string) vault.Revision {
+	v.t.Helper()
+	held, ok := v.opened.Load(id)
+	if !ok {
+		v.t.Fatal("no such session")
+	}
+	r, key := held.(vault.Revision), v.mgrKey
+	if r.Signer == "usr_upzed" {
+		key = v.edKey
+	}
+	r.After = v.after()
+	r, err := r.Sign(key)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return r
+}
+
+func draft(r vault.Revision) []byte {
+	return vaultJSON(map[string]any{"number": r.Number, "size": r.Size, "digest": r.Digest})
+}
+
 func header(in any) string { return base64.RawURLEncoding.EncodeToString(vaultJSON(in)) }
 
 func (v *uploadVault) open(d *signer, r vault.Revision, want int) drive.VaultUpload {
 	v.t.Helper()
-	w := v.call(d, "POST", "/api/vaults/"+r.Vault+"/files/"+r.File+"/uploads", nil, want,
-		"KyDrive-Vault-Revision", header(r), "KyDrive-Vault-Checkpoint", header(v.cp))
+	w := v.call(d, "POST", "/api/vaults/"+r.Vault+"/files/"+r.File+"/uploads", draft(r), want)
 	var u drive.VaultUpload
 	if want/100 == 2 {
 		if err := json.Unmarshal(w.Body.Bytes(), &u); err != nil {
 			v.t.Fatal(err)
 		}
+		v.opened.Store(u.ID, r)
 	}
 	return u
 }
@@ -229,7 +284,7 @@ func (v *uploadVault) chunk(d *signer, id string, start int64, data []byte, tota
 
 func (v *uploadVault) complete(d *signer, id string, want int) {
 	v.t.Helper()
-	v.call(d, "POST", "/api/vault-uploads/"+id+"/complete", nil, want, "KyDrive-Vault-Checkpoint", header(v.cp))
+	v.call(d, "POST", "/api/vault-uploads/"+id+"/complete", nil, want, "KyDrive-Vault-Revision", header(v.signed(id)), "KyDrive-Vault-Checkpoint", header(v.cp))
 }
 
 func (v *uploadVault) count(query string, args ...any) int {
@@ -333,7 +388,7 @@ func TestVaultUploadBoundToDevice(t *testing.T) {
 	}
 	staging := objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))
 	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
-	if err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upother", device, u.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); err != vault.ErrMissing {
+	if err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upother", device, u.ID, v.signed(u.ID), drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now); err != vault.ErrMissing {
 		t.Fatalf("cross-org completion: %v", err)
 	}
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
@@ -353,7 +408,7 @@ func TestVaultUploadRevokedBeforeCommit(t *testing.T) {
 	v.chunk(v.ed, u.ID, 0, body, u.Size, 204)
 	old := v.cp
 	v.remove()
-	v.call(v.ed, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 404, "KyDrive-Vault-Checkpoint", header(old))
+	v.call(v.ed, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 404, "KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(old))
 	v.complete(v.ed, u.ID, 404)
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_versions`); n != 0 {
 		t.Fatal("removed member's upload was stored")
@@ -411,7 +466,7 @@ func TestVaultUploadQuota(t *testing.T) {
 }
 
 // TestVaultUploadLargeResumed streams a ciphertext over 64 MiB in chunks, survives an
-// interrupted chunk and a stale offset, commits it, and is idempotent on retry.
+// interrupted chunk and a stale offset, commits it once.
 func TestVaultUploadLargeResumed(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
@@ -468,9 +523,7 @@ func TestVaultUploadLargeResumed(t *testing.T) {
 	v.chunk(v.mgrA, u.ID, piece, short, size, 204)
 	v.chunk(v.mgrA, u.ID, 2*piece, read(2*piece, size-2*piece), size, 204)
 	v.complete(v.mgrA, u.ID, 204)
-	if again := v.open(v.mgrA, r, 200); !again.Committed {
-		t.Fatal("retry of the committed revision opened a session")
-	}
+	v.open(v.mgrA, r, 409) // its number is taken
 	got := serve(v.srv, v.mgrA.request("GET", "/api/vaults/"+r.Vault+"/files/"+r.File+"/versions/latest", nil))
 	if got.Code != 200 || int64(got.Body.Len()) != size {
 		t.Fatalf("download: %d, %d bytes", got.Code, got.Body.Len())
@@ -536,6 +589,7 @@ func (v *uploadVault) op(user string, key *hybridsig.PrivateKey, d vault.Deletio
 	d.Document = vault.Document{Org: v.org, Vault: v.head.Vault, File: item,
 		Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}
 	d.Nonce, d.Sequence, d.Previous = vault.Digest([]byte(uuid.NewString())), v.tree.Sequence+1, v.tree.Hash
+	d.After = v.after()
 	if (d.Action == vault.Create || d.Action == vault.Move) && d.Name == nil {
 		d.Name, d.Tag = []byte("sealed "+item), vault.Digest([]byte(d.Parent+"/"+item))
 	}
@@ -750,7 +804,7 @@ func TestVaultCompletionIsTracked(t *testing.T) {
 	v.chunk(v.mgrA, u.ID, 0, body[:piece], u.Size, 204)
 	v.chunk(v.mgrA, u.ID, piece, body[piece:], u.Size, 204)
 	complete := func() int {
-		return serve(v.srv, v.mgrA.request("POST", "/api/vault-uploads/"+u.ID+"/complete", nil, "KyDrive-Vault-Checkpoint", header(v.cp))).Code
+		return serve(v.srv, v.mgrA.request("POST", "/api/vault-uploads/"+u.ID+"/complete", nil, "KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(v.cp))).Code
 	}
 	go complete()
 	time.Sleep(20 * time.Millisecond) // let it take the claim
@@ -808,7 +862,7 @@ func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
 			return drive.ErrBusy
 		},
 	})
-	w := v.call(v.mgrA, "POST", "/api/vault-uploads/"+u1.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	w := v.call(v.mgrA, "POST", "/api/vault-uploads/"+u1.ID+"/complete", nil, 503, "KyDrive-Vault-Revision", header(v.signed(u1.ID)), "KyDrive-Vault-Checkpoint", header(v.cp))
 	if waited != 1 {
 		t.Fatalf("queued wait hook ran %d times, want 1", waited)
 	}
@@ -828,7 +882,7 @@ func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
 			return drive.ErrBusy
 		},
 	})
-	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Revision", header(v.signed(u2.ID)), "KyDrive-Vault-Checkpoint", header(v.cp))
 	if got := w.Header().Get("Retry-After"); got != "5" {
 		t.Fatalf("queue-full Retry-After = %q, want 5", got)
 	}
@@ -844,7 +898,7 @@ func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
 			return context.DeadlineExceeded
 		},
 	})
-	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Revision", header(v.signed(u2.ID)), "KyDrive-Vault-Checkpoint", header(v.cp))
 	if got := w.Header().Get("Retry-After"); got != "5" {
 		t.Fatalf("deadline-exceeded Retry-After = %q, want 5", got)
 	}
@@ -852,7 +906,7 @@ func TestVaultUploadCompletionBusyIsRetried(t *testing.T) {
 
 	// Path 4: pre-admission lookup expires at Admission.Wait.
 	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 1, Wait: 0})
-	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Checkpoint", header(v.cp))
+	w = v.call(v.mgrA, "POST", "/api/vault-uploads/"+u2.ID+"/complete", nil, 503, "KyDrive-Vault-Revision", header(v.signed(u2.ID)), "KyDrive-Vault-Checkpoint", header(v.cp))
 	if got := w.Header().Get("Retry-After"); got != "5" {
 		t.Fatalf("lookup-timeout Retry-After = %q, want 5", got)
 	}
@@ -895,7 +949,7 @@ func TestVaultCompletionStagingTimeoutIsRetryable(t *testing.T) {
 	}
 	staging := objects.DirTree(filepath.Join(v.cfg.Database.DataDir, "staging"))
 	blobs := objects.Dir(filepath.Join(v.cfg.Database.DataDir, "blobs"))
-	err := v.st.Drive().CompleteVaultUpload(t.Context(), timeoutStage{staging}, blobs, "usr_upmgr", device, u.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
+	err := v.st.Drive().CompleteVaultUpload(t.Context(), timeoutStage{staging}, blobs, "usr_upmgr", device, u.ID, v.signed(u.ID), drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("staging timeout: %v", err)
 	}
@@ -927,7 +981,7 @@ func TestVaultCompletionJoinedCleanupDeadlinePreservesRefusal(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), `UPDATE drive_workspaces SET quota=? WHERE id=(SELECT workspace FROM drive_vaults)`, size-1); err != nil {
 		t.Fatal(err)
 	}
-	err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uQuota.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
+	err := v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uQuota.ID, v.signed(uQuota.ID), drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
 	if !errors.Is(err, drive.ErrQuota) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("quota + cleanup deadline = %v, want joined ErrQuota and DeadlineExceeded", err)
 	}
@@ -948,7 +1002,7 @@ func TestVaultCompletionJoinedCleanupDeadlinePreservesRefusal(t *testing.T) {
 	}
 	uBad := v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, uuid.NewString(), 1, vault.Digest(good), int64(len(good))), 201)
 	v.chunk(v.mgrA, uBad.ID, 0, bad, int64(len(bad)), 204)
-	err = v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uBad.ID, drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
+	err = v.st.Drive().CompleteVaultUpload(t.Context(), staging, blobs, "usr_upmgr", device, uBad.ID, v.signed(uBad.ID), drive.VaultIntent{}, v.cp, v.cfg.Vault.Witness, time.Now)
 	if !errors.Is(err, vault.ErrInvalid) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("invalid + cleanup deadline = %v, want joined vault.ErrInvalid and DeadlineExceeded", err)
 	}
@@ -995,10 +1049,14 @@ func TestVaultTransitionsAreMetered(t *testing.T) {
 	v.commit(next)
 }
 
-// A new org's first encrypted upload waits for the answer to its first storage report. While that
-// doesn't come, it is told to try again, not that the storage is full.
-func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
-	t.Parallel()
+// poolVault is a vault in an organization with a storage pool, whose only member is usr_ann (mgrA).
+type poolVault struct {
+	*uploadVault
+	db *sql.DB
+}
+
+func newPoolVault(t *testing.T) *poolVault {
+	t.Helper()
 	const org = "10000000-0000-4000-8000-00000000000a"
 	m := setupEmptyMultiServer(t)
 	recordOrgs(t, m.st.Drive(), m.db, org)
@@ -1010,7 +1068,7 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	v := &uploadVault{t: t, kind: vault.Workspace, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
+	v := &uploadVault{t: t, kind: vault.Workspace, org: org, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
 	var err error
 	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), v.witnessKey, v.publisher.Public()); err != nil {
 		t.Fatal(err)
@@ -1033,26 +1091,58 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 	v.commit(vault.Record{Org: org, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_ann",
 		State: vault.State{Generation: 1, Recipient: v.gen.Recipient().String(), NameIndex: v.wrap(v.gen, "index"),
 			Members: []vault.Member{{User: "usr_ann", Fingerprint: key.Fingerprint(), Role: vault.Manager, Wrap: v.wrap(v.mgrAge, v.gen.String())}}}})
-	rev, err := (vault.Revision{Document: vault.Document{Org: org, Vault: v.head.Vault, File: uuid.NewString(),
-		Generation: 1, Head: v.cp.Head, Signer: "usr_ann"}, Number: 1, Digest: strings.Repeat("a", 64), Size: 100}).Sign(v.mgrKey)
-	if err != nil {
-		t.Fatal(err)
+	return &poolVault{v, m.db}
+}
+
+// set changes the organization's row.
+func (v *poolVault) set(q string, args ...any) {
+	v.t.Helper()
+	if _, err := v.db.Exec(`UPDATE drive_orgs SET `+q+` WHERE id=?`, append(args, v.org)...); err != nil {
+		v.t.Fatal(err)
 	}
-	set := func(q string) {
-		t.Helper()
-		if _, err := m.db.Exec(`UPDATE drive_orgs SET ` + q + ` WHERE id='` + org + `'`); err != nil {
-			t.Fatal(err)
+}
+
+// freeze sends a storage report without an answer. It says n bytes less than are stored.
+func (v *poolVault) freeze(n int64) {
+	v.t.Helper()
+	v.set("report_due=1")
+	if _, _, err := v.st.Drive().BeginReports(v.t.Context(), false, ""); err != nil {
+		v.t.Fatal(err)
+	}
+	v.set("report_used=report_used-?", n)
+}
+
+// answer answers the report under way, with room bytes more than it said.
+func (v *poolVault) answer(room int64) {
+	v.t.Helper()
+	reports, _, err := v.st.Drive().BeginReports(v.t.Context(), false, "")
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	for _, r := range reports {
+		if r.OrgID == v.org {
+			if _, err := v.st.Drive().ApplyReports(v.t.Context(), []suitedir.StorageResult{{OrgID: r.OrgID, Result: "ok", Seq: r.Seq, CeilingBytes: r.UsedBytes + room, TTLSeconds: drive.GrantTTL}}); err != nil {
+				v.t.Fatal(err)
+			}
 		}
 	}
+}
+
+// A new org's first encrypted upload waits for the answer to its first storage report. While that
+// doesn't come, it is told to try again, not that the storage is full.
+func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
+	t.Parallel()
+	v := newPoolVault(t)
+	rev := v.revision("usr_ann", v.mgrKey, uuid.NewString(), 1, strings.Repeat("a", 64), 100)
 	start := func(ctx context.Context) *httptest.ResponseRecorder {
-		r := v.mgrA.request("POST", "/api/vaults/"+rev.Vault+"/files/"+rev.File+"/uploads", nil, "KyDrive-Vault-Revision", header(rev), "KyDrive-Vault-Checkpoint", header(v.cp))
+		r := v.mgrA.request("POST", "/api/vaults/"+rev.Vault+"/files/"+rev.File+"/uploads", draft(rev))
 		return serve(v.srv, r.WithContext(ctx))
 	}
-	set("grant_ceiling=0,grant_expires=0,report_inflight=0") // answered unknown_org
+	v.set("grant_ceiling=0,grant_expires=0,report_inflight=0") // answered unknown_org
 	if w := start(t.Context()); w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("no grant for this org: %d %s", w.Code, w.Body)
 	}
-	set("grant_ceiling=NULL,report_due=1") // as a new org is recorded
+	v.set("grant_ceiling=NULL,report_due=1") // as a new org is recorded
 	started := make(chan *httptest.ResponseRecorder, 1)
 	go func() { started <- start(t.Context()) }()
 	select {
@@ -1060,17 +1150,7 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 		t.Fatalf("it did not wait: %d %s", w.Code, w.Body)
 	case <-time.After(500 * time.Millisecond):
 	}
-	reports, _, err := m.st.Drive().BeginReports(t.Context(), false, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range reports {
-		if r.OrgID == org {
-			if _, err := m.st.Drive().ApplyReports(t.Context(), []suitedir.StorageResult{{OrgID: r.OrgID, Result: "ok", Seq: r.Seq, CeilingBytes: r.UsedBytes + 1000, TTLSeconds: drive.GrantTTL}}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	v.answer(1000)
 	if w := <-started; w.Code != http.StatusCreated {
 		t.Fatalf("after the first answer: %d %s", w.Code, w.Body)
 	}

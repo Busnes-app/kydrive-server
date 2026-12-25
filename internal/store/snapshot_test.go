@@ -47,6 +47,7 @@ func multiPostgres(t *testing.T) (config.DatabaseConfig, store.Store, *sql.DB, s
 		t.Fatal(err)
 	}
 	exec(`UPDATE drive_orgs SET grant_ceiling=1099511627776,grant_expires=unixepoch()+900 WHERE id IN ('org-a','org-b')`)
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('test_groups','on',CURRENT_TIMESTAMP)`) // the members reach the workspaces through groups
 	root := t.TempDir()
 	var fileA string
 	for _, o := range []string{"a", "b"} {

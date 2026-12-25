@@ -24,7 +24,7 @@ import (
 // writes (ErrKeyChange) until a manager's device has signed them out, which makes a new key. That
 // is worked out from the rows each time (keyChangeDue), so no path can forget to say it.
 
-// peopleFoldersSchema is drive schema 62. A vault's kind is fixed. Every record carries the kind
+// peopleFoldersSchema is drive schema 66. A vault's kind is fixed. Every record carries the kind
 // it was checked as, and the database refuses one of another kind: a replica of an older release
 // knows no kinds, so what it would add to a people folder is refused too.
 // feed_read is the feed_restored a member confirmed for reading only (ConfirmVaultFeed).

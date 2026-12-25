@@ -140,9 +140,11 @@ func TestLeavingAPeopleFolder(t *testing.T) {
 		}
 	}
 	c.want("who left", c.ed, hidden)
-	for _, path := range []string{at + "/records", at + "/feed", folder + "/members"} {
+	for _, path := range []string{at + "/records", at + "/feed", folder + "/members", "/api/vault-witness/" + c.receipts[0].Log} {
 		c.call(c.ed, "GET", path, nil, 404)
 	}
+	c.call(c.ed, "PUT", c.turnPath(uuid.NewString()), nil, 404)
+	c.coded("key_change", c.mgrA, "PUT", c.turnPath(uuid.NewString()), nil)
 	c.call(c.ed, "DELETE", folder, nil, 404)
 	if f := c.folders(c.ed); len(f) != 0 {
 		t.Fatalf("still listed: %+v", f)
@@ -160,8 +162,8 @@ func TestLeavingAPeopleFolder(t *testing.T) {
 	if got := vaultRelayFixtureCheck(c.srv, mgrEdit, c.room, true); got != 409 {
 		t.Fatalf("writing in an open editor: %d", got)
 	}
-	c.call(c.mgrA, "POST", "/api/vault-uploads/"+running.ID+"/complete", nil, 404, "KyDrive-Vault-Checkpoint", header(c.cp))
-	c.coded("key_change", c.mgrA, "POST", at+"/files/"+other+"/uploads", nil, "KyDrive-Vault-Revision", header(revision), "KyDrive-Vault-Checkpoint", header(c.cp))
+	c.call(c.mgrA, "POST", "/api/vault-uploads/"+running.ID+"/complete", nil, 404, "KyDrive-Vault-Revision", header(revision), "KyDrive-Vault-Checkpoint", header(c.cp))
+	c.coded("key_change", c.mgrA, "POST", at+"/files/"+other+"/uploads", vaultJSON(map[string]any{"number": revision.Number, "size": revision.Size, "digest": revision.Digest}))
 	c.coded("key_change", c.mgrA, "POST", c.doc.path()+"/editor/session", vaultJSON(map[string]any{"checkpoint": c.cp, "edit": true}))
 	c.coded("key_change", c.mgrA, "PUT", folder+"/name", vaultJSON(c.folderName(c.head, "Other")))
 
@@ -331,6 +333,32 @@ func TestPeopleFolderAfterAnErasure(t *testing.T) {
 }
 
 // A manager deletes the folder and takes it back; meanwhile it opens for nobody.
+// The 30 days in which an uploaded file can be placed don't count while nobody can: the folder is
+// deleted, or waits for a new key.
+func TestUnplacedFileWaitsWithItsPeopleFolder(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	c.put(c.mgrA, "usr_upmgr", c.mgrKey, uuid.NewString(), 1, c.seal([]byte("lost")))
+	at, day := time.Now(), 24*time.Hour
+	for _, stop := range [][2]string{
+		{`UPDATE drive_people_folders SET deleted_at=1`, `UPDATE drive_people_folders SET deleted_at=0`},
+		{`UPDATE drive_people_members SET left_at=1 WHERE user_id='usr_upzed'`, `UPDATE drive_people_members SET left_at=0`},
+	} {
+		execSQL(t, c.uploadVault, stop[0])
+		at = at.Add(29 * day)
+		if blobs, err := c.st.Drive().PurgeUnplaced(t.Context(), at); err != nil || len(blobs) != 0 {
+			t.Fatal(blobs, err)
+		}
+		execSQL(t, c.uploadVault, stop[1])
+	}
+	for _, days := range []int{29, 2} {
+		at = at.Add(time.Duration(days) * day)
+		if blobs, err := c.st.Drive().PurgeUnplaced(t.Context(), at); err != nil || len(blobs) != map[int]int{29: 0, 2: 1}[days] {
+			t.Fatal(days, blobs, err)
+		}
+	}
+}
+
 func TestDeletingAPeopleFolder(t *testing.T) {
 	t.Parallel()
 	c := newPeopleVault(t)

@@ -152,17 +152,27 @@ func (s *SQLStore) FenceRestored(ctx context.Context, f drive.RestoredFence, rep
 	if s.drive == nil || !s.drive.Multi() {
 		return false, errors.New("this fence is for a multi-tenant database; after a capsule restore run restore-reset")
 	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if s.driver == "postgres" {
+		// Before the transaction, whose snapshot then shows what the one before it did: another run, or
+		// a server's start.
+		if err := lockStart(ctx, conn); err != nil {
+			return false, err
+		}
+		defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(?)`, startLock)
+	}
 	err = qmark.Retry(ctx, func() error {
 		done = false
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
 		if s.driver == "postgres" {
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, startLock); err != nil {
-				return err
-			}
 			if err := onlySessions(ctx, tx, app); err != nil {
 				return err
 			}
@@ -198,6 +208,9 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 		if err := drive.FenceDevices(ctx, tx, time.Now()); err != nil {
 			return err
 		}
+		if _, err := drive.FenceAccounts(ctx, tx, time.Now()); err != nil {
+			return err
+		}
 	} else {
 		if err := s.drive.KeepFinalWipes(ctx, tx); err != nil {
 			return err
@@ -213,6 +226,8 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 		"drive_vault_upload_segments", "drive_vault_uploads",
 		// Public links are bearer grants too; their blobs become orphans the sweep removes.
 		"drive_public_link_segments", "drive_public_links",
+		// KyPost's upload tickets.
+		"drive_peer_tickets",
 	} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
 			return err
@@ -234,10 +249,7 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	if s.drive.Multi() {
-		if err := drive.ResetSuiteFeed(ctx, tx); err != nil {
-			return err
-		}
-		if err := drive.HoldForGroups(ctx, tx); err != nil {
+		if err := drive.ForgetGroups(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -467,11 +479,12 @@ func caseVariantTaken(ctx context.Context, q interface {
 
 // freeUsername is the SET clause that takes the username off a row whose person KyIdentity deleted:
 // it can be given to somebody new, or to the same person with a new ID. No directory can give the name
-// that replaces it (directoryUsername), so nobody can hold it. label, SQL, becomes the display name if
+// that replaces it (directoryUsername), so nobody can hold it. The old one becomes the display name if
 // there was none.
-func freeUsername(label string) string {
-	return `username = 'removed:' || id, display_name = CASE WHEN display_name = '' THEN ` + label + ` ELSE display_name END`
-}
+const freeUsername = `username = 'removed:' || id, display_name = CASE WHEN display_name = '' THEN username ELSE display_name END`
+
+// forgetPerson is freeUsername for somebody who was erased: nothing on the row names them any more.
+const forgetPerson = `username = 'removed:' || id, display_name = 'a removed account', email = ''`
 
 func (u *userStore) CreateUser(ctx context.Context, user *User) error {
 	return u.insertUser(ctx, u.store.db, user)
@@ -686,6 +699,12 @@ WHERE id = ? AND ` + caseVariantFree)
 var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
+	if d.ID != "" && d.Revision != 0 && !d.KeepStatus && !d.Paused {
+		// First and by itself, as an event that is not newer changes nothing else.
+		if err := u.store.drive.AccessConfirmed(ctx, d.ID, d.Revision); err != nil {
+			return nil, err
+		}
+	}
 	err = qmark.Retry(ctx, func() error {
 		var e error
 		applied, e = func() (*User, error) {
@@ -710,14 +729,19 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				return nil, err
 			}
 			defer tx.Rollback()
+			revision := d.Revision
 			if d.ID == "" && d.Provider == "kysignon" {
-				switch at, err := u.store.drive.Removed(ctx, tx, d.Subject, d.Revision, d.SignedIn); {
+				switch told, ended, err := u.store.drive.Removal(ctx, tx, d.Subject); {
 				case err != nil:
 					return nil, err
-				case d.Revision != 0 && at > d.Revision:
+				case told == 0:
+				case told > d.Revision && d.Revision != 0:
 					return nil, ErrOlder
-				case at != 0:
+				case told == d.Revision, d.Revision == 0 && d.SignedIn.Unix() <= ended.Unix(): // a sign-in's time has whole seconds
 					return nil, ErrStale
+				case d.Revision == 0:
+					// Access is back since: neither that end sent again nor an older one is for this account.
+					revision = told + 1
 				}
 			}
 			if d.Active && d.Subject != "" && u.store.drive != nil && u.store.drive.Multi() {
@@ -737,12 +761,12 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				if err = caseVariantTaken(ctx, tx, u.store.rebind, d.Username, id); err != nil {
 					return nil, err
 				}
-				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, d.Revision, now, now}
+				cols, vals, args := "", "", []any{id, d.Username, d.Email, d.DisplayName, status, d.Provider, d.Subject, revision, now, now}
 				if d.OrgID != "" {
 					cols, vals, args = ", org_id", ", ?", append(args, d.OrgID)
 				}
 				_, err = tx.ExecContext(ctx, u.store.rebind(`INSERT INTO users (id, username, email, display_name, role, status, sso_provider, sso_subject, recovery_codes_hash, directory_rev, created_at, updated_at`+cols+`) VALUES (?, ?, ?, ?, 'user', ?, ?, ?, '[]', ?, ?, ?`+vals+`)`), args...)
-				if err == nil && d.Provider == "kysignon" {
+				if err == nil && d.Subject != "" {
 					err = u.store.drive.ForgetRemoval(ctx, tx, d.Subject)
 				}
 			} else {
@@ -769,7 +793,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 				default:
 					set, args = "status = ?", []any{status}
 					if d.Deleted {
-						set += ", " + freeUsername(`username`)
+						set += ", " + freeUsername
 					}
 				}
 				set, args = set+", updated_at = ?", append(args, now)
@@ -796,7 +820,11 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					}
 				}
 				if status == "inactive" {
-					if err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending); err != nil {
+					// After a restore the end that the backup knows of is not this one.
+					if ending, err = u.store.drive.Unread(ctx, tx, id); err == nil && !ending {
+						err = tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status <> 'inactive')`), id).Scan(&ending)
+					}
+					if err != nil {
 						return nil, err
 					}
 				}
@@ -813,8 +841,16 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 			}
 			// Disabling ends every credential, not just sessions: re-enabling must not revive a WebDAV
 			// password, agent or service token or linked computer minted before (by an intruder, say).
-			// A pause is not the person's: what it refuses works again when it is lifted.
-			if status == "active" {
+			// A pause is not the person's: what it refuses works again when it is lifted. KyIdentity sends
+			// one only to those with an access of their own, so after a restore it has sent them; not
+			// those whom the backup has as disabled, whom a pause leaves so.
+			read := status == "active" || status == "inactive"
+			if status == drive.UserPaused {
+				if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND status = ?)`), id, status).Scan(&read); err != nil {
+					return nil, err
+				}
+			}
+			if read {
 				if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
 					return nil, err
 				}
@@ -824,7 +860,7 @@ func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (a
 					return nil, err
 				}
 				if d.KeepFiles {
-					err = u.store.drive.RevokeUserCredentials(ctx, tx, id)
+					err = u.store.drive.RequireSignInAgain(ctx, tx, id)
 				} else {
 					err = u.store.drive.EndUserAccess(ctx, tx, id, ending)
 				}
@@ -914,7 +950,7 @@ func (s *sessionStore) LogoutNoted(ctx context.Context, subject, notice string) 
 // stopNote is the sso_logout_tokens entry of a stopped org's logout that was carried out.
 func stopNote(subject, notice string) string { return "stop:" + subject + ":" + notice }
 
-func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64) error {
+func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision int64, signed time.Time) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -944,7 +980,7 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 			return err
 		}
 		if subject != "" && revision != 0 {
-			if _, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
+			if _, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision, signed); err != nil {
 				return err
 			}
 		}
@@ -952,7 +988,7 @@ func (u *userStore) DeleteDirectoryUser(ctx context.Context, id string, revision
 	})
 }
 
-func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revision int64) error {
+func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revision int64, signed time.Time) error {
 	return qmark.Retry(ctx, func() error {
 		tx, err := u.store.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -966,7 +1002,7 @@ func (u *userStore) RemoveBeforeCreate(ctx context.Context, subject string, revi
 		if exists {
 			return ErrAlreadyExists
 		}
-		if kept, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision); err != nil {
+		if kept, err := u.store.drive.KeepRemoval(ctx, tx, subject, revision, signed); err != nil {
 			return err
 		} else if !kept {
 			return ErrOlder
@@ -1011,7 +1047,17 @@ func (u *userStore) EraseDirectoryUser(ctx context.Context, subject, org string,
 			if err := u.store.drive.DropOldWipes(ctx, tx, id, drive.ComputerWipes); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+freeUsername(`'a removed account'`)+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
+			if err := u.store.drive.AccessRead(ctx, tx, id); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET status = 'inactive', `+forgetPerson+`, updated_at = ? WHERE id = ? AND org_id = ?`), time.Now().UTC(), id, org); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_personal_workspaces SET owner_name = '' WHERE owner = ?`), id); err != nil {
+				return err
+			}
+			// The purge that removes these rows may have to wait; a device needs its row, not its name.
+			if _, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE drive_devices SET name = '' WHERE user_id = ? AND org_id = ?`), id, org); err != nil {
 				return err
 			}
 			if err := u.store.revokeGrants(ctx, tx, id); err != nil {
@@ -1075,10 +1121,10 @@ func (u *userStore) RevokeDirectoryCredentials(ctx context.Context, id string) e
 		if err := u.store.revokeGrants(ctx, tx, id); err != nil {
 			return err
 		}
-		if err := u.store.drive.RevokeUserCredentials(ctx, tx, id); err != nil {
+		if err := u.store.drive.RequireSignInAgain(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions and credentials revoked", "", time.Now().UTC()); err != nil {
+		if _, err := tx.ExecContext(ctx, u.store.auditSQL(), id, "sso.mfa_reset", "user", "directory MFA reset; sessions, device links and service tokens ended", "", time.Now().UTC()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -1432,13 +1478,13 @@ func (s *sessionStore) EndSSOSubject(ctx context.Context, provider, subject stri
 	}, `created_at < ? AND user_id IN (`+subjectUsers+`)`, cutoff.UTC(), provider, subject)
 }
 
-func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, expire bool, token LogoutToken) (other int, err error) {
+func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, org string, cutoff time.Time, end drive.LinksEnd, token LogoutToken) (other int, err error) {
 	err = s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
 		var err error
-		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, expire)
+		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, end)
 		return err
 	})
 	return other, err
@@ -1463,13 +1509,13 @@ func (s *sessionStore) deleteSessions(ctx context.Context, token LogoutToken, ex
 func (u *userStore) CompletePasswordChange(ctx context.Context, userID, oldHash, newHash, ip string) error {
 	return u.store.withPassword(ctx, userID, oldHash, func(tx *sql.Tx) error {
 		now := time.Now().UTC()
-		details := "changed by its owner; sessions and credentials revoked"
+		details := "changed by its owner; sessions, device links and service tokens ended"
 		var forced bool
 		if err := tx.QueryRowContext(ctx, u.store.rebind(`SELECT must_change_password FROM users WHERE id = ?`), userID).Scan(&forced); err != nil {
 			return err
 		}
 		if forced {
-			details = "forced replacement; sessions and credentials revoked"
+			details = "forced replacement; sessions, device links and service tokens ended"
 		}
 		result, err := tx.ExecContext(ctx, u.store.rebind(`UPDATE users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ? AND sso_provider = 'local'`), newHash, false, now, userID)
 		if err != nil {
@@ -1509,7 +1555,7 @@ func (u *userStore) ResetAdminPassword(ctx context.Context, userID, newHash stri
 		if n != 1 {
 			return ErrNotFound
 		}
-		if err := u.revokePasswordGrants(ctx, tx, userID, "operator reset; sessions and credentials revoked", now); err != nil {
+		if err := u.revokePasswordGrants(ctx, tx, userID, "operator reset; sessions, device links and service tokens ended", now); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -1520,7 +1566,7 @@ func (u *userStore) revokePasswordGrants(ctx context.Context, tx *sql.Tx, userID
 	if err := u.store.revokeGrants(ctx, tx, userID); err != nil {
 		return err
 	}
-	if err := u.store.drive.RevokeUserCredentials(ctx, tx, userID); err != nil {
+	if err := u.store.drive.RequireSignInAgain(ctx, tx, userID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, u.store.auditSQL(), userID, "auth.password_changed", "user", details, "", now)

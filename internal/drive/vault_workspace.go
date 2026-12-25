@@ -45,7 +45,7 @@ func plaintextOK(ctx context.Context, q queryer, workspace string) error {
 // workspace the vault is bound to (0 without access), or manager for an unbound vault.
 func vaultCeiling(ctx context.Context, q queryer, org, id, user string) (int, error) {
 	var rank int
-	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "wv.workspace")+` FROM drive_workspace_vaults wv,(SELECT CAST(? AS TEXT) AS u) q WHERE wv.org_id=? AND wv.vault_id=?`, user, org, id).Scan(&rank)
+	err := q.QueryRowContext(ctx, `SELECT `+rankAs(memberSQL(ctx, "q.u"), "q.u", "wv.workspace")+` FROM drive_workspace_vaults wv,(SELECT CAST(? AS TEXT) AS u) q WHERE wv.org_id=? AND wv.vault_id=?`, user, org, id).Scan(&rank)
 	if errors.Is(err, sql.ErrNoRows) {
 		return roleRank[vault.Manager], nil
 	}
@@ -157,7 +157,7 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (wor
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT id,name,r,status FROM (SELECT u.id AS id,COALESCE(NULLIF(u.display_name,''),u.username) AS name,`+rankSQL("u.id", "q.w")+` AS r,u.status AS status
  FROM users u,(SELECT CAST(? AS TEXT) AS w) q WHERE u.org_id=? AND u.id IN (
-  SELECT gm.user_id FROM drive_grants g JOIN group_members gm ON gm.group_id=g.group_id WHERE g.workspace=q.w
+  SELECT gm.user_id FROM drive_grants g JOIN `+groupMembers+` gm ON gm.group_id=g.group_id WHERE g.workspace=q.w
   UNION SELECT p.owner FROM drive_personal_workspaces p WHERE p.workspace=q.w)) m WHERE r>0 OR status='`+UserPaused+`' ORDER BY id`, workspace, record.Org)
 		if err != nil {
 			return err

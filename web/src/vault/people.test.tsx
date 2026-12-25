@@ -258,6 +258,23 @@ describe('people folders: the client', () => {
       expect(s.list('').map(i => i.name)).toEqual(['two.txt']);
     });
 
+  it('seals the file again for each key when people are taken out one after another', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1'), member('cleo'), member('dan')]);
+    const s = await opened(await ready()), lists = [[member('ben', 'manager'), member('u1'), member('cleo')], [member('ben', 'manager'), member('u1')]];
+    let starts = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.endsWith('/uploads')) starts++;
+      if (lists.length && url.startsWith('/api/vault-uploads/') && init?.method === 'PUT') {
+        fake.sign(T, 'ben', lists.shift()!);
+        for (const u of fake.uploads.values()) u.done = true;
+      }
+      return fake.fetch(input, init);
+    });
+    await s.upload(T, '', new File(['two'], 'two.txt'), 'two.txt', () => {});
+    expect([starts, s.list('').map(i => i.name)]).toEqual([3, ['two.txt']]);
+  });
+
   it('waits for the new key when it can\'t make one', async () => {
     fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1'), member('cleo')]);
     const s = await opened(await ready());

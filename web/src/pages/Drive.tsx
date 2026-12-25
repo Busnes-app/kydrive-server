@@ -24,7 +24,8 @@ import type { MenuEntry } from '../components/Menu';
 import { When } from '../components/When';
 import { names } from '../brand';
 import { EncryptedDrive } from '../vault/EncryptedDrive';
-import { vaultConfigFrom } from '../vault/client';
+import { OtherVault } from '../vault/OtherVault';
+import { knownVault, vaultConfigFrom } from '../vault/client';
 import { DeletedFolder, NewFolder, loadFolders, titleOf } from '../vault/people';
 import type { PeopleFolder, VaultConfig, VaultSession } from '../vault/client';
 
@@ -393,6 +394,14 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   </>;
   // Every workspace is a vault (D14: one that still holds plaintext files stays as it is).
   const encrypted = current?.vault ? vaultConfig !== null : vaultConfig && current?.items === 0 && !plaintext.has(current.id);
+  // A workspace this browser knows as encrypted never gets the plaintext view, whatever the server says.
+  if (current?.role && userId && !current.vault && !encrypted && knownVault(userId, current.id) !== null) {
+    return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
+      {vaultConfig === undefined ? <p role="status">Loading…</p> : <OtherVault now="readable" name={current.name} busy={busy} onCheck={() => void run(async () => {
+        setVaultConfig(vaultConfigFrom(await response(await fetch('/api/vault/config'))));
+        setPlaintext(p => { const next = new Set(p); next.delete(current.id); return next; });
+      })} />}{message && <Alert>{message}</Alert>}</section>;
+  }
   // Hosted never shows the plaintext view of a workspace with files: only a state saying why.
   if (hosted && current?.role && vaultConfig !== undefined && !(userId && encrypted)) {
     const [title, body] = vaultConfig ? ['Encrypted files only', 'This workspace holds files that are not end-to-end encrypted, and this server stores only encrypted files.'] : ['Encrypted files are unavailable on this server right now', 'Try again later.'];
@@ -406,11 +415,11 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     return <>
       {farewell && <div style={{ marginBottom: '1rem' }}><Alert tone="info">{farewell} <button className="btn-link" onClick={() => setFarewell('')}>Close</button></Alert></div>}
       {shared?.deleted && vault ? <DeletedFolder session={vault} folder={shared} onRestored={() => { setFarewell(''); void loadShared().catch(() => {}); }} />
-        : <EncryptedDrive workspace={shownWorkspace} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === shownWorkspace.id} onUnlocked={unlocked}
+        : <EncryptedDrive workspace={shownWorkspace} workspaces={workspaces} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === shownWorkspace.id} onUnlocked={unlocked}
           shared={shared && { folder: shared, joined: () => { const at = joined.current; joined.current = null; return at?.id === shared.id ? at.names : []; }, reload: loadShared, onNewFolder: make ? () => onMakingFolder?.(true) : undefined,
             onOut: note => { opened.current = null; setFarewell(note); onSelectWorkspace(''); void loadShared().catch(() => {}); } }}
           onBound={() => void reload().catch(e => setMessage(e instanceof Error ? e.message : 'Drive unavailable'))}
-          onPlaintext={() => setPlaintext(p => new Set(p).add(shownWorkspace.id))} />}
+          onPlaintext={() => { setPlaintext(p => new Set(p).add(shownWorkspace.id)); void reload().catch(() => {}); }} />}
       {makingFolder && vault && <NewFolder session={vault} onClose={() => onMakingFolder?.(false)}
         onMade={(id, names) => { joined.current = { id, names }; onMakingFolder?.(false); setFarewell(''); void loadShared().catch(() => {}).then(() => onSelectWorkspace(id)); }} />}
     </>;
@@ -484,7 +493,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version; earlier versions stay in Version history. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}; other files still upload.</p>
       {clash.names.length > 1 && <ul className="drive-conflict-list" aria-label="Files that already exist">{clash.names.map((n, i) => <li key={i}>{n}</li>)}</ul>}
     </Dialog>}
-    {dialog && current && <MoveDialog {...dialog} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
+    {dialog && current && <MoveDialog {...dialog} user={userId} workspaceID={current.id} workspaces={workspaces} onClose={() => setDialog(null)} onDone={() => { setDialog(null); void run(reload); }} />}
     {sharing && <ShareDialog {...sharing} hosted={hosted} groups={canManage ? groups : []} maxRole={canPurge ? 'manager' : 'editor'} onClose={() => setSharing(null)} />}
     {history && <Versions file={history.file} versions={history.versions} busy={busy} canRestore={canEdit && !history.file.trashed} canDelete={canPurge}
       onClose={() => setHistory(null)}

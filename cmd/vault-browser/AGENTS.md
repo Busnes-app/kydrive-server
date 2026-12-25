@@ -38,9 +38,10 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   `vaultclient.FeedCheck` and returns the head to pin, and `treeRestart` signs a manager's
   restart into the given epoch. `treeHolds` takes a manifest and tells
   whether the tree has exactly that version, placed or not; `treeHoldsOp` takes a statement
-  `treeChange` signed and tells whether the feed holds exactly that one. `treeList`, both of these,
-  `treeChange` and `openBegin` refuse a
-  tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
+  `treeChange` signed and tells whether the feed holds exactly that one. `signRevision` takes the unsigned manifest `sealEnd` returned and signs it for the
+  confirmed head, or answers `rekeyed` (seal again). `treeVersions` lists a
+  file's versions that are not purged, newest first. All of these, `treeList`, `treeChange`, `signRevision` and
+  `openBegin` refuse a tree `treeCheckFeed` has not confirmed since its last `treeVerify`. A listed file's `size` is
   the plaintext size of its latest version, worked out from the verified manifest's ciphertext
   size (`vaultclient.PlainSize`); no server field carries it.
 - `localSeal` (`Vault`, `Device`, `Note`) and `localOpen` (with `Sealed` for `Note`) seal and open a
@@ -48,10 +49,13 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
 - `kyDriveVaultFeed(vault, device, bytes or null)` (`stored_js.go`): null seals the feed the last
   check left (`browser.kept`) for the page to store, bytes open one an earlier page stored as
   `browser.kept`, unconfirmed, for the next `rollbackOpen` to continue (`vaultclient.SealFeed`,
-  `OpenFeed`). Refused while a check runs or without an open vault. The page decides when, and
-  where it is stored. `TestWebConformance` reloads the page between all steps this way.
+  `OpenFeed`). Refused while a check runs, without an open vault and for another vault; empty
+  bytes when the feed is too large to store. The page decides when, and where it is stored.
+  `treeReset` with `Whole` drops `browser.kept` too, so the next check reads the whole feed. `TestWebConformance` reloads the page between all steps this way.
 - Rollback protection (`rollback_js.go`, rollback spec §4.3–§5): `kyDriveVaultAsync(action,
-  json, transport)` returns a promise of the usual envelope. `rollbackOpen` and `rollbackRestore`
+  json, transport)` returns a promise of the usual envelope (`clock` in any envelope: the error is
+  `vaultclient.ErrClock`, a clock and nothing else). Every action raises `b.vault`'s `Witnessed` to
+  the device's, whatever it answered. `rollbackOpen` and `rollbackRestore`
   run `vaulttest.Reference` over `browserStorage` (`storage_js.go`: `localStorage`, every
   `Update` all or nothing, rolled back on a JavaScript exception, and saving every value before
   removing any key, so a page that dies midway keeps an intent and its cancellation both) and `jsTransport` (the page's
@@ -96,7 +100,7 @@ vault's included, and nothing opens otherwise. `TestWebSeenCost` times an open o
 `vaulttest.LargestRecord` (256 vaults, 5632 items, a full local list) through `kyDriveVaultAsync`
 against the launch budget, 500 ms per open and 200 MB for the instance, and the same spec checks
 the instance's linear memory; `TestWebSeenCatchUp` reports what a device pinned far behind pays.
-Both run in Chromium only.
+Both run in Chromium only, as does `TestWebReadOnly` (`read_only` in the page's config reaches the device).
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).

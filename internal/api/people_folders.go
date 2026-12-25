@@ -11,14 +11,13 @@ import (
 // People folders (drive/people_folders.go). They are in no list of workspaces: a program that does
 // not ask here never learns of them. Everything in a folder goes through the vault's own routes.
 func (s *Server) peopleFolderRoutes() {
-	const folders = peopleFoldersPath
-	s.mux.HandleFunc("GET "+folders, s.vaultDevice(s.peopleFolders))
-	s.mux.HandleFunc("POST "+folders, s.vaultDevice(s.makePeopleFolder))
-	s.mux.HandleFunc("GET "+folders+"/{id}/members", s.vaultDevice(s.peopleFolderMembers))
-	s.mux.HandleFunc("PUT "+folders+"/{id}/name", s.vaultDevice(s.renamePeopleFolder))
-	s.mux.HandleFunc("POST "+folders+"/{id}/leave", s.vaultDevice(s.leavePeopleFolder))
-	s.mux.HandleFunc("DELETE "+folders+"/{id}", s.vaultDevice(s.setPeopleFolderDeleted(true)))
-	s.mux.HandleFunc("POST "+folders+"/{id}/restore", s.vaultDevice(s.setPeopleFolderDeleted(false)))
+	s.mux.HandleFunc("GET /api/drive/people-folders", s.vaultRead(s.peopleFolders))
+	s.mux.HandleFunc("POST /api/drive/people-folders", s.vaultDevice(s.makePeopleFolder))
+	s.mux.HandleFunc("GET /api/drive/people-folders/{id}/members", s.vaultDevice(s.peopleFolderMembers))
+	s.mux.HandleFunc("PUT /api/drive/people-folders/{id}/name", s.vaultDevice(s.renamePeopleFolder))
+	s.mux.HandleFunc("POST /api/drive/people-folders/{id}/leave", s.vaultDevice(s.leavePeopleFolder))
+	s.mux.HandleFunc("DELETE /api/drive/people-folders/{id}", s.vaultDevice(s.setPeopleFolderDeleted(true)))
+	s.mux.HandleFunc("POST /api/drive/people-folders/{id}/restore", s.vaultDevice(s.setPeopleFolderDeleted(false)))
 }
 
 const peopleFoldersPath = "/api/drive/people-folders"

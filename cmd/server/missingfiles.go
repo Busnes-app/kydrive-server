@@ -82,17 +82,16 @@ func openUnmigrated(cfg *config.Config) (db *sql.DB, err error) {
 	return db, nil
 }
 
-// openReadOnly is openUnmigrated on a session that cannot write.
-func openReadOnly(ctx context.Context, cfg *config.Config) (*sql.DB, error) {
-	db, err := openUnmigrated(cfg)
-	if err != nil || cfg.Database.Driver == "sqlite" {
-		return db, err
+// openReadOnly is openUnmigrated with sessions that cannot write, one opened anew included.
+func openReadOnly(cfg *config.Config) (*sql.DB, error) {
+	if cfg.Database.Driver == "sqlite" {
+		return openUnmigrated(cfg)
 	}
-	db.SetConnMaxLifetime(0) // the one connection stays, and with it the setting
-	db.SetConnMaxIdleTime(0)
-	if _, err := db.ExecContext(ctx, `SET default_transaction_read_only=on`); err != nil {
-		return nil, errors.Join(errors.New("cannot open the database: "+qmark.LogText(err)), db.Close())
+	db, err := qmark.OpenReadOnly(cfg.Database.DSN)
+	if err != nil {
+		return nil, errors.New("cannot open the database") // its error can quote the DSN
 	}
+	db.SetMaxOpenConns(1)
 	return db, nil
 }
 

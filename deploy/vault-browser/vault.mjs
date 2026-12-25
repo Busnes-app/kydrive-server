@@ -108,7 +108,7 @@ async function start() {
     const binary = value instanceof Uint8Array;
     const body = value === undefined ? undefined : binary ? value : JSON.stringify(value);
     const encoded = body === undefined ? '' : (binary ? body : encoder.encode(body)).toBase64();
-    const headers = wasm('sign', { origin: drive, method, path, body: encoded });
+    const headers = { ...wasm('sign', { origin: drive, method, path, body: encoded }), 'KyDrive-Vault-Format': '2' };
     if (body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
     return request(drive + path, { method, headers: { ...headers, ...extra }, body });
   };
@@ -261,6 +261,31 @@ async function start() {
     await checked(await api('POST', recordsPath(invite.vault), record));
     await openVault(invite);
   }));
+  // checkFeed reads the vault's feed, has the WebAssembly verify it and compares its head with the
+  // witness, so that a version can be signed for its place in it.
+  async function checkFeed() {
+    const path = '/api/vaults/' + active.invite.vault + '/feed';
+    wasm('treeReset', { Vault: active.invite.vault });
+    for (let after = 0, page; !page || page.more; after = page.next) {
+      page = await (await checked(await api('GET', path + '?after=' + after))).json();
+      if (page.entries.length) wasm('treeVerify', { Entries: page.entries });
+    }
+    const { logs, epoch } = wasm('treeFeed');
+    if (epoch) throw new Error('This page does not open a vault that was restored from a backup');
+    const log = witness + '/v1/logs/' + logs[0];
+    const current = await request(log);
+    for (let after = current.status === 404 ? 0 : (await (await checked(current)).json()).head.sequence; ;) {
+      const { receipts } = await (await checked(await api('GET', path + '/receipts?epoch=0&after=' + after))).json();
+      if (!receipts.length) break;
+      const advanced = await request(log, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(receipts) });
+      if (advanced.status === 409) break; // the check below refuses, or another member was faster
+      await checked(advanced);
+      after = receipts.at(-1).link.sequence;
+    }
+    const checkpoint = await (await checked(await request(log))).json();
+    const next = await request(witness + '/v1/logs/' + logs[1]);
+    wasm('treeCheckFeed', { FirstOpen: true, Checkpoints: [checkpoint], NextUnknown: next.status === 404 });
+  }
   const filePath = file => '/api/vaults/' + active.invite.vault + '/files/' + file;
   async function writeRevision(file, number, source, binding = '') {
     if (source.size > revisionPlaintextLimit) throw new Error('File is too large for an encrypted 32 MiB revision');
@@ -268,8 +293,12 @@ async function start() {
     const content = new Uint8Array(await source.arrayBuffer()).toBase64();
     if (active !== vault) throw Error('The active vault changed before the save');
     const sealed = wasm('sealRevision', { File: file, Number: number, Binding: binding, Body: content });
+    await checkFeed();
+    if (active !== vault) throw Error('The active vault changed before the save');
+    const { manifest, rekeyed } = wasm('signRevision', sealed.manifest);
+    if (rekeyed) throw Error('The vault key changed before the save. Open the vault again.');
     await checked(await api('PUT', filePath(file) + '/versions/' + number, Uint8Array.fromBase64(sealed.body), {
-      'KyDrive-Vault-Revision': jsonHeader(sealed.manifest),
+      'KyDrive-Vault-Revision': jsonHeader(manifest),
       'KyDrive-Vault-Checkpoint': jsonHeader(active.checkpoint),
     }));
   }

@@ -23,30 +23,6 @@ const (
 // retireRooms records the rooms of the bindings a WHERE on b selects in drive_vault_retired_rooms.
 const retireRooms = `INSERT INTO drive_vault_retired_rooms(room) SELECT r.room FROM drive_vault_rooms r JOIN drive_vault_bindings b USING(binding_id)`
 
-// purgeVaultFile deletes every version, editor binding and open upload of a file and returns
-// the blobs and checkpoint objects only those rows named.
-func purgeVaultFile(ctx context.Context, tx *sql.Tx, org, id, file string) ([]string, error) {
-	blobs, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id=?3 UNION ALL
-SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
-WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id=?3 AND x.checkpoint_object IS NOT NULL`, org, id, file)
-	if err != nil {
-		return nil, err
-	}
-	for _, q := range []string{
-		// CryptPad keeps a purged room's history, so its ID may never be reserved again.
-		retireRooms + ` WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id=?3 ON CONFLICT DO NOTHING`,
-		`DELETE FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id=?3`,
-		`DELETE FROM drive_vault_bindings WHERE org_id=?1 AND vault_id=?2 AND file_id=?3`,
-		`DELETE FROM drive_vault_upload_segments WHERE session IN (SELECT id FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?2 AND file_id=?3)`,
-		`DELETE FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?2 AND file_id=?3`,
-	} {
-		if _, err := tx.ExecContext(ctx, q, org, id, file); err != nil {
-			return nil, err
-		}
-	}
-	return blobs, nil
-}
-
 // VaultDeletions lists the vault's trashed and purged files and purged versions with the
 // statements behind them, for any member to verify.
 type VaultDeletions struct {
@@ -112,13 +88,27 @@ func (s *Store) VaultDeletions(ctx context.Context, user, id string) (VaultDelet
 	return out, err
 }
 
+// VaultPurged names the vault's purged items. The feed has no entry for one that the trash age
+// purged, so a client that reads only the feed still finds it in the trash.
+func (s *Store) VaultPurged(ctx context.Context, user, id string) (items []string, err error) {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
+		if err != nil {
+			return err
+		}
+		items, err = column(ctx, tx, `SELECT file_id FROM drive_vault_file_states WHERE org_id=? AND vault_id=? AND state='purged' AND kind IS NOT NULL ORDER BY file_id`, record.Org, id)
+		return err
+	})
+	return append([]string{}, items...), err
+}
+
 // ApplyVaultRetention purges vault items trashed longer than their workspace's trash age (its
 // own trash_days, else trashDays; 0 is off). The trash statement covers the purge. A vault
 // whose workspace is gone (its founder erased, nobody active to take it) takes trashDays.
 func (s *Store) ApplyVaultRetention(ctx context.Context, at time.Time, trashDays int) ([]OrgBlob, error) {
 	expired := `FROM drive_vault_file_states s JOIN drive_vaults va ON va.org_id=s.org_id AND va.id=s.vault_id
 LEFT JOIN drive_workspaces w ON w.id=va.workspace
-WHERE s.state='trashed' AND COALESCE(w.deleted_at,'')='' AND NOT EXISTS(SELECT 1 FROM drive_people_folders pf WHERE pf.org_id=s.org_id AND pf.vault_id=s.vault_id AND pf.deleted_at<>0) AND ` + orgRetains("s") + ` AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
+WHERE s.state='trashed' AND va.restored=0 AND va.feed_restored=0 AND COALESCE(w.deleted_at,'')='' AND NOT EXISTS(SELECT 1 FROM drive_people_folders pf WHERE pf.org_id=s.org_id AND pf.vault_id=s.vault_id AND pf.deleted_at<>0) AND ` + orgRetains("s") + ` AND ?-s.at>86400*COALESCE(NULLIF(w.trash_days,0),NULLIF(?,0))`
 	now := at.Unix()
 	rows, err := s.db.QueryContext(ctx, `SELECT s.org_id,s.vault_id,s.file_id `+expired+` ORDER BY s.at LIMIT 500`, now, trashDays)
 	if err != nil {

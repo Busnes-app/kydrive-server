@@ -229,6 +229,33 @@ it('shows unavailable, not the signed-in page, when the session cannot be read r
   expect(screen.queryByRole('button', { name: 'Server settings' })).toBeNull();
 });
 
+it('shows an export-only sign-in the page to download its files, whatever the address, and loads nothing else', async () => {
+  const { App } = await import('./App');
+  let ended = false;
+  const other: string[] = [];
+  for (const address of ['/', '/#/settings/devices', '/#/s/abc']) {
+    ended = false;
+    history.replaceState(null, '', address);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/auth/me') return Response.json(ended ? { authenticated: false } : { authenticated: true, user: { ...admin, role: 'user' }, export_only: true });
+      if (url === '/api/export/workspaces') return Response.json([]);
+      if (url === '/api/auth/logout') { ended = true; return Response.json({}); }
+      if (url.startsWith('/api/settings')) return Response.json({ sso_required: true, sso_enabled: true, keyring_issuer: 'https://id.example' });
+      other.push(url);
+      return Response.json([]);
+    }));
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Download your files' }), address).toBeTruthy();
+    expect(await screen.findByText('There are no files to download.')).toBeTruthy();
+    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(other).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByRole('heading', { name: 'Signed out' })).toBeTruthy();
+    cleanup();
+  }
+});
+
 it('says the organization is not active, keeps the browser key, and signs out only when asked', async () => {
   const clear = vi.spyOn(keyring, 'clearKeyring').mockResolvedValue(undefined);
   const { App } = await import('./App');

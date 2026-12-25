@@ -121,7 +121,7 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
 		}
-		if err := s.deviceSlot(ctx, tx, user); err != nil {
+		if err := s.deviceSlot(ctx, tx, user, approver(platform, login.TokenHash)); err != nil {
 			return err
 		}
 		now := s.nowTime().UTC()
@@ -169,7 +169,7 @@ func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
 		}
-		if err := s.deviceSlot(ctx, tx, user); err != nil {
+		if err := s.deviceSlot(ctx, tx, user, ""); err != nil {
 			return err
 		}
 		now := s.nowTime().UTC()
@@ -314,7 +314,7 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 			denied = true
 			return nil
 		}
-		if err := s.deviceSlot(ctx, tx, user); err != nil {
+		if err := s.deviceSlot(ctx, tx, user, approver(platform, sessionHash)); err != nil {
 			return err
 		}
 		var hardExp int64
@@ -352,7 +352,7 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		if platform != VaultBrowserPlatform {
 			bindSID, bindHash = "", ""
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), created.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, loginAt, bindHash, hardExp, user); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,export_only,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN `+exportSessionSQL("?")+` THEN 1 ELSE 0 END,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), created.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, loginAt, bindHash, hardExp, bindHash, user); err != nil {
 			return err
 		}
 		return event(ctx, tx, user, "device.linked", deviceID)
@@ -456,12 +456,21 @@ func parseDeviceCreated(raw string) (time.Time, error) {
 	return t.UTC(), err
 }
 
-// deviceSlot requires an active principal with fewer than 20 live devices.
-func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user string) error {
+// approver is session for a vault browser, the one platform an export-only sign-in may link.
+func approver(platform, session string) string {
+	if platform == VaultBrowserPlatform {
+		return session
+	}
+	return ""
+}
+
+// deviceSlot requires an active principal, or an export principal when session (approver) is an
+// export-only one, with fewer than 20 live devices.
+func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user, session string) error {
 	var active bool
 	var bar Bar
 	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+`,`+userBar("?1"), user).Scan(&active, &bar); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN `+exportSessionSQL("?2")+` THEN `+exportPrincipal("?1")+` ELSE `+activePrincipal("?1")+` END,`+userBar("?1"), user, session).Scan(&active, &bar); err != nil {
 		return err
 	}
 	if !active {
@@ -491,6 +500,8 @@ type DevicePrincipal struct {
 	UserID   string
 	DeviceID string
 	OrgID    string
+	// ExportOnly: it was linked from an export-only sign-in and may only read (WithExportReads).
+	ExportOnly bool
 }
 
 func (s *Store) cachedDeviceKey(id, pubkey string) (*DeviceKey, error) {
@@ -530,11 +541,11 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced, ended bool
+	var active, fenced, ended, accountUnread, exportOnly bool
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,d.export_only,CASE WHEN d.export_only=1 THEN `+exportSessionSQL("d.session_hash")+` AND `+exportPrincipal("d.user_id")+` ELSE `+activePrincipal("d.user_id")+` END,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &exportOnly, &active, &fenced, &bar, &ended, &accountUnread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}
@@ -559,16 +570,17 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	}
 	if revokedAt != 0 {
 		atEnd := wipe == wipeEnded || wipe == wipeQueuedEnded
-		if wipe >= wipeUnread || atEnd && bar == HeldByCell {
-			return DevicePrincipal{}, ErrHeld // whether the access is back cannot be told now
-		}
-		if wipe == linkRestored {
+		if t.Sub(time.Unix(revokedAt, 0)) >= revokedKeep(wipe) {
 			return DevicePrincipal{}, ErrDenied
 		}
-		if t.Sub(time.Unix(revokedAt, 0)) < revokedKeep(wipe) {
-			return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
+		// Whether the access has ended cannot be told now, or a link that only the restore ended is paused.
+		if accountUnread && (atEnd || wipe == wipeNone || wipe == linkExpired) || bar == HeldByCell && atEnd || wipe == linkRestored && (accountUnread || bar != NotBarred) {
+			return DevicePrincipal{}, ErrHeld
 		}
-		return DevicePrincipal{}, ErrDenied
+		if wipe == linkRestored || wipe == linkExpired {
+			return DevicePrincipal{}, ErrDenied
+		}
+		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
 	if fenced {
@@ -608,7 +620,10 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	if !active {
 		return DevicePrincipal{}, bar.Or(ErrDenied)
 	}
-	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org}, nil
+	if exportOnly && ctx.Value(exportReadsKey{}) == nil {
+		return DevicePrincipal{}, ErrExportOnly
+	}
+	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org, ExportOnly: exportOnly}, nil
 }
 
 // Devices lists the user's live (unrevoked and unexpired) devices.
@@ -656,11 +671,18 @@ func (s *Store) Devices(ctx context.Context, user string) ([]Device, error) {
 // as nobody is left to confirm. If the member deleted it, their phones become wipeNow, and
 // so do those of an org that is gone (endGoneOrg). TestWhatARevokedDeviceIsTold has it all.
 //
-// Two more come from restoring a multi-tenant database (FenceDevices). wipeUnread is added to the two
-// that depend on the account, as it may have ended or come back since the backup: the device is told to
-// try again until KyIdentity has sent the account anew. linkRestored is a link the restore ended: as
-// unknown as if its row were gone, which stays for 30 days only so that an account that turns out to
-// be disabled or deleted still wipes it.
+// linkRestored is a link that restoring a multi-tenant database ended (FenceDevices). It is as unknown as if
+// its row were gone, which stays for 365 days only so that a later sign-out everywhere, or the end of the account
+// or org, still reaches the device, as with linkExpired. Until KyIdentity has sent the account anew, or for
+// unreadKept (forgetUnread), it, linkExpired, wipeNone and the two that depend on the account, which an end of
+// access since the backup makes of the others, answer "try again"; what was asked for can be confirmed meanwhile.
+// linkRestored answers so during a pause too, as the link would have been paused, but for 30 days at most
+// (revokedKeep).
+//
+// linkExpired is a link that ran out, or that ended only to have the person sign in again
+// (RevokeLinkedDevices, RequireSignInAgain). It gets the plain refusal of an unknown token, for 365 days, so that a later sign-out
+// everywhere, or the end of the account or org, still reaches the device: that makes it wipeNone first, as if
+// the link had been live. Nothing makes a revoked link an expired one.
 const (
 	wipeNone        = 0
 	wipeNow         = 1
@@ -669,14 +691,15 @@ const (
 	wipeQueuedEnded = 4
 	wipeQueuedKept  = 5
 	linkRestored    = 6
-	wipeUnread      = 10
+	linkExpired     = 7
 )
 
 // confirmable matches the rows whose wipe the user can still confirm; its arguments are the starts of
 // revokedKeep for wipeQueued and for the other two.
 const confirmable = `(wipe=2 AND revoked_at>? OR wipe IN (4,5) AND revoked_at>?)`
 
-// revokedKeep is how long a revoked device is told so.
+// revokedKeep is how long a revoked device is told so. One whose link a restore ended may be told to try
+// again as long; its row stays for deviceEndedKeep.
 func revokedKeep(wipe int64) time.Duration {
 	if wipe == wipeNone || wipe == wipeQueued || wipe == linkRestored {
 		return deviceRevokedKeep
@@ -684,11 +707,11 @@ func revokedKeep(wipe int64) time.Duration {
 	return deviceEndedKeep
 }
 
-// revokedOut matches the rows past revokedKeep; its arguments are the two starts of it.
-const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2,6) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+// revokedOut matches the rows to delete, past revokedKeep; its arguments are the two starts of it.
+const revokedOut = `(revoked_at>0 AND revoked_at<CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
-// stillTold matches the revoked rows within revokedKeep; its arguments are the two starts of it.
-const stillTold = `(revoked_at>CASE WHEN wipe IN (0,2,6) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+// stillTold matches the revoked rows that are kept; its arguments are the two starts of revokedKeep.
+const stillTold = `(revoked_at>CASE WHEN wipe IN (0,2) THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 
 // RevokeDevice stops one of the user's devices at once; the token keeps answering with wipe
 // for 30 days. A queued wipe revokes without wiping until WipeRevokedDevice confirms it.
@@ -776,30 +799,24 @@ func (s *Store) UnlinkDevice(ctx context.Context, user, token string) error {
 // maxFenceBatches bounds the batches one prune reconciles; the next prune continues.
 const maxFenceBatches = 20
 
-// linkOver matches the links that are over at a time: past what a revoked one is told, or past the idle
-// or hard limit of a live one. Their rows wait only for PruneDevices.
-func (s *Store) linkOver(at time.Time) (string, []any) {
-	args := []any{at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceEndedKeep).Unix()}
-	if !s.Multi() {
-		return revokedOut + ` OR (revoked_at=0 AND last_used<?)`, append(args, at.Add(-deviceIdle).Unix())
+// ranOut matches the live links past their idle or hard limit at a time: of vault browsers, or of computers
+// and phones.
+func (s *Store) ranOut(at time.Time, browsers bool) (string, []any) {
+	of, idle, hard := `<>`, HostedNativeDeviceIdle, HostedNativeDeviceHard
+	if browsers {
+		of, idle, hard = `=`, HostedVaultBrowserIdle, HostedVaultBrowserHard
 	}
-	nowUnix := at.Unix()
-	vbIdle := at.Add(-HostedVaultBrowserIdle).Unix()
-	vbCreated := at.Add(-HostedVaultBrowserHard).Format(time.RFC3339Nano)
-	natIdle := at.Add(-HostedNativeDeviceIdle).Unix()
-	natCreated := at.Add(-HostedNativeDeviceHard).Format(time.RFC3339Nano)
-	return revokedOut + `
-		OR (revoked_at=0 AND platform=? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))
-		OR (revoked_at=0 AND platform<>? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`,
-		append(args,
-			VaultBrowserPlatform, vbIdle, nowUnix, vbCreated,
-			VaultBrowserPlatform, natIdle, nowUnix, natCreated)
+	if !s.Multi() {
+		return `(revoked_at=0 AND platform` + of + `? AND last_used<?)`, []any{VaultBrowserPlatform, at.Add(-deviceIdle).Unix()}
+	}
+	return `(revoked_at=0 AND platform` + of + `? AND (last_used<=? OR (hard_expires_at>0 AND hard_expires_at<=?) OR (hard_expires_at=0 AND julianday(created)<=julianday(?))))`,
+		[]any{VaultBrowserPlatform, at.Add(-idle).Unix(), at.Unix(), at.Add(-hard).Format(time.RFC3339Nano)}
 }
 
-// PruneDevices deletes devices past revocation retention or idle/hard lifetime limits and
-// expired device codes. Before it removes an expired logout fence it ends what the fence still
-// covers, in bounded batches (ReconcileLogoutFences), so an interrupted logout never revives
-// a stranded device or code. What a device of a deleted org is told stays (recordGoneDevices).
+// PruneDevices deletes devices past revocation retention, vault browsers past their idle or hard limit
+// and expired device codes. A computer or phone past its limit becomes linkExpired. Before it removes
+// an expired logout fence it ends what the fence still covers, in bounded batches
+// (ReconcileLogoutFences), so an interrupted logout never revives a stranded device or code. What a device of a deleted org is told stays (recordGoneDevices).
 func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 	at = at.UTC()
 	for more, i := true, 0; more && i < maxFenceBatches; i++ {
@@ -812,10 +829,15 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		}
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		ranOut, args := s.ranOut(at, false)
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE `+ranOut, append([]any{at.Unix(), linkExpired}, args...)...); err != nil {
+			return err
+		}
 		if err := s.endOlderGoneOrgs(ctx, tx); err != nil {
 			return err
 		}
-		out, args := s.linkOver(at)
+		out, args := s.ranOut(at, true)
+		out, args = revokedOut+` OR `+out, append([]any{at.Add(-deviceRevokedKeep).Unix(), at.Add(-deviceEndedKeep).Unix()}, args...)
 		// The purge that records what a deleted org's devices are told may still be waiting.
 		if err := s.recordGoneDevices(ctx, tx, out, args...); err != nil {
 			return err
@@ -824,6 +846,12 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_ended_devices WHERE ended<?`, at.Add(-deviceEndedKeep).Unix()); err != nil {
+			return err
+		}
+		if err := forgetUnread(ctx, tx, at.Add(-unreadKept)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_orgs SET resync_since=0 WHERE resync_since>0 AND restored_at<?`, at.Add(-unreadKept).Unix()); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_removals WHERE until<?`, at.UnixMilli()); err != nil {

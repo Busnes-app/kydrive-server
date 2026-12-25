@@ -492,12 +492,12 @@ func TestHostedNativeDeviceCeiling(t *testing.T) {
 			t.Fatalf("phone at exact 30d absolute cap: got %d, want 401", w.Code)
 		}
 
-		// 4. PruneDevices deletes all three expired devices in multi mode.
+		// 4. PruneDevices ends all three as expired in multi mode, and keeps their rows for a later revocation.
 		if err := m.st.Drive().PruneDevices(context.Background(), cur); err != nil {
 			t.Fatal(err)
 		}
-		if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE user_id='a1'`); n != 0 {
-			t.Fatalf("PruneDevices left %d expired hosted devices", n)
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE user_id='a1' AND revoked_at>0 AND wipe=7`); n != 3 {
+			t.Fatalf("PruneDevices ended %d hosted devices as expired, want 3", n)
 		}
 	})
 

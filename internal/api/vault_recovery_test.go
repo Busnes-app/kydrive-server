@@ -295,7 +295,7 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 	f.do(alice, "POST", "/api/vaults/"+id+"/records", must(vault.Workspace.Sign(remove, signingKey(t, aliceNew))), 409)
 	// Revisions too: the old key's signature fails, the unpinned new key is refused.
 	vaultKey := must(age.GenerateHybridIdentity())
-	doc := vaultDocFixture{srv: srv, owner: alice, key: signingKey(t, aliceKey), identity: vaultKey, cp: f.cp,
+	doc := vaultDocFixture{srv: srv, owner: alice, key: signingKey(t, aliceKey), identity: vaultKey, cp: f.cp, db: testdb.Open(t, cfg.Database),
 		doc: vault.Document{Org: org, Vault: id, File: uuid.NewString(), Generation: f.state.Generation, Head: f.cp.Head, Signer: aliceID}}
 	payload := must(doc.encrypt([]byte("synthetic revision")))
 	if w := must(doc.publish(payload, 1)); w.Code == 204 {

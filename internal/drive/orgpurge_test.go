@@ -246,21 +246,49 @@ func TestEraseHandsOnToAPausedHeir(t *testing.T) {
 // not active.
 func TestEraseHandsSharedItemsOn(t *testing.T) {
 	t.Parallel()
+	paused := `UPDATE users SET status='paused' WHERE org_id='org-a' AND status='active'`
+	for name, stop := range map[string][]string{
+		"served":      nil,
+		"suspended":   {`UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`},
+		"KyDrive off": {`UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`, paused},
+		"both":        {`UPDATE drive_orgs SET status='suspended',enabled=0 WHERE id='org-a'`, paused},
+	} {
+		t.Run(name, func(t *testing.T) { eraseHandsSharedItemsOn(t, stop) })
+	}
+}
+
+// eraseHandsSharedItemsOn erases a1 after stop, and looks once the org is served again.
+func eraseHandsSharedItemsOn(t *testing.T, stop []string) {
+	t.Parallel()
 	o, shared, inside, private, toGone := eraseFixture(t)
 	privateBlob := o.str(t, `SELECT blob FROM drive_versions WHERE file_id=?`, private.ID)
 	deep, err := o.d.AddFolder(o.ctx, "a1", shared.Workspace, shared.ID, "Deep")
 	noErr(t, "nested folder", err)
 	deepFile, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: shared.Workspace, Parent: deep.ID, Name: "deep.txt"}, blob(t, o.root, "deep"), 0)
 	noErr(t, "nested file", err)
-	o.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
-	_, err = o.d.EraseMembers(o.ctx)
-	noErr(t, "suspended", err)
-	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 {
-		t.Fatal("erased while the org was suspended")
+	for why, q := range map[string][2]string{
+		"due for deletion": {`UPDATE drive_orgs SET status='deletion_scheduled' WHERE id='org-a'`, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`},
+		"held":             {`INSERT INTO server_settings(key,value,updated_at) VALUES('org_unread:org-a','x',CURRENT_TIMESTAMP)`, `DELETE FROM server_settings WHERE key='org_unread:org-a'`},
+		"not read lately":  {`UPDATE server_settings SET value='1' WHERE key='orgs_fresh_until'`, `UPDATE server_settings SET value=CAST(unixepoch()+86400 AS TEXT) WHERE key='orgs_fresh_until'`},
+	} {
+		o.exec(t, q[0])
+		_, err = o.d.EraseMembers(o.ctx)
+		noErr(t, why, err)
+		if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 1 {
+			t.Fatalf("erased while the org was %s", why)
+		}
+		o.exec(t, q[1])
 	}
-	o.exec(t, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`)
+	for _, q := range stop {
+		o.exec(t, q)
+	}
 	blobs, err := o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+		t.Fatal("the erasure waits for the org")
+	}
+	o.exec(t, `UPDATE drive_orgs SET status='active',enabled=1 WHERE id='org-a'`)
+	o.exec(t, `UPDATE users SET status='active' WHERE status='paused'`)
 	if !slices.Contains(blobs, drive.OrgBlob{Org: "org-a", ID: privateBlob}) {
 		t.Fatalf("blobs %v miss the private file's", blobs)
 	}
@@ -305,6 +333,124 @@ func TestEraseHandsSharedItemsOn(t *testing.T) {
 	noErr(t, "rerun", err)
 	if o.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='member.erased'`) != 1 {
 		t.Fatal("a rerun erased again")
+	}
+}
+
+// handedOn are the names in user's My files, by path, that erasures handed to them.
+func (o *orgs) handedOn(t *testing.T, user string) (folders []string, items map[string][]string) {
+	t.Helper()
+	ws, err := o.d.EnsurePersonalWorkspace(o.ctx, user)
+	noErr(t, "My files", err)
+	all, err := o.d.Folders(o.ctx, user, ws, false)
+	noErr(t, "folders", err)
+	files, err := o.d.Files(o.ctx, user, ws, false)
+	noErr(t, "files", err)
+	items = map[string][]string{}
+	for _, f := range all {
+		if f.Parent == "" && strings.HasPrefix(f.Name, "Handover from a removed account ") {
+			folders = append(folders, f.Name)
+			for _, in := range all {
+				if in.Parent == f.ID {
+					items[f.Name] = append(items[f.Name], in.Name)
+				}
+			}
+			for _, in := range files {
+				if in.Parent == f.ID {
+					items[f.Name] = append(items[f.Name], in.Name)
+				}
+			}
+		}
+	}
+	return folders, items
+}
+
+// However many people one successor inherits from on one day, each gets a folder of their own, and
+// nobody's erasure waits for a free name.
+func TestEraseManyOnOneDay(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	const people = 101
+	for i := range people {
+		id := fmt.Sprintf("left-%03d", i)
+		o.exec(t, `INSERT INTO users(id,username,email,display_name,role,status,sso_provider,sso_subject,created_at,updated_at,org_id) VALUES(?,?,?,?,'user','active','kysignon',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'org-a')`, id, id, id+"@local.test", "Person "+id, "sub-"+id)
+		mine, err := o.d.EnsurePersonalWorkspace(o.ctx, id)
+		noErr(t, "My files", err)
+		f, err := o.d.AddFolder(o.ctx, id, mine, "", fmt.Sprintf("Plans %03d", i))
+		noErr(t, "folder", err)
+		_, err = o.d.Share(o.ctx, id, "folder", f.ID, "user", "a2", "editor")
+		noErr(t, "share", err)
+		o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES(?,'org-a',?)`, "sub-"+id, i+1)
+	}
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if n := o.count(t, `SELECT COUNT(*) FROM users WHERE id LIKE 'left-%'`); n != 0 {
+		t.Fatalf("%d of %d accounts are still here", n, people)
+	}
+	folders, items := o.handedOn(t, "a2")
+	var plans []string
+	for _, in := range items {
+		plans = append(plans, in...)
+	}
+	slices.Sort(plans)
+	if len(folders) != people || len(items) != people || len(slices.Compact(plans)) != people {
+		t.Fatalf("%d folders, %d with items, %d items; want %d of each", len(folders), len(items), len(plans), people)
+	}
+	for _, name := range folders {
+		if strings.Contains(name, "left") || !drive.ValidName(name) {
+			t.Fatalf("a handover folder is called %q", name)
+		}
+	}
+}
+
+// Items of one name from different folders are handed on together, the later ones numbered.
+func TestEraseHandsOnItemsOfOneName(t *testing.T) {
+	t.Parallel()
+	o, _, _, _, _ := eraseFixture(t)
+	mine, err := o.d.EnsurePersonalWorkspace(o.ctx, "a1")
+	noErr(t, "My files", err)
+	long := strings.Repeat("ä", 125) + ".docx" // 255 bytes: a number has to fit as well
+	trashed := 0
+	for i := range 4 {
+		in, err := o.d.AddFolder(o.ctx, "a1", mine, "", fmt.Sprintf("Year %d", i))
+		noErr(t, "folder", err)
+		share := func(kind, id string) {
+			t.Helper()
+			_, err := o.d.Share(o.ctx, "a1", kind, id, "user", "a2", "editor")
+			noErr(t, "share", err)
+		}
+		if i < 2 {
+			f, err := o.d.AddFolder(o.ctx, "a1", mine, in.ID, "Reports")
+			noErr(t, "Reports", err)
+			share("folder", f.ID)
+		} else { // a file and a folder may not share a name either
+			f, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: mine, Parent: in.ID, Name: "Reports"}, blob(t, o.root, "r"), 0)
+			noErr(t, "Reports", err)
+			share("file", f.ID)
+		}
+		f, err := o.d.Publish(o.ctx, "a1", drive.File{Workspace: mine, Parent: in.ID, Name: long}, blob(t, o.root, "long"), 0)
+		noErr(t, "long name", err)
+		share("file", f.ID)
+		if i == 3 { // one in the trash takes no name
+			noErr(t, "trash", o.d.SetTrash(o.ctx, "a1", f.ID, 1, true))
+			trashed++
+		}
+	}
+	_, err = o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+		t.Fatal("the account is still here")
+	}
+	folders, items := o.handedOn(t, "a2")
+	if len(folders) != 1 {
+		t.Fatalf("handover folders: %q", folders)
+	}
+	got := items[folders[0]]
+	slices.Sort(got)
+	cut := func(n int) string { return strings.Repeat("ä", 123) + fmt.Sprintf(" (%d).docx", n) }
+	want := []string{"Project", "Reports", "Reports (2)", "Reports (3)", "Reports (4)", long, cut(2), cut(3)}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("handed on %q\nwant %q", got, want)
 	}
 }
 
@@ -372,6 +518,48 @@ INSERT INTO drive_files(id,workspace,parent,name,revision,name_hmac) SELECT 'bul
 	}
 	if got := o.count(t, `SELECT COUNT(*) FROM drive_changes WHERE workspace=? AND item LIKE 'bulk-%'`, heirs); got != n {
 		t.Fatalf("%d of %d change rows in the successor's feed", got, n)
+	}
+}
+
+// While PostgreSQL refuses a step, as it can until a long transaction elsewhere ends, erasures and
+// purges try it ever more rarely, so they are not through their runs before it ends.
+func TestErasuresAndPurgesWaitOutARefusal(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("SQLite has one writer")
+	}
+	o, _, _, _, _ := eraseFixture(t)
+	for _, c := range []struct{ step, on string }{
+		{"erase", "DELETE ON users"}, {"workspace", "DELETE ON drive_workspaces"}, {"org", "UPDATE OF purged ON drive_orgs"},
+	} {
+		o.exec(t, `CREATE SEQUENCE runs_`+c.step)
+		o.exec(t, `CREATE TABLE ends_`+c.step+`(at TIMESTAMPTZ)`)
+		o.exec(t, `CREATE FUNCTION refuse_`+c.step+`() RETURNS trigger LANGUAGE plpgsql AS $t$BEGIN PERFORM nextval('runs_`+c.step+`');
+IF clock_timestamp()<(SELECT at FROM ends_`+c.step+`) THEN RAISE EXCEPTION 'x' USING ERRCODE='40001'; END IF; RETURN COALESCE(NEW,OLD); END$t$`)
+		o.exec(t, `CREATE TRIGGER refuse_`+c.step+` BEFORE `+c.on+` FOR EACH ROW EXECUTE FUNCTION refuse_`+c.step+`()`)
+	}
+	refused := func(step string, work func() error) {
+		o.exec(t, `ALTER SEQUENCE runs_`+step+` RESTART`)
+		o.exec(t, `INSERT INTO ends_`+step+` VALUES(clock_timestamp()+interval '2 s')`)
+		noErr(t, step, work())
+		// About 20; at the pace of a request it would be 100 and more.
+		if n := o.count(t, `SELECT last_value FROM runs_`+step); n < 5 || n > 45 {
+			t.Errorf("%s: tried %d times in two seconds", step, n)
+		}
+		o.exec(t, `DELETE FROM ends_`+step)
+	}
+	erase := func() error { _, err := o.d.EraseMembers(o.ctx); return err }
+	purge := func() error { _, err := o.d.PurgeOrgs(o.ctx); return err }
+	refused("erase", erase)
+	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
+		t.Fatal("a1 is still here")
+	}
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
+	refused("workspace", purge)
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	refused("org", purge)
+	if o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id IN ('org-a','org-b') AND purged=1`) != 2 {
+		t.Fatal("not purged")
 	}
 }
 
@@ -738,9 +926,9 @@ type deadlineStore struct {
 	has      bool
 }
 
-func (s *deadlineStore) Create(ctx context.Context) (objects.Draft, error) {
+func (s *deadlineStore) Create(ctx context.Context, name string) (objects.Draft, error) {
 	s.deadline, s.has = ctx.Deadline()
-	return s.Store.Create(ctx)
+	return s.Store.Create(ctx, name)
 }
 
 // fakeStorage is drive.ObjectStorage over functions; a nil one reports an empty prefix and a

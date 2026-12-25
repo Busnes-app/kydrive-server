@@ -279,53 +279,24 @@ func orgServing(o string) string {
 	return orgAvailable(o, "active")
 }
 
-// orgAwaitsGroups is orgServing also while the org still waits for its groups (groupsUnread).
-func orgAwaitsGroups(o string) string {
-	return `(` + cellServing(o) + `) AND ` + o + `.status='active' AND ` + o + `.enabled=1 AND NOT ` + cellHoldsGroups(o)
+func orgAvailable(o, status string) string {
+	return orgStanding(o, o+`.status='`+status+`'`)
 }
 
-func orgAvailable(o, status string) string {
-	return `(` + cellServing(o) + `) AND ` + o + `.status='` + status + `' AND ` + o + `.enabled=1 AND NOT ` + cellHolds(o)
+// orgStanding is true while this cell serves org row $O, enabled and not held, and status is true.
+func orgStanding(o, status string) string {
+	return `(` + cellServing(o) + `) AND ` + status + ` AND ` + o + `.enabled=1 AND NOT ` + cellHolds(o)
 }
 
 // cellHolds is true while this cell serves org row $O nothing for a reason of the cell's own,
 // not the org's: the org mirror is stale (orgsRead: past OrgsMaxAge, or dated by a clock that
 // was set back since) or this org's own reading is out of date (HoldOrg), or a restore's replay is
-// not done, for every org but the seeded staff org and the single-tenant default org; or after a
-// restore the org's groups are not applied yet (groupsUnread); or the restore
+// not done, for every org but the seeded staff org and the single-tenant default org; or the restore
 // fence does not let the cell serve (superseded, or malformed: one that says so may look like
 // that), for every org. What the mirror says about the org cannot be trusted while it holds, so
 // a hold is never an answer about a person: whoever it refuses is told to try again (ErrHeld),
 // and keeps their session, device and tokens.
-func cellHolds(o string) string { return `(` + cellHoldsGroups(o) + ` OR ` + groupsUnread(o) + `)` }
-
-// groupsUnreadKey is the prefix of the server_settings key a restore sets for each customer org: who
-// is in its groups is as old as the backup until KyIdentity's groups were read to the end and
-// applied (ReconcileSuiteFeed, which deletes it).
-const groupsUnreadKey = "groups_unread:"
-
-// groupsUnread is true while an active org row $O waits for that. What a stopped or deleted org
-// is told does not depend on its groups.
-func groupsUnread(o string) string {
-	return `(` + o + `.status='active' AND ` + o + `.enabled=1 AND EXISTS(SELECT 1 FROM server_settings WHERE key='` + groupsUnreadKey + `'||` + o + `.id))`
-}
-
-// HoldForGroups makes every customer org of a restored database wait for its groups.
-func HoldForGroups(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) SELECT '`+groupsUnreadKey+`'||o.id,CAST(unixepoch() AS TEXT),? FROM drive_orgs o WHERE NOT `+ownOrg("o")+` ON CONFLICT(key) DO NOTHING`, time.Now().UTC())
-	return err
-}
-
-// GroupsUnread counts the active orgs that still wait for their groups after a restore, and says since
-// when the first does.
-func (s *Store) GroupsUnread(ctx context.Context) (orgs int, since time.Time, err error) {
-	var unix int64
-	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(CAST(k.value AS BIGINT)),0) FROM drive_orgs o JOIN server_settings k ON k.key='`+groupsUnreadKey+`'||o.id WHERE `+groupsUnread("o")).Scan(&orgs, &unix)
-	return orgs, time.Unix(unix, 0), err
-}
-
-// cellHoldsGroups is cellHolds before the groups are applied.
-func cellHoldsGroups(o string) string {
+func cellHolds(o string) string {
 	return `(NOT ` + ownOrg(o) + ` AND (NOT ` + orgsRead(OrgsMaxAge) + ` OR ` + orgHeld(o) +
 		// A restored cell serves no customer org until its replay of KyIdentity's feeds is done.
 		` OR EXISTS(SELECT 1 FROM server_settings WHERE key='` + RestoreReplaySetting + `'))` +
@@ -577,7 +548,7 @@ const (
 	Member Principal = iota
 	// Admin is an active principal with role admin, in the staff org on a multi-tenant store.
 	Admin
-	// Exporter is exportPrincipal: an active member of a deletion-scheduled org.
+	// Exporter is exportPrincipal: an active member of an org whose data may still be taken out.
 	Exporter
 )
 
@@ -738,10 +709,17 @@ func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, 
 				}
 				continue
 			}
-			// A deleted org stays deleted: no later answer brings it back.
-			res, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region) VALUES(?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET status=excluded.status,revision=excluded.revision,enabled=excluded.enabled,storage_bytes=excluded.storage_bytes,home_region=CASE WHEN drive_orgs.home_region='' THEN excluded.home_region ELSE drive_orgs.home_region END,report_due=1
-WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion)
+			exported := 0
+			if o.Export {
+				exported = 1
+			}
+			// A deleted org stays deleted: no later answer brings it back. An org that is new here can be one
+			// that a restore of this database lost, so its report numbers start from the clock too
+			// (advanceReportSeqs).
+			res, err := tx.ExecContext(ctx, `INSERT INTO drive_orgs(id,status,revision,enabled,storage_bytes,home_region,report_seq,export_allowed) VALUES(?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET status=excluded.status,export_allowed=excluded.export_allowed,revision=excluded.revision,enabled=excluded.enabled,storage_bytes=excluded.storage_bytes,home_region=CASE WHEN drive_orgs.home_region='' THEN excluded.home_region ELSE drive_orgs.home_region END,report_due=1,
+resync_since=CASE WHEN drive_orgs.resync_since>0 AND NOT(drive_orgs.status='active' AND drive_orgs.enabled=1) THEN ? ELSE drive_orgs.resync_since END
+WHERE drive_orgs.seeded=0 AND drive_orgs.status<>'deleted' AND drive_orgs.revision<excluded.revision`, o.ID, o.Status, o.Revision, o.Enabled, storageBytes(o.Quotas), o.HomeRegion, s.nowTime().UnixMilli(), exported, s.nowTime().Unix())
 			if err != nil {
 				return err
 			}
@@ -777,6 +755,9 @@ WHERE CAST(server_settings.value AS BIGINT)<CAST(excluded.value AS BIGINT)`, org
 		}
 		if !fresh {
 			return nil
+		}
+		if err := s.startResync(ctx, tx); err != nil {
+			return err
 		}
 		// Database time, as every reader's: a replica's own clock must not shorten or void it.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,CAST(unixepoch()+? AS TEXT),?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, OrgsFreshUntil, int64(OrgsMaxAge/time.Second), now); err != nil {

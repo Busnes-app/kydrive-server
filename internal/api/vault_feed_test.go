@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
@@ -156,7 +155,7 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 		if user != "usr_upmgr" {
 			key = v.edKey
 		}
-		r, err := vault.FeedRestart{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: v.head.Vault,
+		r, err := vault.FeedRestart{Document: vault.Document{Org: v.org, Vault: v.head.Vault, File: v.head.Vault,
 			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead, Epoch: epoch, Notice: vault.NoNotice}.Sign(key)
 		if err != nil {
 			t.Fatal(err)
@@ -248,6 +247,7 @@ func TestVaultFeedConfirmAfterLosslessRestore(t *testing.T) {
 	v.create(vault.FileItem, f, "", "f", 204)
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 1, v.seal([]byte("one")))
 	stale := v.forwardFeed(v.ed, 0) // issued before the reset
+	before := v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString())
 	time.Sleep(5 * time.Millisecond)
 	db := testdb.Open(t, v.cfg.Database)
 	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vaults SET feed_restored=? WHERE id=?`, time.Now().UnixMilli(), v.head.Vault); err != nil {
@@ -263,6 +263,7 @@ func TestVaultFeedConfirmAfterLosslessRestore(t *testing.T) {
 	body := v.seal([]byte("two"))
 	v.open(v.mgrA, v.revision("usr_upmgr", v.mgrKey, f, 2, vault.Digest(body), int64(len(body))), 409)
 	v.create(vault.FolderItem, uuid.NewString(), "", "fenced", 409)
+	v.post(v.mgrA, before, 409)
 	confirm(stale, 409) // issued before the reset
 	head, _ := v.feedHead(v.ed)
 	wrong := v.forwardFeed(v.ed, 0)
@@ -286,10 +287,11 @@ func TestVaultFeedConfirmAfterLosslessRestore(t *testing.T) {
 	confirm(restoredCP, 409)
 	v.witness = stamped
 	confirm(fresh, 204)
-	confirm(fresh, 204) // a clear fence stays clear
-	confirm(wrong, 409) // and the checkpoint is still checked
+	confirm(fresh, 204)         // a clear fence stays clear
+	confirm(wrong, 409)         // and the checkpoint is still checked
+	v.post(v.mgrA, before, 204) // nothing was lost, so a change signed before the restore still has its place
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, f, 2, body)
-	if next, _ := v.feedHead(v.ed); next.Sequence != head.Sequence+1 {
+	if next, _ := v.feedHead(v.ed); next.Sequence != head.Sequence+2 {
 		t.Fatalf("the version did not extend the feed: %+v", next)
 	}
 }

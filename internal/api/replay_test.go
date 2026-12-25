@@ -145,7 +145,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	}
 	check(manager, snapshot, true, 204)
 	// A document with an open editor at the snapshot's head.
-	doc := vaultDocFixture{srv: srv, owner: manager, key: mgrSigning, identity: first, cp: snapshot,
+	doc := vaultDocFixture{srv: srv, owner: manager, key: mgrSigning, identity: first, cp: snapshot, db: testdb.Open(t, cfg.Database),
 		doc: vault.Document{Org: create.Org, Vault: create.Vault, File: uuid.NewString(), Generation: 1, Head: snapshot.Head, Signer: create.Signer}}
 	doc.expectPublish(t, wrap(first.Recipient(), "export 1"), 1, 204)
 	room := "0b000000000000000000000000000000"

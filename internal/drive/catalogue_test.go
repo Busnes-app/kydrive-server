@@ -200,22 +200,28 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 62 so older-schema upgrade tests
+// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 66 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
-	// schema 62
+	// schema 66
 	`DROP FUNCTION IF EXISTS drive_vaults_kind_fixed, drive_vault_records_kind, drive_workspace_vaults_kind CASCADE`,
 	`DROP TABLE IF EXISTS drive_people_members, drive_people_folders`,
 	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS kind`,
 	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS kind, DROP COLUMN IF EXISTS feed_read`,
-	`DROP TABLE IF EXISTS drive_removals`,                            // schema 61
-	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`, // schema 60
-	`DROP TABLE IF EXISTS drive_ended_devices`,                       // schema 59
-	`DROP TABLE IF EXISTS drive_upload_receipts`,                     // schema 58
+	`DROP TABLE IF EXISTS drive_vault_turns`,                                                       // schema 65
+	`DROP TABLE IF EXISTS drive_vault_unplaced`,                                                    // schema 64
+	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS export_allowed`,                                  // schema 63
+	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS export_only`,                                  // schema 63
+	`DROP TABLE IF EXISTS drive_unread_accounts`,                                                   // schema 62
+	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS restored_at, DROP COLUMN IF EXISTS resync_since`, // schema 62
+	`DROP TABLE IF EXISTS drive_removals`,                                                          // schema 61
+	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`,                               // schema 60
+	`DROP TABLE IF EXISTS drive_ended_devices`,                                                     // schema 59
+	`DROP TABLE IF EXISTS drive_upload_receipts`,                                                   // schema 58
 	`DROP VIEW IF EXISTS drive_org_usage`,
 	`DROP TABLE IF EXISTS drive_org_usage_buckets`,
 	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_head_seq, DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
-	`DROP INDEX IF EXISTS drive_vault_feed_epoch_link, drive_public_links_blob, drive_unresolved_writes_org, drive_completions_org, drive_vault_editor_blobs_pending`,
+	`DROP INDEX IF EXISTS drive_shares_workspace, drive_vault_feed_epoch_link, drive_public_links_blob, drive_unresolved_writes_org, drive_completions_org, drive_vault_editor_blobs_pending`,
 	`DROP TRIGGER IF EXISTS drive_versions_usage_ins ON drive_versions`,
 	`DROP TRIGGER IF EXISTS drive_versions_usage_del ON drive_versions`,
 	`DROP TRIGGER IF EXISTS drive_versions_usage_upd ON drive_versions`,
@@ -284,6 +290,10 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP TABLE drive_vault_rates`,
 		`DROP TABLE drive_vault_usage`,
 		`DROP TABLE drive_completions`,
+		`DROP TABLE drive_vault_turns`,
+		`DROP TABLE drive_vault_unplaced`,
+		`DROP TABLE drive_unread_accounts`,
+		`ALTER TABLE drive_orgs DROP COLUMN restored_at, DROP COLUMN resync_since`,
 		`DROP TABLE drive_removals`,
 		`DROP TABLE drive_ended_devices`,
 		`DROP TABLE drive_upload_receipts`,
@@ -315,11 +325,12 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP FUNCTION drive_public_links_org_exists(), drive_public_links_org_fixed(),
 			drive_public_link_usage_org_exists(), drive_public_link_usage_org_fixed(),
 			drive_public_strikes_org_exists(), drive_public_strikes_org_fixed()`,
-		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at`,
+		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at, DROP COLUMN export_allowed`,
 		`DROP INDEX drive_device_codes_session, drive_device_codes_sids, drive_device_codes_user`,
+		`DROP INDEX drive_shares_workspace`,
 		`DROP INDEX drive_devices_sids`,
 		`DROP INDEX drive_devices_session`,
-		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
+		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at, DROP COLUMN export_only`,
 		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		`ALTER TABLE drive_orgs DROP COLUMN storage_erasure_due, DROP COLUMN purged_at`,
 		`ALTER TABLE drive_erasures DROP COLUMN storage_erasure_due, DROP COLUMN erased_at`,

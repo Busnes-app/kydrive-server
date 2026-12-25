@@ -292,10 +292,6 @@ func TestRestoredCellServesNoOrgUntilTheReplayIsComplete(t *testing.T) {
 	if err := api.PollOrgsForTest(m.srv, ctx); err != nil {
 		t.Fatal(err)
 	}
-	if served() {
-		t.Fatal("the org was served before its groups were read")
-	}
-	api.SyncSuiteGroupsForTest(m.srv, ctx)
 	if !served() || m.state(t, "fay") != "inactive/"+erasedOrg || m.count(t, `SELECT COUNT(*) FROM server_settings WHERE key='restore_replay'`) != 0 {
 		t.Fatalf("after the replay: served %t, fay %q", served(), m.state(t, "fay"))
 	}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/auth"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/store"
@@ -51,6 +52,10 @@ func (s *Server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 		s.driveError(w, drive.ErrInvalid)
 		return
 	}
+	if sess, _ := r.Context().Value(sessionKey{}).(*store.Session); sess != nil && sess.ExportOnly && in.Platform != drive.VaultBrowserPlatform {
+		s.writeAuthFailure(w, auth.ErrExportOnly)
+		return
+	}
 	redirect := in.Redirect
 	if in.Platform == drive.VaultBrowserPlatform {
 		origin := s.vaultOrigin()
@@ -59,6 +64,9 @@ func (s *Server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		redirect = ""
+	}
+	if in.Platform != drive.VaultBrowserPlatform && !s.allowNewLink(w, user) {
+		return
 	}
 	code, err := s.store.Drive().ApproveLink(r.Context(), user, in.Name, in.Platform, in.Challenge, redirect)
 	if err != nil {
@@ -69,11 +77,28 @@ func (s *Server) handleApproveDevice(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, 200, map[string]string{"redirect": in.Redirect + "?" + url.Values{"code": {code}, "state": {in.State}}.Encode()})
 }
 
+// linksPerDay bounds the approvals of computers and phones by one account, since a link that ended is
+// kept for up to a year. A vault browser's link isn't counted: it comes with every sign-in, and its row goes
+// after 30 days.
+const linksPerDay = 60
+
+// allowNewLink counts one approval, and answers when there were too many.
+func (s *Server) allowNewLink(w http.ResponseWriter, user string) bool {
+	if s.allowAttempt("device-link:"+user, linksPerDay, 24*time.Hour) {
+		return true
+	}
+	s.writeError(w, http.StatusTooManyRequests, "You can link at most "+strconv.Itoa(linksPerDay)+" computers and phones in 24 hours. Try again later.")
+	return false
+}
+
 // handlePhoneCode answers the link a phone scans as a QR code: this server's address and a
 // one-time code, valid 120 seconds.
 func (s *Server) handlePhoneCode(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.credentialActor(w, r)
 	if !ok {
+		return
+	}
+	if !s.allowNewLink(w, user) {
 		return
 	}
 	code, err := s.store.Drive().ApprovePhone(r.Context(), user)
@@ -314,13 +339,19 @@ func (s *Server) driveSetDevicePolicy(w http.ResponseWriter, r *http.Request) {
 
 // deviceUser authenticates a device token. A revoked one is told whether to wipe (or
 // device_wipe_pending while a queued wipe awaits step-up confirmation); every other failure
-// is a plain 401. Dedicated installer administrators never hold one.
+// is a plain 401. Dedicated installer administrators never hold one. A request dated out of range
+// is device_clock whatever its token is, so a device that is to wipe learns it only once its clock
+// is within deviceSkew.
 func (s *Server) deviceUser(w http.ResponseWriter, r *http.Request, token string) (*store.User, bool) {
 	user, _, ok := s.devicePrincipal(w, r, token)
 	return user, ok
 }
 
 func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string) (drive.DevicePrincipal, bool) {
+	if s.deviceClockOff(r) {
+		s.writeJSON(w, 401, map[string]string{"error": "device_clock"})
+		return drive.DevicePrincipal{}, false
+	}
 	p, err := s.store.Drive().DeviceAuth(r.Context(), token, func(device string, key *drive.DeviceKey) error {
 		return s.verifyDeviceRequest(r, device, key)
 	})
@@ -345,6 +376,9 @@ func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string
 		return drive.DevicePrincipal{}, false
 	case errors.Is(err, drive.ErrDenied):
 		s.writeError(w, 401, "Invalid device credential")
+		return drive.DevicePrincipal{}, false
+	case errors.Is(err, drive.ErrExportOnly):
+		s.writeError(w, http.StatusForbidden, "Only personal data export is available")
 		return drive.DevicePrincipal{}, false
 	case err != nil:
 		s.writeUnavailable(w, err)

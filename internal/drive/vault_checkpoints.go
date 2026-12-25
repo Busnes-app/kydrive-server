@@ -28,6 +28,13 @@ func (g VaultRelayGrant) checkCheckpoint(ctx context.Context, q queryer, blob st
 	return checkVaultRelay(ctx, q, g.Org, g.Vault, g.File, g.User, g.Device, g.Binding, "", blob, edit)
 }
 
+// The editor gateway gives a checkpoint 15 s in all and a relay check 1.5 s
+// (scripts/vault-relay-authorize.mjs), so these wait for a storage report only for a part of that.
+const (
+	checkpointPoolWait = 5 * time.Second
+	historyPoolWait    = time.Second
+)
+
 // WriteVaultCheckpoint charges a durable reservation before reading the body. The blob
 // remains private until its metadata commits. The normal orphan sweep handles any
 // object left behind by an interrupted or ambiguous publication.
@@ -55,27 +62,29 @@ WHERE blob=? AND checkpoint_object=? AND checkpoint_digest IS NULL`, blob, objec
 			}
 		}
 	}()
-	if err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
-		if err := grant.checkCheckpoint(ctx, tx, blob, true, clock); err != nil {
-			return err
-		}
-		forUpdate := ""
-		if s.pg {
-			forUpdate = " FOR UPDATE"
-		}
-		var taken bool
-		if err := tx.QueryRowContext(ctx, `SELECT `+liveCheckpointCharge+` FROM drive_vault_editor_blobs WHERE blob=?`+forUpdate, blob).Scan(&taken); err != nil {
-			return err
-		}
-		if taken {
-			return vault.ErrConflict
-		}
-		if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, size, s.pg, true); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE drive_vault_editor_blobs
+	if err := retryPool(ctx, checkpointPoolWait, func() error {
+		return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+			if err := grant.checkCheckpoint(ctx, tx, blob, true, clock); err != nil {
+				return err
+			}
+			forUpdate := ""
+			if s.pg {
+				forUpdate = " FOR UPDATE"
+			}
+			var taken bool
+			if err := tx.QueryRowContext(ctx, `SELECT `+liveCheckpointCharge+` FROM drive_vault_editor_blobs WHERE blob=?`+forUpdate, blob).Scan(&taken); err != nil {
+				return err
+			}
+			if taken {
+				return vault.ErrConflict
+			}
+			if err := s.vaultFits(ctx, tx, grant.Org, grant.Vault, size, s.pg, true); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE drive_vault_editor_blobs
 SET checkpoint_object=?,checkpoint_size=?,checkpoint_until=unixepoch()+60 WHERE blob=?`, object, size, blob)
-		return err
+			return err
+		})
 	}); err != nil {
 		return err
 	}

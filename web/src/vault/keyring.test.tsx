@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { FakeVault, RECOVERY, installLocks, seal, sealedFor } from './fake.test-support';
 import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
+import { askForHelp } from '../brand';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
 import type { CachedKek, HandoffBinding, KeyringStore, SeedRow } from '../ky-ui/keyring.js';
 import type { Workspace } from '../pages/drive/client';
@@ -282,6 +283,68 @@ describe('hosted EncryptedDrive', () => {
     expect(JSON.stringify({ ...localStorage })).not.toContain('the old passphrase');
   });
 
+  // Each render gets its own workspace: a vault is created for a workspace at most once per page.
+  const fresh = () => ({ ...ws(), id: crypto.randomUUID() });
+  // clockWrongAt answers the requests that match as the server does while this computer's clock is off.
+  const clockWrongAt = (at: (url: string, method: string) => boolean) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+    at(String(input), init?.method ?? 'GET') ? Response.json({ error: 'device_clock' }, { status: 401 }) : fake.fetch(input, init));
+  const tryAgain = async () => fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+
+  it.each([
+    ['enrolling the key', (url: string, method: string) => method === 'PUT' && url === '/api/vault-keys'],
+    ['registering the recovery key', (url: string, method: string) => method === 'POST' && url === '/api/vault-recovery'],
+  ])('finishes a setup that the clock stopped at %s, with the same key and no prompt', async (_, at) => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    const made = vi.spyOn(fake.bridge, 'call'), bound = vi.fn();
+    clockWrongAt(at);
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    await tryAgain();
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    expect(bound).not.toHaveBeenCalled();
+    vi.stubGlobal('fetch', fake.fetch);
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    noPassphrase();
+    expect(made.mock.calls.filter(([action]) => action === 'createKey')).toHaveLength(1);
+    expect(fake.requests.filter(r => r.url === '/api/devices/approve')).toHaveLength(1);
+    expect(fake.keys.has('u1')).toBe(true);
+    expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
+  it('keeps an old passphrase under the keyring key although the clock stopped the rest of its setup', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    localStorage.setItem('kydrive-vault-key:u1', sealedFor('the old passphrase')); localStorage.setItem('kydrive-vault-recovery-pending:u1', '1'); fake.locked = true;
+    const bound = vi.fn();
+    clockWrongAt(url => url.startsWith('/api/vault-keys'));
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: 'the old passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBeTruthy();
+    vi.stubGlobal('fetch', fake.fetch);
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    noPassphrase();
+    expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+  });
+
+  it('opens the drive after an old passphrase, with no recovery key to save', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    localStorage.setItem('kydrive-vault-key:u1', sealedFor('the old passphrase')); localStorage.setItem('kydrive-vault-recovery-pending:u1', '1'); fake.locked = true;
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText(/Passphrase/), { target: { value: 'the old passphrase' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(screen.queryByText(/recovery key/i)).toBeNull();
+    expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+    expect(localStorage.getItem('kydrive-vault-recovery-pending:u1')).toBeNull();
+  });
+
   it('stays locked, writing nothing, without a key (continue without encryption key, failed or expired handoffs)', async () => {
     for (const error of ['continued_without_key', 'binding_expired', 'seed_missing', 'decrypt_failed', 'downgrade_refused', 'storage_unavailable'] as const) {
       cleanup(); resetVaultSession(); fake.requests.length = 0; mem.kek = undefined;
@@ -362,8 +425,6 @@ describe('hosted EncryptedDrive', () => {
     expect(starts).not.toHaveBeenCalled();
   });
 
-  // Each render gets its own workspace: a vault is created for a workspace at most once per page.
-  const fresh = () => ({ ...ws(), id: crypto.randomUUID() });
   // A browser set up on this server, then reloaded after the server stopped knowing its device:
   // refuse answers signed vault requests (not the approval or token routes) until it returns null.
   async function staleBrowser(refuse: (url: string, relinked: number) => Response | null, setup: () => unknown = () => {}) {
@@ -425,6 +486,60 @@ describe('hosted EncryptedDrive', () => {
     expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy();
     expect(unlocked.map(u => u.Sealed)).toEqual([key]);
     expect(calls.approve).toBe(1);
+  });
+
+  it('still links again after the clock stopped the first try', async () => {
+    const { calls, bound } = await staleBrowser(untilRelinked(invalid), () => {
+      const server = globalThis.fetch;
+      let wrong = true;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => wrong && String(input) === '/api/vault-browser/token' ? (wrong = false, Response.json({ error: 'device_clock' }, { status: 401 })) : server(input, init));
+    });
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 2, restore: 1, create: 0, signIn: 0 });
+    noPassphrase();
+  });
+
+  // Linked again already, it goes on with that link: another would add a device to the account.
+  it.each([['the key is looked up', '/api/vault-keys/'], ['the recovery copy is read', '/api/vault-recovery']])('goes on with the new link when the clock stops it before %s', async (_, at) => {
+    let wrong = true;
+    const { calls, bound } = await staleBrowser((url, relinked) => !relinked ? invalid() : wrong && url.startsWith(at) ? Response.json({ error: 'device_clock' }, { status: 401 }) : null);
+    await tryAgain();
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    wrong = false;
+    await tryAgain();
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0, signIn: 0 });
+    noPassphrase();
+  });
+
+  it('links no further time when the drive then refuses the new link, although the clock stopped it before', async () => {
+    let wrong = true;
+    const { calls } = await staleBrowser((url, relinked) => !relinked || url.startsWith('/api/vaults') ? invalid() : wrong ? Response.json({ error: 'device_clock' }, { status: 401 }) : null);
+    expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+    wrong = false;
+    await tryAgain();
+    expect(await screen.findByText(/could not be linked to your drive again/)).toBeTruthy();
+    expect(calls).toMatchObject({ approve: 1, restore: 1, create: 0 });
+  });
+
+  it.each([['at unlock', seedPending], ['on open', () => {}]])('neither links again nor drops a key for a wrong clock, however often it tries (%s)', async (_, setup) => {
+    const clock = () => Response.json({ error: 'device_clock' }, { status: 401 });
+    let wrong = true;
+    const { calls, bound, before } = await staleBrowser(() => wrong ? clock() : null, setup);
+    for (let i = 0; i < 3; i++) {
+      expect(await screen.findByText(/Your computer's clock is wrong/)).toBeTruthy();
+      const asked = calls.refused;
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(calls.refused).toBeGreaterThan(asked));
+    }
+    expect(calls).toMatchObject({ approve: 0, restore: 0, create: 0, signIn: 0 });
+    expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    wrong = false;
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls.approve).toBe(0);
   });
 
   it('gives a server that holds no key the one saved in this browser', async () => {
@@ -575,7 +690,7 @@ describe('hosted EncryptedDrive', () => {
   });
 
   // Everything this browser keeps for u1, beside the key and envelope a set-up leaves, plus another account's.
-  const VAULT_STATE = { 'kydrive-vault-pins:u1': '{"vaults":{},"keys":{"u2":"ab"}}', 'kydrive-vault-verified:u1': '{"u2":"ab"}', 'kydrive-vault-head:u1:v1': '{"log":"l","sequence":3,"hash":"h"}', 'kydrive-vault-feed:u1:v1': '{"log":"f","sequence":4,"hash":"g"}', 'kydrive-vault-feed:u1:v2': '{"log":"f2","sequence":1,"hash":"g2"}', 'kydrive-vault-seen:u1': '{"log":0}', 'kydrive-vault-seen-generation:u1': '3', 'kydrive-vault-archive:u1:1765800000000': '{"archived_at":"2025-12-15T12:00:00.000Z","key":"old","local":"old","pending":null}' };
+  const VAULT_STATE = { 'kydrive-vault-pins:u1': '{"vaults":{},"keys":{"u2":"ab"}}', 'kydrive-vault-verified:u1': '{"u2":"ab"}', 'kydrive-vault-head:u1:v1': '{"log":"l","sequence":3,"hash":"h"}', 'kydrive-vault-feed:u1:v1': '{"log":"f","sequence":4,"hash":"g"}', 'kydrive-vault-feed:u1:v2': '{"log":"f2","sequence":1,"hash":"g2"}', 'kydrive-vault-refused:u1:v1': '[]', 'kydrive-vault-seen:u1': '{"log":0}', 'kydrive-vault-seen-generation:u1': '3', 'kydrive-vault-archive:u1:1765800000000': '{"archived_at":"2025-12-15T12:00:00.000Z","key":"old","local":"old","pending":null}' };
   const OTHER = { 'kydrive-vault-key:u9': 'theirs', 'kydrive-vault-seen-generation:u9': '2', 'kydrive-vault-head:u9:v1': '{}', 'kydrive-vault-feed:u9:v1': '{}', 'kydrive-vault-feed:u10:v1': '{}', 'kydrive-vault-archive:u9:1765800000000': '{}', 'kydrive-vault-archive:u10:1765800000000': '{}', 'ky_theme': 'system' };
   const seedState = () => { for (const [k, v] of Object.entries({ ...VAULT_STATE, ...OTHER })) localStorage.setItem(k, v); };
   const removed = 'This browser was removed from your account, so it cannot open encrypted files.';
@@ -591,18 +706,35 @@ describe('hosted EncryptedDrive', () => {
     expect(bound).not.toHaveBeenCalled();
   });
 
+  // Nothing is typed here, so the question is the first thing a new customer sees of encryption.
+  it('tells a new hosted account that its first workspace is ready, and opens it with Start only', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    fake.reduceUnfloored = true;
+    const bound = vi.fn(), w = fresh();
+    const page = (vault?: string) => <EncryptedDrive workspace={{ ...w, vault }} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    rerender(page([...fake.records.keys()][0]));
+    expect(await screen.findByRole('heading', { name: 'Your new encrypted workspace is ready' })).toBeTruthy();
+    expect(screen.getByText(`It is empty. If you expected files here, don't continue and ${askForHelp}.`)).toBeTruthy();
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+  });
+
   it('wipes a hosted browser revoked with wipe:true while its files are open, and shows none of them', async () => {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
-    const bound = vi.fn();
-    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    const bound = vi.fn(), w = fresh();
+    render(<EncryptedDrive workspace={w} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
     await waitFor(() => expect(bound).toHaveBeenCalled());
     const vault = [...fake.records.keys()][0];
     fake.feed.set(vault, [{ seq: 1, op: { vault, file: 'f1', action: 'create', kind: 'file', parent: '', name: btoa(String.fromCharCode(...new TextEncoder().encode('report.pdf').map(x => x ^ 0x5a).reverse())) } }]);
     cleanup();
     let wipe = false;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => wipe && String(input).startsWith('/api/vault') ? new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 }) : fake.fetch(input, init));
-    render(<EncryptedDrive workspace={{ ...fresh(), vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    render(<EncryptedDrive workspace={{ ...w, vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     expect(await screen.findByText('report.pdf')).toBeTruthy();
     seedState(); localStorage.setItem(PENDING, 'cGVuZGluZw=='); wipe = true;
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
@@ -614,17 +746,17 @@ describe('hosted EncryptedDrive', () => {
 
   // openDrive opens a hosted vault workspace whose feed holds ops; answer(url, method) may replace
   // the server's answer for any vault request (null passes it through).
-  async function openDrive(ops: { file: string; kind: string; parent: string; name: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
+  async function openDrive(ops: { file: string; kind: string; parent: string; name: string; action?: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
-    const bound = vi.fn();
-    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    const bound = vi.fn(), w = fresh();
+    render(<EncryptedDrive workspace={w} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
     await waitFor(() => expect(bound).toHaveBeenCalled());
     const vault = [...fake.records.keys()][0];
     fake.feed.set(vault, ops.map((o, i) => ({ seq: i + 1, op: { vault, action: 'create', ...o, name: seal(o.name) } })));
     cleanup();
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => (String(input).startsWith('/api/vault') ? await answer(String(input), init?.method ?? 'GET') : null) ?? fake.fetch(input, init));
-    render(<EncryptedDrive workspace={{ ...fresh(), name: 'Mine', vault }} user="u1" config={config} settings={settings} onBound={() => {}} onPlaintext={() => {}} />);
+    render(<EncryptedDrive workspace={{ ...w, name: 'Mine', vault }} user="u1" config={config} settings={settings} onBound={() => {}} onPlaintext={() => {}} />);
     return vault;
   }
   const wiped = () => new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 });
@@ -777,6 +909,42 @@ describe('hosted EncryptedDrive', () => {
     expect(page().hasAttribute('data-folder')).toBe(false);
     expect(page().hasAttribute('data-uploads')).toBe(false);
     expectWiped();
+  });
+
+  it('lists a file\'s versions, saves an older one and deletes it for good', async () => {
+    const asked: string[] = [];
+    const vault = await openDrive([{ file: 'f1', kind: 'file', parent: '', name: 'report.pdf' }], url => {
+      if (!/\/versions\/1$/.test(url)) return null;
+      asked.push(url);
+      return new Response(new Uint8Array([1]), { headers: { 'KyDrive-Vault-Revision': btoa(JSON.stringify({ file: 'f1', number: 1 })) } });
+    });
+    fake.feed.set(vault, [...fake.feed.get(vault)!, { seq: 2, version: { file: 'f1', number: 2 } }]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }));
+    await screen.findByText('report.pdf');
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for report.pdf' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Version history' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Version history' });
+    await waitFor(() => expect(within(dialog).getAllByRole('row').slice(1).map(r => r.querySelector('td')!.textContent)).toEqual(['Version 2 Current', 'Version 1']));
+    // The version everybody opens goes only with the file.
+    expect(within(dialog).queryByRole('button', { name: 'Delete version 2' })).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Download version 1' }));
+    await waitFor(() => expect(asked).toHaveLength(1));
+    await waitFor(() => expect((within(dialog).getByRole('button', { name: 'Delete version 1' }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete version 1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete version' }));
+    await waitFor(() => expect(within(dialog).queryByText('Version 1')).toBeNull());
+    expect(fake.feed.get(vault)!.at(-1)!.op).toMatchObject({ action: 'purge', file: 'f1', revision: 1 });
+    expect(screen.getAllByText('report.pdf').length).toBeGreaterThan(0);
+  });
+
+  // Without an answer the trash lists too much, never too little.
+  it.each([['leaves out', 200, ['new.txt']], ['still lists, without an answer,', 503, ['old.txt', 'new.txt']]] as const)('%s what the server deleted at the trash age', async (_what, status, left) => {
+    const file = (file: string, name: string) => ['create', 'trash'].map(action => ({ file, kind: 'file', parent: '', name, action }));
+    let asked = 0;
+    await openDrive([...file('f1', 'old.txt'), ...file('f2', 'new.txt')], url => url.endsWith('/purged') ? (asked++, Response.json({ items: ['f1'] }, { status })) : null);
+    fireEvent.click(await screen.findByRole('button', { name: 'Trash' }));
+    await waitFor(() => expect([asked, ['old.txt', 'new.txt'].filter(name => screen.queryByText(name))]).toEqual([1, left]));
+    expect(title()).toBe('Trash');
   });
 
   it('returns from workspace settings to the files view on a wipe during an upload', async () => {

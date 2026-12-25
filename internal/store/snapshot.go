@@ -59,7 +59,7 @@ func SnapshotPostgres(ctx context.Context, dsn, dest string, key []byte) error {
 	if snapshotHook != nil {
 		snapshotHook()
 	}
-	opened, err := openSQLite(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: dest, Tenancy: tenancy.Mode, StaffOrg: tenancy.StaffOrg}, key)
+	opened, err := openSQLite(ctx, config.DatabaseConfig{Driver: "sqlite", DSN: dest, Tenancy: tenancy.Mode, StaffOrg: tenancy.StaffOrg}, key, "")
 	if err != nil {
 		return err
 	}

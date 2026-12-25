@@ -68,6 +68,7 @@ func multiTenant(t *testing.T) *orgs {
 	}
 	grant(t, db, "org-a", 1<<40)
 	grant(t, db, "org-b", 1<<40)
+	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('test_groups','on',CURRENT_TIMESTAMP)`)                                 // these tests reach shared workspaces through groups
 	exec(`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until',CAST(unixepoch()+86400 AS TEXT),CURRENT_TIMESTAMP)`) // as a successful poll leaves it
 	for _, u := range [][4]string{
 		{"staff", "admin", "active", drive.TestStaffOrg},

@@ -101,7 +101,6 @@ func TestCellHoldEndsNothing(t *testing.T) {
 	}{
 		{"stale directory reading", func() { set(drive.OrgsFreshUntil, "1") }, func() { set(drive.OrgsFreshUntil, polledNow()) }, false},
 		{"restore replay", func() { set(drive.RestoreReplaySetting, "1") }, func() { unset(drive.RestoreReplaySetting) }, false},
-		{"groups not applied after a restore", func() { set("groups_unread:org-a", "1") }, func() { unset("groups_unread:org-a") }, false},
 		{"malformed restore fence", func() { set(drive.RestoreFenceSetting, "restore-1 123 HELD") }, func() { unset(drive.RestoreFenceSetting) }, true},
 		{"superseded database", func() { set(drive.RestoreFenceSetting, "restore-1 123 imported") }, func() { unset(drive.RestoreFenceSetting) }, true},
 	} {

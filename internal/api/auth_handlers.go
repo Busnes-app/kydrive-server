@@ -186,7 +186,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		out["export_only"] = true
 	}
 	// The browser caches the keyring key for exactly this [issuer, org_id, user_id, client_id].
-	if s.multi() && !sess.ExportOnly && user.SSOSubject != "" {
+	if s.multi() && user.SSOSubject != "" {
 		// UserOrg answers "" for a user without an org, so an error is the store failing: a
 		// session without its keyring scope would send the page to the passphrase flow.
 		org, err := s.store.Drive().UserOrg(r.Context(), user.ID)

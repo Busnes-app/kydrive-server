@@ -3,7 +3,9 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -390,8 +392,12 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 			t.Fatal("cannot sign in after the access is back")
 		}
 		is("fay", "active")
-		// The sign-in has no revision, so the account follows lower ones than the removal's too.
-		send("user.updated", "fay", false, 3)
+		// The account goes on from the removal: that one again, or one before it, is not for this account.
+		for _, rev := range []int{3, 5} {
+			send("user.updated", "fay", false, rev)
+			is("fay", "active")
+		}
+		send("user.updated", "fay", false, 6)
 		is("fay", "inactive")
 		// A sign-in that KyIdentity signed before the removal.
 		send("user.updated", "ivy", false, 5)
@@ -399,16 +405,26 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 			t.Fatalf("a sign-in from before the removal: %d", w.Code)
 		}
 		is("ivy", "none")
+		// An account made over SCIM forgets the removal too.
+		if _, err := m.st.Users().ApplyDirectoryUser(t.Context(), &store.DirectoryUser{Provider: "scim", Subject: "ivy", Username: "ivy", Active: true, OrgID: org}); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE subject=?`, subjectHash("ivy")); n != 0 {
+			t.Fatal("a removal is kept beside a SCIM account")
+		}
 		// Deleted with an account. Only a multi-tenant server keeps its row.
 		send("user.created", "gina", true, 1)
 		send("user.deleted", "gina", false, 2)
 		send("user.created", "gina", true, 1)
 		is("gina", map[bool]string{true: "inactive", false: "none"}[multi])
 		// Nothing names the person, and it ends.
-		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE subject IN ('dave','erin','fay','gina')`); n != 0 {
+		send("user.updated", "hans", false, 5)
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE subject=? AND revision=5`, subjectHash("hans")); n != 1 {
+			t.Fatalf("%d removals of hans", n)
+		}
+		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals WHERE subject='hans'`); n != 0 {
 			t.Fatal("a subject is stored")
 		}
-		send("user.updated", "hans", false, 5)
 		soon := time.Now().Add(89 * 24 * time.Hour)
 		for i, want := range []string{"none", "active"} {
 			at := soon.Add(time.Duration(i) * 48 * time.Hour)
@@ -428,6 +444,48 @@ func TestCreateAfterTheRemoval(t *testing.T) {
 		}
 		if n := m.count(t, `SELECT COUNT(*) FROM drive_removals`); n != 0 {
 			t.Fatalf("%d removals are kept for good", n)
+		}
+	}
+}
+
+func subjectHash(subject string) string {
+	sum := sha256.Sum256([]byte(subject))
+	return hex.EncodeToString(sum[:])
+}
+
+// A removal and a sign-in are compared by KyIdentity's own times, whatever Drive's clock says. A sign-in
+// in the same second is refused. The removal sent again, with a new time, refuses nobody who has access
+// since; a newer removal does.
+func TestRemovalAndSignInOnOneClock(t *testing.T) {
+	for _, ahead := range []time.Duration{-time.Hour, 0, time.Hour} {
+		m, _ := multiSSO(t)
+		m.st.Drive().SetClock(func() time.Time { return time.Now().Add(ahead) })
+		users, end := m.st.Users(), time.Unix(time.Now().Unix(), 0)
+		signIn := func(sub string, at time.Time) error {
+			_, err := users.ApplyDirectoryUser(t.Context(), &store.DirectoryUser{Provider: "kysignon", Subject: sub, Username: sub, Active: true, OrgID: "org-a", SignedIn: at})
+			return err
+		}
+		remove := func(sub string, rev int64, at time.Time) {
+			t.Helper()
+			if err := users.RemoveBeforeCreate(t.Context(), sub, rev, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, sub := range []string{"dave", "erin"} {
+			remove(sub, 5, end.Add(700*time.Millisecond))
+			for _, before := range []time.Duration{2 * time.Second, time.Second, 0} {
+				if err := signIn(sub, end.Add(-before)); !errors.Is(err, store.ErrStale) {
+					t.Fatalf("Drive %s ahead: a sign-in %s before the end: %v", ahead, before, err)
+				}
+			}
+		}
+		remove("dave", 5, end.Add(time.Minute))
+		if err := signIn("dave", end.Add(time.Second)); err != nil {
+			t.Fatalf("Drive %s ahead: a sign-in after the end: %v", ahead, err)
+		}
+		remove("erin", 6, end.Add(time.Minute))
+		if err := signIn("erin", end.Add(time.Minute)); !errors.Is(err, store.ErrStale) {
+			t.Fatalf("Drive %s ahead: a sign-in before the newer end: %v", ahead, err)
 		}
 	}
 }
