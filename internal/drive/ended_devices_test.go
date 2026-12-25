@@ -30,6 +30,12 @@ func endedAccount(t *testing.T) *ended {
 	return &ended{t: t, st: st, d: st.Drive(), ann: signIn(t, st.Drive(), "ann", "sid-ann"), user: "ann", rev: 10}
 }
 
+// mfaReset is KyIdentity's word, signed now, that the person's second factor was reset.
+func (e *ended) mfaReset() error {
+	now := time.Now()
+	return e.st.Users().RevokeDirectoryCredentials(context.Background(), "sub-ann", now, fmt.Sprint(now.UnixNano()))
+}
+
 func (e *ended) link(grant string) string {
 	e.t.Helper()
 	token, _, err := redeemFor(e.t, e.d, e.ann, grant)
@@ -247,7 +253,7 @@ func TestExpiredLinkKeepsFilesOfAnActiveAccount(t *testing.T) {
 	}
 	ends := map[string]func(e *ended, id string) error{
 		"removed without a wipe": func(e *ended, id string) error { return e.d.RevokeDevice(ctx, "ann", id, false, false) },
-		"second factor reset":    func(e *ended, _ string) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") },
+		"second factor reset":    func(e *ended, _ string) error { return e.mfaReset() },
 		"signed out everywhere": func(e *ended, _ string) error {
 			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", now.Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: now.Add(time.Minute)})
 			return err
@@ -322,7 +328,7 @@ func TestOtherRevocationsDoNotWipe(t *testing.T) {
 		end  func(e *ended) error
 		told func(e *ended, when, token string)
 	}{
-		"second factor reset": {func(e *ended) error { return e.st.Users().RevokeDirectoryCredentials(ctx, "ann") }, (*ended).unknown},
+		"second factor reset": {(*ended).mfaReset, (*ended).unknown},
 		"signed out everywhere": {func(e *ended) error {
 			_, err := e.st.Sessions().EndLinkedDevices(ctx, "kysignon", "sub-ann", "", time.Now().Add(time.Second), drive.LinksRevoked, store.LogoutToken{JTI: "j", Expires: time.Now().Add(time.Minute)})
 			return err
