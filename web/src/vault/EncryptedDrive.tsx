@@ -677,7 +677,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const refusal: ReactNode = pin ? <section className="panel" role="alert" aria-labelledby="vault-pin-heading">
     <h2 id="vault-pin-heading">Warning: an encryption key changed</h2>
     <p className="alert alert-error">{pin.message}</p>
-    {pin.kind === 'key' && <div className="button-row"><button className="btn-danger" onClick={() => { session?.forgetPin('key', pin.id); setPin(null); if (session) void run(() => open(session)); }}>Trust the new key</button></div>}
+    {pin.kind === 'key' && <div className="button-row"><button className="btn-danger" onClick={() => { session?.acceptKey(pin.id, pin.fingerprint); setPin(null); if (session) void run(() => open(session)); }}>Trust the new key</button></div>}
   </section>
     : ack ? <section className="panel" role="alert" aria-labelledby="vault-ack-heading">
       <h2 id="vault-ack-heading">This workspace was restored</h2>

@@ -5,6 +5,7 @@ import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUN
 import type { Item, Kept } from './client';
 import { ClockWrong, toBase64, wrap } from './bridge';
 import type { Transport } from './bridge';
+import { KEY, plan } from './export';
 import { SeenRecord } from './seen';
 import type { Histories } from './history';
 import { HttpError, PAUSED } from '../pages/drive/client';
@@ -1030,7 +1031,6 @@ describe('vault client', () => {
     await s.reconcile();
     // u2 replaced their key with the recovery key: the log still pins the old one.
     fake.keys.set('u2', replaced);
-    s.forgetPin('key', 'u2');
     const chain = [{ sequence: 1, key: await fingerprint(old) }, { sequence: 2, key: await fingerprint(replaced) }];
     fake.recoveryChains.set('u2', chain);
     fake.histories = [];
@@ -1042,10 +1042,49 @@ describe('vault client', () => {
     // Nobody's key changed: no chain is fetched.
     fake.recoveryChains.clear();
     fake.keys.set('u2', old);
-    s.forgetPin('key', 'u2');
     fake.requests = [];
     await s.open(vault);
     expect(fake.requests.some(r => r.url.startsWith('/api/vault-recovery/'))).toBe(false);
+  });
+
+  it('trusts the one new key the person said yes to, also when the workspace then fails to open', async () => {
+    const { s, vault } = await readyVault();
+    const key = (n: string) => ({ recipient: `age1pq${n}`, signing: btoa(n) }), [a, b, c] = ['a', 'b', 'c'].map(key), prints = await Promise.all([a, b, c].map(fingerprint));
+    fake.keys.set('u2', a);
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'editor' }];
+    await s.reconcile();
+    const pinned = () => (JSON.parse(localStorage.getItem('kydrive-vault-pins:u1')!) as { keys: Record<string, string> }).keys.u2;
+    // shows has the workspace's list name another key for them.
+    const shows = (n: number) => { fake.keys.set('u2', [a, b, c][n]); for (const r of fake.records.get(vault)!) for (const m of r.state.members) if (m.user === 'u2') m.fingerprint = prints[n]; };
+    const pause = { stopped: () => false, waiting: () => {}, wait: async () => {} };
+    const planned = (accepted: string[] = []) => plan(s, [{ workspace: 'w1', vault, name: 'My files', accepted }], Infinity, pause);
+    const yes = `${KEY}u2:${prints[1]}`;
+    shows(1);
+    expect((await planned()).closed).toEqual([expect.objectContaining({ vault, ask: yes })]);
+    expect(pinned()).toBe(prints[0]);
+    // The opening after the yes gets no answer: the accepted key stays pinned.
+    let asked = 0;
+    const second = (then: () => void) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/api/vault-keys/u1') && ++asked > 1) then();
+      return fake.fetch(input, init);
+    });
+    second(() => { throw new TypeError('network'); });
+    expect((await planned([yes])).closed).toEqual([{ path: 'My files', reason: expect.any(String) }]);
+    expect(asked).toBeGreaterThan(1);
+    expect(pinned()).toBe(prints[1]);
+    // It shows a third key: that is another question, and not pinned.
+    s.acceptKey('u2', prints[0]);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await fake.fetch(input, init);
+      if (String(input).endsWith('/api/vault-keys/u2')) shows(2); // from the next opening on
+      return r;
+    });
+    expect((await planned([yes])).closed).toEqual([expect.objectContaining({ vault, ask: `${KEY}u2:${prints[2]}` })]);
+    expect(pinned()).toBe(prints[1]);
+    // The very key opens it.
+    vi.stubGlobal('fetch', fake.fetch);
+    shows(1);
+    expect((await planned()).closed).toEqual([]);
   });
 
   it('frees the stream handle of an interrupted download', async () => {
