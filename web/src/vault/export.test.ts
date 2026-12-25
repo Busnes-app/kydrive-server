@@ -33,7 +33,7 @@ class Files {
   list(parent: string) { return this.tree[this.current].filter(i => i.parent === parent); }
   all() { return this.tree[this.current]; }
   forgot: string[] = [];
-  forgetPin(kind: string, id: string) { this.forgot.push(`${kind} ${id}`); }
+  acceptKey(id: string, fingerprint: string) { this.forgot.push(`key ${id} ${fingerprint}`); }
   async recheck(v: string) { this.forgot.push(`record ${v}`); }
   async acknowledge(ack: string) { this.forgot.push(`restart ${ack}`); this.current = this.opened.at(-1)!; }
   async reachable() { this.up(); }
@@ -291,7 +291,7 @@ describe('save into a folder', () => {
     f.forgot = [];
     from(asks.slice());
     expect((await planned(f, [{ ...MINE[0], accepted }])).files).toHaveLength(2);
-    expect(f.forgot).toEqual(['key u2', 'record v1', 'restart h1']);
+    expect(f.forgot).toEqual(['key u2 fp2', 'record v1', 'restart h1']);
     // The same person's next key, a second refusal and a changed founder are asked about anew, or not at all.
     for (const [e, ask] of [[new PinChanged('changed', 'key', 'u2', 'fp3'), 'key:u2:fp3'], [new PinChanged('changed', 'vault', 'v1', 'fp3'), undefined]] as const) {
       from([e]);
