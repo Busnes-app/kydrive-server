@@ -3562,7 +3562,9 @@ describe('an upload whose page closed before its file was placed', () => {
     await closed(s, vault);
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/items/') ? Response.json({ error: 'Conflict' }, { status: 409 })
       : String(input).endsWith('/versions/1') ? Response.json({ error: 'Not found' }, { status: 404 }) : fake.fetch(input, init));
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0); // no waiting between its tries
     const again = await reopened(vault), left = await again.finishUploads();
+    random.mockRestore();
     expect(left.map(u => [u.name, u.gone])).toEqual([['Budget.xlsx', true]]);
     expect(notes()).toHaveLength(1); // until the person has seen it
     const before = posts('').length;
