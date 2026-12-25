@@ -35,7 +35,7 @@ func TestCORSNeverGrantsAnotherOrigin(t *testing.T) {
 	vaultSrv := api.NewServer(&vaultCfg, st)
 	vaultRoutes := append(slices.Clone(routes), []struct{ method, path string }{
 		{"OPTIONS", "/api/vaults/x/records"}, {"POST", "/api/vaults/x/records"}, {"GET", "/api/vault-keys/x"},
-		{"POST", "/api/vault-recovery"}, {"GET", "/api/vault-witness/" + strings.Repeat("a", 64)},
+		{"POST", "/api/vault-recovery"}, {"GET", "/api/vault-witness/" + strings.Repeat("a", 64)}, {"GET", "/api/vault-seen-witness/" + strings.Repeat("a", 64)},
 		{"POST", "/api/vault-browser/token"}, {"GET", "/api/vault/config"},
 		{"OPTIONS", "/api/vault-uploads/x"}, {"PUT", "/api/vault-uploads/x"},
 	}...)
@@ -47,6 +47,11 @@ func TestCORSNeverGrantsAnotherOrigin(t *testing.T) {
 		for _, rt := range server.routes {
 			checkOrigins(t, srv, cfg.Server.AppURL, rt.method, rt.path)
 		}
+	}
+	preflight := httptest.NewRequest("OPTIONS", "/api/vault-witness/x", nil)
+	preflight.Header.Set("Origin", cfg.Server.AppURL)
+	if allowed := serve(vaultSrv, preflight).Header().Get("Access-Control-Allow-Headers"); !slices.Contains(strings.Split(allowed, ", "), "KyDrive-Vault") {
+		t.Errorf("the vault page may not name the vault to a witness route: %q", allowed)
 	}
 	// Only ServeHTTP may set CORS headers: a new source must be reviewed against this test.
 	root := filepath.Join("..", "..")

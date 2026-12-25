@@ -131,11 +131,12 @@ type WorkspaceMember struct {
 // its workspace, groups expanded, with their workspace roles (rankSQL). An entitled account the
 // app is turned off for (UserPaused) is listed while it is in the vault, with its role there: a
 // manager's browser removes whoever this leaves out and rotates the key, and a pause must not.
+// gone are the vault's members whose account was erased: they come out first (noKeyForTheGone).
 // replayed are the sequences of the vault's records that a restore lost and a device gave back:
 // whom those took out, the browser adds again only when the manager says so.
-func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (workspace string, members []WorkspaceMember, replayed []int64, err error) {
-	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		workspace, members, replayed = "", []WorkspaceMember{}, []int64{}
+func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (workspace string, members []WorkspaceMember, gone []string, replayed []int64, err error) {
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
+		workspace, members, gone, replayed = "", []WorkspaceMember{}, nil, []int64{}
 		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		if err != nil {
 			return err
@@ -145,6 +146,9 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (wor
 			return vault.ErrMissing
 		}
 		if err != nil {
+			return err
+		}
+		if gone, err = goneMembers(ctx, tx, record); err != nil {
 			return err
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT id,name,r,status FROM (SELECT u.id AS id,COALESCE(NULLIF(u.display_name,''),u.username) AS name,`+rankSQL("u.id", "q.w")+` AS r,u.status AS status
@@ -189,7 +193,7 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (wor
 		}
 		return given.Err()
 	})
-	return workspace, members, replayed, err
+	return workspace, members, gone, replayed, err
 }
 
 // WorkspaceVault is the vault bound to workspace, or "".

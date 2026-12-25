@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -223,15 +224,21 @@ func RemoveOrgBlobs(st objects.Store, blobs []OrgBlob) error {
 }
 
 // OrphanGrace is the age SweepOrphans leaves every blob alone for: the longest a blob can wait
-// for its commit, or for the answer to one that was lost. S3 dates a multipart object from its
+// for its commit, or for the answer to one that was lost, and a quarter of an hour, as a write that
+// landed at the end of WriteFence still has its commit before it. S3 dates a multipart object from its
 // start, so a long upload is already old when it lands, but only multi-tenant installs use S3, and
 // there MaxWriteAge bounds it. A single-tenant blob is a local file, dated by its last write.
-func OrphanGrace() time.Duration { return WriteFence() }
+func OrphanGrace() time.Duration { return WriteFence() + 15*time.Minute }
 
 // SweepOrphans removes staging files left by a crash and blobs no version names. Only files
 // older than grace are touched, so an upload between its rename and its commit is safe; only
-// names WriteBlob creates are considered.
+// names WriteBlob creates are considered. It is ErrFilesHeld after a restore, until ReleaseFiles.
 func (s *Store) SweepOrphans(ctx context.Context, st objects.Store, grace time.Duration) (int, error) {
+	if restore, held, err := FilesHeld(ctx, s.db); err != nil {
+		return 0, err
+	} else if held {
+		return 0, fmt.Errorf("%w (%s)", ErrFilesHeld, restore)
+	}
 	removed := 0
 	err := objects.Each(ctx, st, func(st objects.Store) error {
 		n, err := s.sweepOrphans(ctx, st, grace)
@@ -243,6 +250,39 @@ func (s *Store) SweepOrphans(ctx context.Context, st objects.Store, grace time.D
 
 const orphanCheckBatch = 500
 
+// NamedBlobs is which of names, at most orphanCheckBatch of them, a row of the database names as stored
+// bytes, a checkpoint that is still being saved included.
+func NamedBlobs(ctx context.Context, q RowsQueryer, names []string) (map[string]bool, error) {
+	var ph strings.Builder
+	args := make([]any, len(names))
+	for i, name := range names {
+		if i > 0 {
+			ph.WriteByte(',')
+		}
+		ph.WriteByte('?')
+		ph.WriteString(strconv.Itoa(i + 1))
+		args[i] = name
+	}
+	in := ph.String()
+	rows, err := q.QueryContext(ctx, `SELECT blob FROM drive_versions WHERE blob IN (`+in+`)
+UNION SELECT blob FROM drive_vault_versions WHERE blob IN (`+in+`)
+UNION SELECT checkpoint_object FROM drive_vault_editor_blobs WHERE checkpoint_object IN (`+in+`) AND `+liveCheckpointCharge+`
+UNION SELECT blob FROM drive_public_links WHERE blob IN (`+in+`) AND released=0`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	named := make(map[string]bool, len(names))
+	for rows.Next() {
+		var blob string
+		if err := rows.Scan(&blob); err != nil {
+			return nil, err
+		}
+		named[blob] = true
+	}
+	return named, rows.Err()
+}
+
 // sweepOrphans sweeps one namespace, removing each orphan where it was listed.
 func (s *Store) sweepOrphans(ctx context.Context, st objects.Store, grace time.Duration) (int, error) {
 	cutoff := time.Now().Add(-grace)
@@ -251,36 +291,8 @@ func (s *Store) sweepOrphans(ctx context.Context, st objects.Store, grace time.D
 		if len(batch) == 0 {
 			return nil
 		}
-		var ph strings.Builder
-		args := make([]any, len(batch))
-		for i, name := range batch {
-			if i > 0 {
-				ph.WriteByte(',')
-			}
-			ph.WriteByte('?')
-			ph.WriteString(strconv.Itoa(i + 1))
-			args[i] = name
-		}
-		in := ph.String()
-		q := `SELECT blob FROM drive_versions WHERE blob IN (` + in + `)
-UNION SELECT blob FROM drive_vault_versions WHERE blob IN (` + in + `)
-UNION SELECT checkpoint_object FROM drive_vault_editor_blobs WHERE checkpoint_object IN (` + in + `) AND ` + liveCheckpointCharge + `
-UNION SELECT blob FROM drive_public_links WHERE blob IN (` + in + `) AND released=0`
-		rows, err := s.db.QueryContext(ctx, q, args...)
+		referenced, err := NamedBlobs(ctx, s.db, batch)
 		if err != nil {
-			return err
-		}
-		referenced := make(map[string]bool, len(batch))
-		for rows.Next() {
-			var blob string
-			if err := rows.Scan(&blob); err != nil {
-				rows.Close()
-				return err
-			}
-			referenced[blob] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
 			return err
 		}
 		for _, name := range batch {

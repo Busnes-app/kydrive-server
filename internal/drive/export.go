@@ -8,11 +8,15 @@ import (
 	"time"
 )
 
-// orgExportSchema is drive schema 63: whether KyIdentity's list lets the members of an org that is
-// not active sign in to take their data out (suitedir.Org.Export), and whether a device was linked
+// orgExportSchema is drive schema 63: the revision of the entry in KyIdentity's list that lets the members
+// of an org that is not active sign in to take their data out (suitedir.Org.Export), 0 for none; it counts
+// only while the org is at that revision, so a server that doesn't know the column ends it with the next
+// entry. And whether a device was linked
 // from such a sign-in. The device keeps that itself: its session's row may go before it does.
+// export_until is when that ends because the org is deleted (Unix seconds), 0 while unknown.
 // The index lets an erasure read the shares of one workspace alone (heirShares).
 const orgExportSchema = `ALTER TABLE drive_orgs ADD COLUMN export_allowed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_orgs ADD COLUMN export_until BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_devices ADD COLUMN export_only BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX drive_shares_workspace ON drive_shares(workspace);`
 
@@ -54,6 +58,12 @@ func exportSessionSQL(session string) string {
 	return `EXISTS(SELECT 1 FROM sessions xs WHERE xs.token_hash=` + session + ` AND xs.export_only)`
 }
 
+// liveExportSQL is true when it also has no logout's fence. What a new device is asks exportSessionSQL: one
+// that a logout is just ending must never pass for an ordinary sign-in.
+func liveExportSQL(session string) string {
+	return `EXISTS(SELECT 1 FROM sessions WHERE sessions.token_hash=` + session + ` AND sessions.export_only AND NOT ` + SessionFencedSQL + `)`
+}
+
 // ExportPrincipal is the sole exception to activePrincipal: an active member whose org is
 // scheduled for deletion, or suspended while KyIdentity still allows the export, enabled for Drive
 // and freshly mirrored. It grants no ordinary access.
@@ -63,12 +73,23 @@ func (s *Store) ExportPrincipal(ctx context.Context, user string) (bool, error) 
 	return ok, err
 }
 
+// ExportUntil is when user's org is deleted, for the export page to show; zero while KyIdentity named
+// no date.
+func (s *Store) ExportUntil(ctx context.Context, user string) (time.Time, error) {
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT o.export_until FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=?`, user).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && at == 0 {
+		return time.Time{}, nil
+	}
+	return time.Unix(at, 0).UTC(), err
+}
+
 // ExportPrincipalSQL is ExportPrincipal as a boolean SQL expression of the user ID expression
 // user, for a caller that reads it together with other rows.
 func ExportPrincipalSQL(user string) string { return exportPrincipal(user) }
 
 func exportPrincipal(user string) string {
-	return `(` + multiTenantSQL + ` AND EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=` + user + ` AND u.status='active' AND ` + orgStanding("o", `(o.status='deletion_scheduled' OR o.status='suspended' AND o.export_allowed=1)`) + `))`
+	return `(` + multiTenantSQL + ` AND EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=` + user + ` AND u.status='active' AND ` + orgStanding("o", `(o.status='deletion_scheduled' OR o.status='suspended' AND o.export_allowed>0 AND o.export_allowed=o.revision)`) + `))`
 }
 
 // PersonalExport is a snapshot of the caller's own My files, including trash and every

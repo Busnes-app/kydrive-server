@@ -1,4 +1,4 @@
-import { record } from '../pages/drive/client';
+import { record, response } from '../pages/drive/client';
 import { fromBase64, toBase64 } from './bridge';
 import type { Bridge } from './bridge';
 
@@ -95,11 +95,13 @@ export class SeenRecord {
   private set sub(v: string) { this.token.sub = v; }
 
   // identify asks KyDrive for the hex SHA-256 of the access token its relay attaches and the
-  // account's KyIdentity subject; false when this sign-in has none.
+  // account's KyIdentity subject; false when this sign-in has none, a failure when KyDrive takes
+  // nothing from this page any more.
   private async identify(): Promise<boolean> {
     if (this.signInAgain) return false;
     const r = await this.request('GET', `${RELAY}/token`).catch(() => null);
     if (r) await this.ended(r);
+    if (r?.status === 400) await response(r); // KyDrive's own word to a page older than itself: the page says it
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
     const ok = record(v) && typeof v.token_sha256 === 'string' && typeof v.sub === 'string' && v.sub !== '';
     this.tokenSHA256 = ok ? v.token_sha256 as string : '';
@@ -119,6 +121,7 @@ export class SeenRecord {
       let r: Response;
       try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...extra, ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
       if (await this.ended(r)) return null;
+      if (r.status === 400) await this.identify(); // KyIdentity's, unless KyDrive refuses this page itself
       if (r.status !== 401) return r;
     }
     return null;

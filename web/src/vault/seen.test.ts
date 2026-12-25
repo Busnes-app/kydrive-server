@@ -61,6 +61,17 @@ describe('seen-heads record', () => {
     expect(sent).toEqual([]);
   });
 
+  it('passes on that KyDrive takes nothing from a page this old, and keeps KyIdentity\'s own refusals', async () => {
+    const old = json({ error: 'KyDrive was updated. Reload the page to go on.' }, 400);
+    let updated = false;
+    const seen = new SeenRecord(bridge, ORIGIN, async (method, path, body, extra) => updated ? old.clone() : request('tok')(method, path, body, extra), relay);
+    serve(() => json({ error: 'bad' }, 400));
+    expect(JSON.parse(await seen.heads(read()))).toEqual({ available: false });
+    updated = true; // the page knows the token's hash by now
+    await expect(seen.heads(read())).rejects.toThrow('Reload the page');
+    await expect(new SeenRecord(bridge, ORIGIN, async () => old.clone(), relay).heads(read())).rejects.toThrow('Reload the page');
+  });
+
   it('reads the head\'s log page by page from its anchor, through the relay, signed over the token hash, with the floor', async () => {
     serve(url => {
       const log = Number(url.searchParams.get('log')), after = Number(url.searchParams.get('after'));

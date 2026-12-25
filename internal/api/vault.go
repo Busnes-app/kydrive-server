@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
@@ -35,7 +36,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("DELETE /api/vault-uploads/{sid}", s.vaultDevice(s.cancelVaultUpload))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/deletions", s.vaultDevice(s.deleteVaultFile))
 	s.mux.HandleFunc("GET /api/vaults/{id}/deletions", s.vaultDevice(s.vaultDeletions))
-	s.mux.HandleFunc("GET /api/vaults/{id}/purged", s.vaultDevice(s.vaultPurged))
+	s.mux.HandleFunc("GET /api/vaults/{id}/purged", s.vaultRead(s.vaultPurged))
 	s.mux.HandleFunc("POST /api/vaults/{id}/items/{item}", s.vaultDevice(s.postVaultOp))
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed", s.vaultRead(s.vaultFeed))
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", s.vaultRead(s.vaultFeedReceipts))
@@ -217,6 +218,8 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusServiceUnavailable, completionsBusy(w))
 	case errors.Is(err, drive.ErrPoolRefreshing):
 		s.writeError(w, http.StatusServiceUnavailable, storageGrantPending(w, err))
+	case qmark.Interrupted(err) != "", qmark.TimedOut(err): // nothing was kept
+		s.writeUnavailable(w, err)
 	default:
 		s.writeError(w, http.StatusServiceUnavailable, "Vault unavailable")
 	}

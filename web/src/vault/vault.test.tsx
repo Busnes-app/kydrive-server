@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, openFolders, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Item, Kept } from './client';
 import { ClockWrong, toBase64, wrap } from './bridge';
 import type { Transport } from './bridge';
+import { KEY, plan } from './export';
 import { SeenRecord } from './seen';
 import type { Histories } from './history';
 import { HttpError, PAUSED } from '../pages/drive/client';
@@ -152,13 +153,20 @@ describe('vault client', () => {
     expect(fake.runs.length - runs).toBe(7);
   });
 
-  it('counts the answers of a server with too much to do, for the download that waits for it', async () => {
+  it('counts the answers of a server that is away or has too much to do, for the download that waits for it', async () => {
     const { s } = await readyVault(), before = s.busy;
-    for (const status of [200, 429, 404, 503, 500]) {
+    for (const status of [200, 429, 404, 503, 500, 502]) {
       vi.stubGlobal('fetch', async () => Response.json({ error: 'x' }, { status }));
       await s.request('GET', '/api/vault-keys/u1').catch(() => {});
     }
-    expect(s.busy - before).toBe(2);
+    vi.stubGlobal('fetch', async () => { throw new TypeError('Failed to fetch'); });
+    await s.request('GET', '/api/vault-keys/u1').catch(() => {});
+    expect(s.busy - before).toBe(5);
+    // Also where a check makes something else of the answer, as of one 502 at the person's record.
+    fake.readSeen = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('/api/vault-seen-heads?') ? new Response('bad gateway', { status: 502 }) : fake.fetch(input, init));
+    await s.loadTree().catch(() => {});
+    expect(s.busy - before).toBeGreaterThan(5);
   });
 
   it('sends the record pin without holding up the write, its counter saved under the record lock first', async () => {
@@ -312,7 +320,7 @@ describe('vault client', () => {
         return new Response('proxy', { status });
       });
       const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept);
-      // Unsaved, a 5xx is tried again, a 409 is a change by somebody else, and a session that is gone is made anew.
+      // Unsaved, a 5xx is tried again, a 409 is a change by somebody else, and a 404 may be the session's own: it is asked.
       const refused = !saved && status < 500 && status !== 409 && !(what === 'version' && status === 404);
       vi.useFakeTimers({ toFake: ['setTimeout'] });
       try {
@@ -323,7 +331,7 @@ describe('vault client', () => {
         expect(kept.sending !== undefined).toBe(refused && what === 'item');
         if (refused) await send();
       } finally { vi.useRealTimers(); }
-      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(!saved && what === 'version' && status < 500 && status !== 409 ? 2 : 1);
+      expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(!saved && what === 'version' && status < 500 && status !== 409 && status !== 404 ? 2 : 1);
       expect(fake.requests.filter(r => r.method === 'POST' && r.url.endsWith('/complete'))).toHaveLength(1);
       expect(fake.requests.filter(r => r.method === 'POST' && r.url.includes('/items/'))).toHaveLength(1);
       expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
@@ -1023,7 +1031,6 @@ describe('vault client', () => {
     await s.reconcile();
     // u2 replaced their key with the recovery key: the log still pins the old one.
     fake.keys.set('u2', replaced);
-    s.forgetPin('key', 'u2');
     const chain = [{ sequence: 1, key: await fingerprint(old) }, { sequence: 2, key: await fingerprint(replaced) }];
     fake.recoveryChains.set('u2', chain);
     fake.histories = [];
@@ -1035,10 +1042,49 @@ describe('vault client', () => {
     // Nobody's key changed: no chain is fetched.
     fake.recoveryChains.clear();
     fake.keys.set('u2', old);
-    s.forgetPin('key', 'u2');
     fake.requests = [];
     await s.open(vault);
     expect(fake.requests.some(r => r.url.startsWith('/api/vault-recovery/'))).toBe(false);
+  });
+
+  it('trusts the one new key the person said yes to, also when the workspace then fails to open', async () => {
+    const { s, vault } = await readyVault();
+    const key = (n: string) => ({ recipient: `age1pq${n}`, signing: btoa(n) }), [a, b, c] = ['a', 'b', 'c'].map(key), prints = await Promise.all([a, b, c].map(fingerprint));
+    fake.keys.set('u2', a);
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'editor' }];
+    await s.reconcile();
+    const pinned = () => (JSON.parse(localStorage.getItem('kydrive-vault-pins:u1')!) as { keys: Record<string, string> }).keys.u2;
+    // shows has the workspace's list name another key for them.
+    const shows = (n: number) => { fake.keys.set('u2', [a, b, c][n]); for (const r of fake.records.get(vault)!) for (const m of r.state.members) if (m.user === 'u2') m.fingerprint = prints[n]; };
+    const pause = { stopped: () => false, waiting: () => {}, wait: async () => {} };
+    const planned = (accepted: string[] = []) => plan(s, [{ workspace: 'w1', vault, name: 'My files', accepted }], Infinity, pause);
+    const yes = `${KEY}u2:${prints[1]}`;
+    shows(1);
+    expect((await planned()).closed).toEqual([expect.objectContaining({ vault, ask: yes })]);
+    expect(pinned()).toBe(prints[0]);
+    // The opening after the yes gets no answer: the accepted key stays pinned.
+    let asked = 0;
+    const second = (then: () => void) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/api/vault-keys/u1') && ++asked > 1) then();
+      return fake.fetch(input, init);
+    });
+    second(() => { throw new TypeError('network'); });
+    expect((await planned([yes])).closed).toEqual([{ path: 'My files', reason: expect.any(String) }]);
+    expect(asked).toBeGreaterThan(1);
+    expect(pinned()).toBe(prints[1]);
+    // It shows a third key: that is another question, and not pinned.
+    s.acceptKey('u2', prints[0]);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const r = await fake.fetch(input, init);
+      if (String(input).endsWith('/api/vault-keys/u2')) shows(2); // from the next opening on
+      return r;
+    });
+    expect((await planned([yes])).closed).toEqual([expect.objectContaining({ vault, ask: `${KEY}u2:${prints[2]}` })]);
+    expect(pinned()).toBe(prints[1]);
+    // The very key opens it.
+    vi.stubGlobal('fetch', fake.fetch);
+    shows(1);
+    expect((await planned()).closed).toEqual([]);
   });
 
   it('frees the stream handle of an interrupted download', async () => {
@@ -1090,6 +1136,7 @@ describe('vault client', () => {
       put: async (u, v, h) => { if (!wiped.has(u)) kept.set(`${u}:${v}`, structuredClone(h)); },
       allow: async u => { wiped.delete(u); },
       forget: async u => { wiped.add(u); for (const k of kept.keys()) if (k.startsWith(u + ':')) kept.delete(k); },
+      drop: async (u, vaults) => { for (const v of vaults) kept.delete(`${u}:${v}`); },
     };
     return { kept, store };
   };
@@ -1330,7 +1377,7 @@ describe('vault client', () => {
 
   it('opens a workspace when the browser cannot save its history', async () => {
     const { vault } = await readyVault();
-    const broken: Histories = { get: async () => { throw new Error('blocked'); }, put: async () => { throw new Error('blocked'); }, forget: async () => { throw new Error('blocked'); }, allow: async () => { throw new Error('blocked'); } };
+    const broken: Histories = { get: async () => { throw new Error('blocked'); }, put: async () => { throw new Error('blocked'); }, forget: async () => { throw new Error('blocked'); }, allow: async () => { throw new Error('blocked'); }, drop: async () => { throw new Error('blocked'); } };
     await new VaultSession('u1', config, fake.bridge, location.origin, broken).open(vault);
   });
 
@@ -1500,7 +1547,7 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name).filter(n => n === 'mine')).toEqual(['mine']);
     // It is sent again by itself seven times, each time a while later; the eighth refusal is told.
     const other = () => s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'other' }, vault);
-    const settled = async (work: Promise<void>) => { const all = work.then(() => 'saved', (e: Error) => e.message); await elapse(all, 500, 200); return all; };
+    const settled = async (work: Promise<void>) => { const all = work.then(() => 'saved', (e: Error) => e.message); await elapse(all, 500, 20_000); return all; };
     vi.useFakeTimers({ toFake: ['setTimeout'] });
     try {
       conflicts = 8;
@@ -1782,6 +1829,42 @@ describe('vault client', () => {
     expect(s.takeLate()).toBe('');
   });
 
+  // The run that saw it has saved that it is over, so no later one names it again.
+  it.each(['moves', 'fails'])('says so also if the last look at the head %s once', async how => {
+    const { s, vault } = await readyVault(), id = crypto.randomUUID();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/items\//.test(String(input))) throw new TypeError('network');
+      return fake.fetch(input, init);
+    });
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    const add = async (file: string, intent?: string) => {
+      const list = fake.feed.get(vault) ?? [];
+      fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file, action: 'create', kind: 'folder', name: seal('one') }, intent: intent ?? crypto.randomUUID() }]);
+      await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
+    };
+    await add(id, fake.cancels[0]);
+    const was = fake.bridge.wait;
+    let ran = false, hit = 0;
+    fake.bridge.wait = async <T,>(action: string, input: unknown, t: Transport): Promise<T> => { const r = await was<T>(action, input, t); ran = true; return r; };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (ran && !hit && String(input).includes('/vault-witness/feed-')) {
+        hit++;
+        if (how === 'fails') return Response.json({ error: 'unavailable' }, { status: 503 });
+        await add(crypto.randomUUID());
+      }
+      return fake.fetch(input, init);
+    });
+    try {
+      if (how === 'fails') {
+        await expect(s.loadTree()).rejects.toThrow();
+        expect(s.takeLate()).toBe('');
+      }
+      await s.loadTree();
+    } finally { fake.bridge.wait = was; }
+    expect(hit).toBe(1);
+    expect([s.takeLate(), s.takeLate()]).toEqual(['A change you were told wasn\'t saved is there after all: one', '']);
+  });
+
   // Tried again, the person is told that it is saved: nothing else is said, and nothing is sent twice.
   for (const what of ['folder', 'file']) it(`finds a ${what} that came late by its next try, and sends nothing more`, async () => {
     const { s, vault } = await readyVault(), id = crypto.randomUUID(), step = what === 'folder' ? /\/items\// : /\/complete$/, kept: Kept = {};
@@ -1811,6 +1894,55 @@ describe('vault client', () => {
     await open();
     expect([s.list('').map(i => i.name), sent, s.takeLate()]).toEqual([['x'], 1, '']);
   });
+
+  // The server can save what it refused while the page waits: after the check that did not find it, or
+  // even after the next one, when only its session says so by being gone.
+  for (const replace of [false, true]) for (const when of ['before', 'after'] as const)
+    it(`takes ${replace ? 'a new version' : 'a new file'} that landed ${when} the next look at the feed for saved, and says nothing else`, async () => {
+      const { s, vault } = await readyVault(), why: string[] = [];
+      if (replace) await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+      const item = replace ? s.list('')[0] : undefined, call = vi.spyOn(fake.bridge, 'call');
+      let late: (() => Promise<Response>) | undefined, completions = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'POST' && url.endsWith('/complete') && !completions++) { late = () => fake.fetch(input, init); throw new TypeError('network'); }
+        // It lands just before the session is asked for: the feed was read by then.
+        if (when === 'after' && late && init?.method === 'GET' && /\/vault-uploads\//.test(url)) { const land = late; late = undefined; await land(); }
+        return fake.fetch(input, init);
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout'] });
+      try {
+        const done = s.upload(vault, '', new File(['two!'], 'a.txt'), 'a.txt', () => {}, item, (on, reason) => { if (on && reason) why.push(reason); });
+        done.catch(() => {});
+        await vi.waitFor(() => expect(why).toHaveLength(1));
+        if (when === 'before') { await late!(); late = undefined; }
+        await elapse(done);
+        await done;
+      } finally { vi.useRealTimers(); }
+      expect([call.mock.calls.filter(([action]) => action === 'sealBegin').length, completions]).toEqual([1, 1]);
+      expect(s.list('').map(i => [i.name, fake.versions.get(i.id)!.manifest.number])).toEqual([['a.txt', replace ? 2 : 1]]);
+      expect([why, s.takeLate()]).toEqual([[AGAIN], '']);
+    });
+
+  // Only the call that sent a change says that it is saved. Another change of the same item, asked for
+  // meanwhile, does not speak for it, and an item deleted for good still has its name.
+  for (const [action, next] of [['trash', 'move'], ['purge', '']] as const)
+    it(`names an item whose refused ${action} was saved after all${next && ', also when it is renamed next'}`, async () => {
+      const { s, vault } = await readyVault(), id = crypto.randomUUID();
+      await s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'plans' }, vault);
+      if (action === 'purge') await s.change({ Action: 'trash', Kind: 'folder', Item: id }, vault);
+      let late: (() => Promise<Response>) | undefined;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (late || !/\/items\//.test(String(input))) return fake.fetch(input, init);
+        late = () => fake.fetch(input, init);
+        throw new TypeError('network');
+      });
+      await expect(s.change({ Action: action, Kind: 'folder', Item: id }, vault)).rejects.toThrow('network');
+      expect(s.takeLate()).toBe('');
+      await late!();
+      if (next) await s.change({ Action: next, Kind: 'folder', Item: id, Parent: '', Name: 'other' }, vault); else await s.loadTree();
+      expect([s.takeLate(), s.takeLate()]).toEqual([`A change you were told wasn't saved is there after all: ${next ? 'other' : 'plans'}`, '']);
+    });
 
   it('opens nothing without Web Locks: even a read saves floors another tab could lower', async () => {
     const { s, vault } = await readyVault();
@@ -2115,6 +2247,33 @@ describe('vault client', () => {
     expect(fake.replays).toHaveLength(0);
     expect(fake.confirms).toHaveLength(0);
     expect(s.list('')).toEqual([]); // still readable
+    // It says so at once to whoever writes, and sends nothing: trying again would not help.
+    const before = fake.requests.length, id = crypto.randomUUID();
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'x' }, vault)).rejects.toThrow('It is read-only until a manager');
+    expect(fake.requests.slice(before).filter(r => r.method === 'POST' && r.url.includes('/items/'))).toEqual([]);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && String(input).endsWith('/uploads') ? Response.json({ error: 'Vault restored' }, { status: 409 }) : fake.fetch(input, init));
+    await expect(s.upload(vault, '', new File(['x'], 'x'), 'x', () => {})).rejects.toThrow('It is read-only until a manager');
+  });
+
+  it('says that the page has to be reloaded when KyDrive takes nothing from it any more', async () => {
+    const { s } = await readyVault();
+    fake.readSeen = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/api/vault-seen-heads') ? Response.json({ error: 'KyDrive was updated. Reload the page to go on.' }, { status: 400 }) : fake.fetch(input, init));
+    await expect(s.loadTree()).rejects.toThrow('Reload the page to go on');
+  });
+
+  it('continues the history it has after a change that somebody else was first to', async () => {
+    const { s, vault } = await readyVault();
+    const make = (name: string) => s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: name }, vault);
+    await make('zero'); await make('one');
+    let refused = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && /\/items\//.test(String(input)) && !refused++ ? Response.json({ error: 'Vault state changed' }, { status: 409 }) : fake.fetch(input, init));
+    const before = fake.requests.length;
+    await make('two');
+    const feeds = fake.requests.slice(before).filter(r => /\/feed\?/.test(r.url));
+    expect(refused).toBe(2);
+    expect(feeds.length).toBeGreaterThan(0);
+    expect(feeds.filter(r => r.url.endsWith('after=0'))).toEqual([]);
   });
 
   it('keeps a restored workspace closed for a non-manager on a hosted server', async () => {
@@ -2241,6 +2400,21 @@ describe('vault client', () => {
     const before = fake.records.get(vault)!.length;
     await expect(s.reconcile()).rejects.toThrow('only changed by hand');
     expect(fake.records.get(vault)!.length).toBe(before);
+  });
+
+  it('takes erased people out before any other change, although the server gives each one a new key', async () => {
+    const { s, vault } = await readyVault();
+    const person = (user_id: string, role = 'editor') => ({ user_id, name: user_id, role });
+    for (const u of ['a1', 'b2', 'c3', 'd4', 'e5']) fake.keys.set(u, { recipient: 'age1pq' + u, signing: 'dTI=' });
+    fake.members = [person('u1', 'manager'), ...['a1', 'b2', 'c3', 'd4'].map(u => person(u))];
+    await s.reconcile();
+    const before = fake.records.get(vault)!.length;
+    fake.members = [person('u1', 'manager'), person('a1', 'reader'), person('e5')]; // b2 left; c3 and d4 were erased
+    fake.gone = ['c3', 'd4'];
+    await s.reconcile();
+    const recs = fake.records.get(vault)!, left = recs.slice(before - 1).map(r => r.state.members.map(m => m.user).sort().join(' '));
+    expect(recs.slice(before).map(r => r.change)).toEqual(['remove', 'remove', 'remove', 'role', 'add']);
+    expect(left).toEqual(['a1 b2 c3 d4 u1', 'a1 b2 d4 u1', 'a1 b2 u1', 'a1 u1', 'a1 u1', 'a1 e5 u1']);
   });
 
   it('finishes a restore although the people of the workspace changed since the backup', async () => {
@@ -3363,7 +3537,7 @@ describe('an upload whose page closed before its file was placed', () => {
     expect(notes()).toHaveLength(1);
     locks = new FakeLocks(); // the browser frees a closed page's locks
     const again = await reopened(vault), before = posts('').length, [left, ...more] = await again.finishUploads();
-    expect([left, more]).toEqual([{ note: notes()[0], id: left.id, parent, name: 'Budget.xlsx', again: true }, []]);
+    expect([left, more]).toEqual([{ note: notes()[0], vault, id: left.id, parent, name: 'Budget.xlsx', again: true }, []]);
     expect(posts('').slice(before).filter(r => /\/(items|uploads)/.test(r.url))).toEqual([]);
     again.forgetUpload(left);
     expect(await again.finishUploads()).toEqual([]);
@@ -3425,6 +3599,212 @@ describe('an upload whose page closed before its file was placed', () => {
     expect(notes()).toEqual([]);
   });
 
+  const shownIn = (vault: string, over: Partial<Workspace> = {}) => <EncryptedDrive workspace={ws({ vault, ...over })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />;
+  async function page(vault: string, over: Partial<Workspace> = {}) {
+    resetVaultSession();
+    const view = render(shownIn(vault, over));
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    return view;
+  }
+
+  it('belongs to its own workspace, whatever is open when the person decides', async () => {
+    for (const way of ['Choose another folder', 'Discard', 'Choose Budget.xlsx again'] as const) {
+      const { s, vault } = await readyVault(), team = await s.createWorkspaceVault('w2');
+      await s.open(vault); await s.loadTree();
+      if (way === 'Choose Budget.xlsx again') await closed(s, vault, '', /\/complete$/);
+      else {
+        const parent = await folder(s, vault, 'Plans');
+        await closed(s, vault, parent);
+        await (await reopened(vault)).change({ Action: 'trash', Kind: 'folder', Item: parent }, vault);
+      }
+      const { rerender } = await page(vault);
+      fireEvent.click(await screen.findByRole('button', { name: way }));
+      if (!way.startsWith('Choose B')) expect(screen.getByRole('dialog')).toBeTruthy();
+      rerender(shownIn(team, { id: 'w2', name: 'Team' }));
+      await screen.findByRole('heading', { name: 'Team' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+      const input = await screen.findByLabelText('Choose the file again');
+      expect(screen.queryByText(/Budget\.xlsx/)).toBeNull();
+      fireEvent.change(input, { target: { files: [new File(['private'], 'Budget.xlsx')] } });
+      await new Promise(r => setTimeout(r, 30));
+      expect(notes()).toHaveLength(1);
+      expect(posts(`/api/vaults/${team}/items/`).concat(posts(`/api/vaults/${team}/files/`))).toEqual([]);
+      cleanup(); localStorage.clear(); fake = new FakeVault(); fake.keyFP = await fingerprint({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' }); vi.stubGlobal('fetch', fake.fetch);
+    }
+    // A click that was already under way finds another workspace open, too.
+    const { s, vault } = await readyVault(), team = await s.createWorkspaceVault('w2');
+    await s.open(vault); await s.loadTree();
+    const parent = await folder(s, vault, 'Plans');
+    await closed(s, vault, parent);
+    const again = await reopened(vault);
+    await again.change({ Action: 'trash', Kind: 'folder', Item: parent }, vault);
+    const [left] = await again.finishUploads();
+    await again.open(team);
+    await again.loadTree();
+    await expect(again.placeUpload(left, '')).rejects.toThrow(VaultChanged);
+    await expect(again.discardUpload(left)).rejects.toThrow(VaultChanged);
+    expect([notes().length, posts(`/api/vaults/${team}/items/`)]).toEqual([1, []]);
+  });
+
+  it('is not placed in a folder inside one in the trash, nor offered it', async () => {
+    const { s, vault } = await readyVault(), outer = await folder(s, vault, 'Plans'), inner = crypto.randomUUID();
+    await s.change({ Action: 'create', Kind: 'folder', Item: inner, Parent: outer, Name: 'Old' }, vault);
+    await folder(s, vault, 'Other');
+    await closed(s, vault, inner);
+    const again = await reopened(vault);
+    expect(openFolders(again.all()).map(f => f.name).sort()).toEqual(['Old', 'Other', 'Plans']);
+    await again.change({ Action: 'trash', Kind: 'folder', Item: outer }, vault);
+    expect(again.all().find(i => i.id === inner)!.state).toBe('live');
+    expect(openFolders(again.all()).map(f => f.name)).toEqual(['Other']);
+    const [left] = await again.finishUploads();
+    expect(left.name).toBe('Budget.xlsx');
+    await expect(again.placeUpload(left, inner)).rejects.toThrow('This folder is gone');
+    expect(notes()).toHaveLength(1);
+    await page(vault);
+    fireEvent.click(await screen.findByRole('button', { name: 'Choose another folder' }));
+    expect(within(await screen.findByLabelText('Folder')).getAllByRole('option').map(o => o.textContent)).toEqual(['My files', 'My files / Other']);
+  });
+
+  it('is done once it was in a folder, also when it was deleted for good since', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault, '', /\/items\//, true);
+    const other = await reopened(vault), [item] = other.list('');
+    await other.change({ Action: 'trash', Kind: 'file', Item: item.id }, vault);
+    await other.change({ Action: 'purge', Kind: 'file', Item: item.id, Revision: 0 }, vault);
+    expect([other.all(), notes().length]).toEqual([[], 1]);
+    expect(await (await reopened(vault)).finishUploads()).toEqual([]);
+    expect(notes()).toEqual([]);
+  });
+
+  it('asks for one byte to learn whether the server still has it, and claims no reason when it does not', async () => {
+    const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
+    await closed(s, vault, parent);
+    await (await reopened(vault)).change({ Action: 'trash', Kind: 'folder', Item: parent }, vault);
+    const ranges: (string | null)[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/versions/1')) return fake.fetch(input, init);
+      ranges.push(new Headers(init?.headers).get('Range'));
+      return Response.json({ error: 'Not found' }, { status: 404 });
+    });
+    await page(vault);
+    expect(await screen.findByText('Budget.xlsx was uploaded, but the server no longer has it. Upload it again if you still need it.')).toBeTruthy();
+    expect(ranges).toEqual(['bytes=0-0']);
+    fireEvent.click(screen.getByRole('button', { name: 'OK' }));
+    await waitFor(() => expect(notes()).toEqual([]));
+  });
+
+  it('takes another free name when somebody else takes the one it was signed with', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault);
+    const again = await reopened(vault);
+    let first = true;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'POST' || !String(input).includes('/items/') || !first) return fake.fetch(input, init);
+      first = false;
+      const list = fake.feed.get(vault)!, op = fake.bridge.call<typeof list[0]['op']>('treeChange', { Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Budget.xlsx' });
+      fake.feed.set(vault, [...list, { seq: list.length + 1, op }]);
+      return Response.json({ error: 'Vault state changed' }, { status: 409 });
+    });
+    expect(await again.finishUploads()).toEqual([]);
+    expect(again.list('').map(i => [i.name, i.kind]).sort()).toEqual([['Budget (2).xlsx', 'file'], ['Budget.xlsx', 'folder']]);
+    expect(notes()).toEqual([]);
+  });
+
+  it('is discarded in full by the next try when the first stopped between its two steps', async () => {
+    const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
+    await closed(s, vault, parent);
+    const again = await reopened(vault);
+    await again.change({ Action: 'trash', Kind: 'folder', Item: parent }, vault);
+    const [left] = await again.finishUploads(), at = () => again.all().filter(i => i.kind === 'file').map(i => i.state);
+    let writes = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => init?.method === 'POST' && String(input).includes('/items/') && ++writes === 2 ? Response.json({ error: 'no' }, { status: 403 }) : fake.fetch(input, init));
+    await expect(again.discardUpload(left)).rejects.toThrow('no');
+    expect([at(), notes().length]).toEqual([['live'], 1]);
+    await again.discardUpload(left);
+    expect([at(), notes(), writes]).toEqual([['trashed'], [], 3]); // placed once
+  });
+
+  it('leaves no note of an upload that failed for good, and one again of its next try', async () => {
+    const { s, vault } = await readyVault(), kept: Kept = {}, file = new File(['private'], 'Budget.xlsx');
+    let refusing = true;
+    const during: number[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/complete')) return fake.fetch(input, init);
+      during.push(notes().length);
+      return refusing ? Response.json({ error: 'Vault state changed' }, { status: 409 }) : fake.fetch(input, init);
+    });
+    const send = () => s.upload(vault, '', file, 'Budget.xlsx', () => {}, undefined, undefined, undefined, kept).then(() => 'saved', (e: Error) => e.message);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const work = send();
+      await elapse(work, 1_000, 20_000);
+      expect(await work).toContain('the workspace keeps changing');
+      expect(notes()).toEqual([]);
+      refusing = false;
+      const next = send();
+      await elapse(next, 1_000, 20_000);
+      expect(await next).toBe('saved');
+    } finally { vi.useRealTimers(); }
+    expect(new Set(during)).toEqual(new Set([1]));
+    expect(notes()).toEqual([]);
+  });
+
+  it('is forgotten when the server ended this browser\'s link, and not noted after a sign-out in another tab', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault);
+    localStorage.setItem('kydrive-vault-upload:u2:other:x', 'y');
+    const again = await reopened(vault);
+    vi.stubGlobal('fetch', async () => Response.json({ error: 'device_revoked', wipe: false }, { status: 401 }));
+    await expect(again.sync()).rejects.toThrow();
+    expect(notes()).toEqual(['kydrive-vault-upload:u2:other:x']);
+    vi.stubGlobal('fetch', fake.fetch);
+    const open = await reopened(vault);
+    await lockVaultSession(); // another tab: this page's session goes on
+    await closed(open, vault);
+    expect(notes()).toEqual([]);
+  });
+
+  it('never stops a sign-out, not even without browser storage', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    const s = await vaultSession('u1', config);
+    await s.unlock(PASSPHRASE);
+    await s.open(vault);
+    const blocked = () => { throw new DOMException('denied', 'SecurityError'); };
+    vi.stubGlobal('localStorage', new Proxy({}, { get: blocked, set: blocked, ownKeys: blocked }));
+    try { await expect(lockVaultSession()).resolves.toBeUndefined(); } finally { vi.unstubAllGlobals(); }
+    expect(s.isUnlocked()).toBe(false);
+    resetVaultSession();
+    vi.stubGlobal('fetch', fake.fetch);
+    await vaultSession('u1', config);
+    const call = fake.bridge.call.bind(fake.bridge);
+    vi.spyOn(fake.bridge, 'call').mockImplementation(((action: string, input?: unknown) => { if (action === 'lock') throw new Error('crashed'); return call(action, input); }) as typeof fake.bridge.call);
+    await expect(lockVaultSession()).resolves.toBeUndefined();
+  });
+
+  it('says what a person who may only read by now can still do', async () => {
+    const { s, vault } = await readyVault();
+    await closed(s, vault);
+    role('reader');
+    await page(vault, { role: 'reader' });
+    expect(await screen.findByText('Budget.xlsx was uploaded, but you can\'t add files here any more. A file in no folder is deleted after 30 days.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Choose another folder' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Discard' })).toBeTruthy();
+  });
+
+  it('says that the folder is gone when the file has to be chosen again', async () => {
+    const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
+    await closed(s, vault, parent, /\/complete$/);
+    await (await reopened(vault)).change({ Action: 'trash', Kind: 'folder', Item: parent }, vault);
+    await page(vault);
+    expect(await screen.findByText('Please choose Budget.xlsx again. Its upload did not finish, and its folder is gone, so it goes to My files.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Choose Budget.xlsx again' }));
+    fireEvent.change(screen.getByLabelText('Choose the file again'), { target: { files: [new File(['private'], 'Budget.xlsx')] } });
+    expect(await screen.findByRole('button', { name: 'Budget.xlsx' })).toBeTruthy();
+    expect(notes()).toEqual([]);
+  });
+
   it('shows what can\'t be placed, with both ways out', async () => {
     const { s, vault } = await readyVault(), parent = await folder(s, vault, 'Plans');
     await closed(s, vault, parent);
@@ -3433,7 +3813,7 @@ describe('an upload whose page closed before its file was placed', () => {
     render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
-    expect(await screen.findByText('Budget.xlsx was uploaded, but its folder is gone.')).toBeTruthy();
+    expect(await screen.findByText('Budget.xlsx was uploaded, but its folder is gone. A file in no folder is deleted after 30 days. Choose another folder for it, or discard it.')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Discard' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Choose another folder' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Place here' }));

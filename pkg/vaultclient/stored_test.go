@@ -314,7 +314,7 @@ func ruled(path string, standard bool) bool {
 // module is built from, assembly included; comments and layout do not count, compiler directives do. The
 // digest is that of the Go release in go.mod, which builds the module: another one here says nothing.
 func TestStoredRulesVersion(t *testing.T) {
-	const want = "3 45c6e878cf36c0ae37c38828925a265a893523435e266cadee7aa5519664ea0c"
+	const want = "3 c51e5af72612848d734ce7439bea595e9705438d002ca667fa542c42fbbe81ba"
 	list := func(args ...string) *json.Decoder {
 		cmd := exec.Command("go", append([]string{"list", "-json=ImportPath,Standard,Dir,GoFiles,SFiles,CgoFiles"}, args...)...)
 		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0", "GOFLAGS=")

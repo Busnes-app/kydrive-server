@@ -716,7 +716,11 @@ func resealPin(ctx context.Context, db *sql.DB, bucket *objects.Bucket, deployme
 		return "", err
 	}
 	dst := bucket.Store(prefix)
-	v, err := drive.WriteBlobContext(ctx, dst, keys, src, max(f.Size, 1))
+	// A copy ends as a request's write does. Its journal record holds the date of every erasure in its org
+	// until then.
+	write, cancel := context.WithTimeout(ctx, drive.MaxWriteAge)
+	v, err := drive.WriteBlobContext(write, dst, keys, src, max(f.Size, 1))
+	cancel()
 	src.Close()
 	if err != nil {
 		return "", err // a failed or uncertain write stays journalled; settle hides it

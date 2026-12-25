@@ -435,6 +435,90 @@ func TestVaultWorkspaceMembers(t *testing.T) {
 	w.call(third, "GET", "/api/vaults/"+id+"/workspace-members", nil, 404) // not a vault member
 }
 
+// TestErasedMemberComesOutFirst: from the moment an account's erasure is recorded, its member is named in
+// gone, no new vault key is taken that is wrapped for them, and their recovery copy is deleted.
+func TestErasedMemberComesOutFirst(t *testing.T) {
+	t.Parallel()
+	w := newWorkspaceVault(t, "manager", "editor")
+	id := w.head.Vault
+	w.bind(w.mgrA, id, w.ws, 204)
+	gone := func() []string {
+		t.Helper()
+		var got struct{ Gone []string }
+		if err := json.Unmarshal(w.call(w.mgrA, "GET", "/api/vaults/"+id+"/workspace-members", nil, 200).Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Gone
+	}
+	if g := gone(); g == nil || len(g) != 0 {
+		t.Fatalf("gone before: %v", g)
+	}
+	db := testdbOpen(w.uploadVault)
+	for _, q := range []string{
+		`UPDATE users SET sso_provider='kysignon',sso_subject='sub-zed' WHERE id='usr_upzed'`,
+		`INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,recovery_copy,keyring_envelope) SELECT org_id,id,1,'{}','copy','envelope' FROM users WHERE id IN ('usr_upzed','usr_upmgr')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.st.Users().EraseDirectoryUser(t.Context(), "sub-zed", w.org, 1); err != nil {
+		t.Fatal(err)
+	}
+	if g := gone(); !slices.Equal(g, []string{"usr_upzed"}) {
+		t.Fatalf("gone: %v", g)
+	}
+	if n := w.count(`SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='usr_upzed' AND recovery_copy IS NULL AND keyring_envelope=''`); n != 1 {
+		t.Fatal("the erased account's recovery copy is still here")
+	}
+	if n := w.count(`SELECT COUNT(*) FROM drive_vault_recovery WHERE user_id='usr_upmgr' AND recovery_copy IS NOT NULL AND keyring_envelope<>''`); n != 1 {
+		t.Fatal("somebody else's recovery copy went")
+	}
+	rotate, _ := w.reroling("usr_upzed", vault.Editor, map[string]*age.HybridIdentity{"usr_upmgr": w.mgrAge, "usr_upzed": w.edAge})
+	rotate.Change, rotate.Target = "rotate", ""
+	w.try(rotate, 409)
+	w.remove()
+	if g := gone(); len(g) != 0 {
+		t.Fatalf("gone after: %v", g)
+	}
+}
+
+// TestDeletedMemberComesOutFirst: the same on a self-hosted server, where a deleted account has no row
+// left. Another member's new role waits until they are out; their removal is taken.
+func TestDeletedMemberComesOutFirst(t *testing.T) {
+	t.Parallel()
+	w := newWorkspaceVault(t, "manager", "editor")
+	if w.cfg.Database.Tenancy == "multi" {
+		t.Fatal("not a self-hosted server")
+	}
+	thirdAge := mustAge(t)
+	key := drive.VaultKey{Recipient: thirdAge.Recipient().String(), Signing: mustHybrid(t).Public().Bytes()}
+	w.call(linkSigned(t, w.srv, loginAs(t, w.srv, w.st, "upthird", "user"), api.DeviceOriginForTest(w.srv)), "PUT", "/api/vault-keys", vaultJSON(key), 204)
+	w.group("team-third", "usr_upthird", "editor")
+	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
+	w.try(w.adding("usr_upthird", key.Fingerprint(), vault.Reader, thirdAge), 200)
+	if err := w.st.Users().DeleteUser(t.Context(), "usr_upzed"); err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Gone []string }
+	if err := json.Unmarshal(w.call(w.mgrA, "GET", "/api/vaults/"+w.head.Vault+"/workspace-members", nil, 200).Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Gone, []string{"usr_upzed"}) {
+		t.Fatalf("gone: %v", got.Gone)
+	}
+	ids := map[string]*age.HybridIdentity{"usr_upmgr": w.mgrAge, "usr_upzed": w.edAge, "usr_upthird": thirdAge}
+	r, _ := w.reroling("usr_upthird", vault.Editor, ids)
+	w.try(r, 409)
+	r, next := w.reroling("usr_upzed", vault.Editor, ids)
+	r.Change = "remove"
+	r.State.Members = slices.DeleteFunc(r.State.Members, func(m vault.Member) bool { return m.User == "usr_upzed" })
+	w.try(r, 200)
+	w.gen = next
+	r, _ = w.reroling("usr_upthird", vault.Editor, ids)
+	w.try(r, 200)
+}
+
 // TestBoundWorkspaceRefusesPlaintext: every plaintext way into a bound workspace answers 409
 // "This workspace is end-to-end encrypted"; the vault's ciphertext still goes in.
 func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
@@ -884,6 +968,12 @@ func TestWitnessRelaysServeOnlyTheCallersLogs(t *testing.T) {
 	for _, index := range []int64{0, 7, 4095} {
 		ask(fmt.Sprintf("their own record, log %d", index), v.ed, own("usr_upzed", v.edPrint, index), 200)
 	}
+	// The page checks what came before a new account key against the record under the earlier one.
+	if _, err := testdb.Open(t, v.cfg.Database).ExecContext(t.Context(), `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,key_fingerprint) VALUES(?,?,1,'{}','earlier')`, v.org, "usr_upzed"); err != nil {
+		t.Fatal(err)
+	}
+	ask("their record under an earlier key", v.ed, own("usr_upzed", "earlier", 3), 200)
+	ask("another person's earlier record", v.mgrA, own("usr_upzed", "earlier", 3), 404)
 	ask("no log of it", v.ed, own("usr_upzed", v.edPrint, 4096), 404)
 	ask("another person's record", v.ed, own("usr_upmgr", v.mgrPrint, 0), 404)
 	ask("no key yet", stranger, own("usr_upother", v.edPrint, 0), 404)
