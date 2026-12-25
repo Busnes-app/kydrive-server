@@ -173,11 +173,12 @@ class Already extends Error {}
 // note is where this browser remembers a new file's place (remind).
 type Sending = { id: string; manifest: Manifest; sealed?: Blob; url: string; offset: number; counted: boolean; sent: boolean; asked: boolean; saved: boolean; note?: string };
 // Unplaced is a finished upload whose file is in no folder and can't go where it belongs (finishUploads).
-// gone: the server deleted it, as it does after 30 days in no folder.
-export type Unplaced = { note: string; id: string; parent: string; name: string; gone?: boolean };
+// gone: the server deleted it, as it does after 30 days in no folder. again: the page closed before the
+// file was saved, and this browser no longer has it.
+export type Unplaced = { note: string; id: string; parent: string; name: string; gone?: boolean; again?: boolean };
 // Kept is what a retry of the same upload goes on with (upload). content is a digest of the file as it
 // was read first: sealed again, it has to be the same.
-export type Kept = { sending?: Sending; content?: string };
+export type Kept = { sending?: Sending; content?: string; note?: string };
 // FILE_CHANGED: the browser holds a file by reference, so what is there can change or go.
 export const FILE_CHANGED = 'The file on this computer was changed, moved or deleted, or can no longer be read, so it was not saved. Choose it again to upload it.';
 // CHECKING is shown while an upload that may be saved is checked again, and MAYBE_SAVED once the
@@ -1947,7 +1948,7 @@ export class VaultSession {
       kept.sending = undefined;
       if (url) await this.endSession(url);
     };
-    return this.saved(async () => {
+    return this.saved(() => this.noted(target, kept, async () => {
       for (;;) {
         const stops = this.stops;
         try {
@@ -1958,7 +1959,7 @@ export class VaultSession {
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
             this.repeating.delete(id);
             this.repeating.add(id = sending.id);
-            await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name });
+            await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name }, replace ?? { parent, name });
             kept.sending = undefined;
           });
         } catch (e) {
@@ -1974,7 +1975,12 @@ export class VaultSession {
           }
           if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops) {
             // What was sent and is known not to be saved is kept too: it only needs another place.
-            if (!unanswered(e) || !maybe && !s?.sent) { if (!maybe) await drop(); throw e; }
+            if (!unanswered(e) || !maybe && !s?.sent) {
+              if (!maybe) await drop();
+              // Told and refused: nothing is left to ask for at the next opening.
+              if (!maybe && !unanswered(e)) localStorage.removeItem(kept.note!);
+              throw e;
+            }
             if (checks === CHECK_AGAIN.length) throw new Error(maybe ? MAYBE_SAVED : (e as Error).message === NOT_THERE ? NOT_THERE : NOT_SAVED);
             if (!maybe) s!.counted = false;
             waiting = true;
@@ -1987,7 +1993,14 @@ export class VaultSession {
         paused(true);
         await pause(ORG_PAUSE);
       }
-    }).finally(() => { this.repeating.delete(id); went(); });
+    })).finally(() => { this.repeating.delete(id); went(); });
+  }
+
+  // noted holds a lock while a file is uploaded, so another tab doesn't take the note of it (remind) for
+  // one that a closed page left.
+  private async noted<T>(vault: string, kept: Kept, work: () => Promise<T>): Promise<T> {
+    kept.note ??= uploadName(this.user, vault) + crypto.randomUUID();
+    return navigator.locks.request(kept.note, { mode: 'exclusive' }, work);
   }
 
   private async seal(target: string, file: File, progress: (fraction: number) => void, replace: Item | undefined, kept: Kept): Promise<Sending> {
@@ -2012,7 +2025,7 @@ export class VaultSession {
     parts.push(new Blob([fromBase64(end.tail ?? '')]));
     const sealed = new Blob(parts);
     if (!record(end.manifest) || sealed.size !== end.manifest.size) throw new Error('The encrypted file does not match its signed size.');
-    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, sent: false, asked: false, saved: false };
+    return { id, manifest: end.manifest, sealed, url: '', offset: 0, counted: true, sent: false, asked: false, saved: false, note: kept.note };
   }
 
   // sign signs a sealed version for the verified head. A tree that has it needs no other.
@@ -2030,7 +2043,7 @@ export class VaultSession {
   // page asks for its turn and takes the lock, so nobody waits for more than that; the tail goes while
   // the completion's first check runs, which then serves as that write's check. s holds how far it
   // came: a paused upload is sent again from there.
-  private async send(vault: string, s: Sending, progress: (done: number) => void, place?: { parent: string; name: string }) {
+  private async send(vault: string, s: Sending, progress: (done: number) => void, place: { parent: string; name: string } | undefined, about: { parent: string; name: string }) {
     const { number, size, digest } = s.manifest;
     if (s.asked) { await this.sync(); this.landed(s); }
     if (!s.url && !s.saved) {
@@ -2041,6 +2054,7 @@ export class VaultSession {
       if (!record(start) || typeof start.id !== 'string' || typeof start.received !== 'number') throw invalid();
       s.url = `/api/vault-uploads/${start.id}`;
       s.offset = start.received;
+      this.remind(vault, s, about); // a page that closes from here on says which file to choose again
       progress(s.offset);
     } else if (!s.saved && !s.counted) {
       const at = await this.session(s);
@@ -2087,7 +2101,6 @@ export class VaultSession {
           return { Revision: signed = this.sign(s.manifest) };
         }, header => {
           s.sent = s.asked = true;
-          if (place) this.remind(vault, s, place);
           if (s.offset === size && s.counted) s.sealed = undefined; // the server confirmed every part
           return this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(signed), 'KyDrive-Vault-Checkpoint': checkpoint, 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; });
         }).catch(e => { if (e instanceof Already) return null; throw e; });
@@ -2106,9 +2119,9 @@ export class VaultSession {
     }));
   }
 
-  // remind notes where a new file belongs, sealed, before its version is saved: a page that closes
-  // between that and placing it would leave the file in no folder, where nobody finds it. An upload
-  // does not depend on it: without the note it only is as it was before there were any.
+  // remind notes where a file belongs, sealed, before its bytes are sent: a page that closes before they
+  // all are leaves only that, and one that closes between saving the version and placing a new file would
+  // leave it in no folder, where nobody finds it. An upload does not depend on the note.
   private remind(vault: string, s: Sending, place: { parent: string; name: string }) {
     const note = s.note ?? uploadName(this.user, vault) + crypto.randomUUID();
     try {
@@ -2132,6 +2145,7 @@ export class VaultSession {
       for (const note of notes) {
         const u = this.reminded(vault, note);
         if (!u) { localStorage.removeItem(note); continue; }
+        if (u.again) { if (await this.abandoned(note)) left.push(u); continue; }
         const there = u.parent === '' || this.all().some(i => i.id === u.parent && i.kind === 'folder' && i.state === 'live');
         if (!there || !this.canWrite()) { left.push(await this.cleared(vault, u)); continue; }
         try { await this.placeUpload(u, u.parent); } catch (e) {
@@ -2158,7 +2172,7 @@ export class VaultSession {
 
   private canWrite(): boolean { return this.role() === 'editor' || this.role() === 'manager'; }
 
-  // reminded is the upload a note is about while its version is saved and its file not placed.
+  // reminded is the upload a note is about until its version is saved and its file placed.
   private reminded(vault: string, note: string): Unplaced | null {
     const sealed = localStorage.getItem(note);
     if (sealed === null) return null;
@@ -2166,8 +2180,13 @@ export class VaultSession {
     try { v = JSON.parse(this.b.call<string>('localOpen', { Vault: vault, Device: this.deviceId(), Sealed: sealed })); } catch { return null; }
     if (!record(v) || !record(v.manifest) || typeof v.manifest.file !== 'string' || typeof v.parent !== 'string' || typeof v.name !== 'string') return null;
     const id = v.manifest.file;
-    return this.b.call<boolean>('treeHolds', v.manifest) && !this.all().some(i => i.id === id) ? { note, id, parent: v.parent, name: v.name } : null;
+    if (!this.b.call<boolean>('treeHolds', v.manifest)) return { note, id, parent: v.parent, name: v.name, again: true };
+    return this.all().some(i => i.id === id) ? null : { note, id, parent: v.parent, name: v.name };
   }
+
+  // abandoned is true for the note of an upload that no open page is still sending (noted).
+  private abandoned(note: string): Promise<boolean> { return navigator.locks.request(note, { ifAvailable: true }, async lock => lock !== null); }
+  forgetUpload(u: Unplaced) { localStorage.removeItem(u.note); }
 
   // placeUpload puts a finished upload into a folder ('' is the top), under a free name.
   async placeUpload(u: Unplaced, parent: string): Promise<void> {
@@ -2202,10 +2221,7 @@ export class VaultSession {
   // only still come at the head it was signed for; until then it stays open (settled).
   private landed(s: Sending) {
     s.saved = this.b.call<boolean>('treeHolds', s.manifest);
-    if (!s.saved) {
-      this.settled();
-      if (s.note) localStorage.removeItem(s.note);
-    }
+    if (!s.saved) this.settled();
     s.asked = false;
   }
 

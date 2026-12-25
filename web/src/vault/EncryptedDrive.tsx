@@ -474,12 +474,11 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // vault, the session refuses it once another is open, and a batch stops when its workspace
   // is left, also if somebody comes back to it. One the clock stopped waits, and begins again in
   // that visit only.
-  function upload(tree: Tree | Promise<Tree>, at = shown.current, during = visit.current): Promise<void> {
+  function upload(tree: Tree | Promise<Tree>, target = parent, at = shown.current, during = visit.current): Promise<void> {
     const s = session, { workspace: id, vault: dest } = at, here = () => shown.current.workspace === id && shown.current.vault === dest, left = () => !here() || visit.current !== during;
     if (!s || !dest || left()) return Promise.resolve();
     // Listed in the session's turn: during another's check the tree is empty.
     const list = () => { if (here()) showNow.current(s); };
-    const target = parent;
     return run(async () => {
       const { dirs, files } = await tree;
       if (left()) return;
@@ -500,7 +499,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
           names.set(under, new Set(there.map(i => i.name)));
           return { e, under, existing: there.find(i => i.state === 'live' && i.name === e.file.name) };
         });
-      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, at, during)); throw e; });
+      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, target, at, during)); throw e; });
       const clashes = taken.filter(x => x.existing);
       const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
       // The batch's own names are taken before the first file is sent, so none that is numbered gets
@@ -602,6 +601,10 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       void act((s, vault) => s.change({ Action: 'purge', Kind: item.kind, Item: item.id, Revision: 0 }, vault));
   };
 
+  // chooseFor is the upload whose file is chosen once more.
+  const chooseFor = useRef<Unplaced | null>(null);
+  const againInput = useRef<HTMLInputElement>(null);
+  const forget = (u: Unplaced) => { session?.forgetUpload(u); setUnplaced(us => us.filter(x => x !== u)); };
   const discardUpload = async (u: Unplaced) => {
     if (u.gone || await confirm({ title: `Discard ${u.name}?`, body: canEdit ? 'It goes to the trash, where you can restore it.' : 'It is in no folder, so nobody can open it. This browser then forgets it.', confirm: 'Discard', danger: true }))
       void act(async s => { await s.discardUpload(u); setUnplaced(us => us.filter(x => x !== u)); });
@@ -789,7 +792,11 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       </li>; })}</ul>
     </section>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
-    {unplaced.map(u => <div key={u.note} className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>
+    {unplaced.filter(u => u.again).map(u => <div key={u.note} className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>
+      <p>{`Please choose ${u.name} again. Its upload to ${folders.some(f => f.id === u.parent) ? folderPath(u.parent) : workspace.name} did not finish.`}</p>
+      <div className="button-row">{canEdit && <button className="btn-secondary" disabled={busy} aria-label={`Choose ${u.name} again`} onClick={() => { chooseFor.current = u; againInput.current?.click(); }}>Choose file</button>}<button className="btn-ghost" aria-label={`Forget ${u.name}`} onClick={() => forget(u)}>Leave it</button></div>
+    </div>)}
+    {unplaced.filter(u => !u.again).map(u => <div key={u.note} className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>
       <p>{u.gone ? `${u.name} was uploaded, but it was in no folder for 30 days, so it was deleted. Upload it again if you still need it.` : canEdit ? folders.some(f => f.id === u.parent) || !u.parent ? `${u.name} was uploaded, but it couldn't be put in its folder.` : `${u.name} was uploaded, but its folder is gone.` : `${u.name} was uploaded, but you can't add files here any more.`}</p>
       <div className="button-row">{canEdit && !u.gone && <button className="btn-secondary" disabled={busy} onClick={() => setPlaceIn({ upload: u, parent: '' })}>Choose another folder</button>}<button className={u.gone ? 'btn-secondary' : 'btn-danger-quiet'} disabled={busy} onClick={() => void discardUpload(u)}>{u.gone ? 'OK' : 'Discard'}</button></div>
     </div>)}
@@ -819,6 +826,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       {rolled?.canAccept && <div className="page-actions"><Menu label="Manage" trigger="primary" items={[{ label: 'Discard newer changes…', icon: <Trash2 size={16} />, danger: true, onSelect: () => void startDiscard() }]} /></div>}
       {ready && canEdit && <>
         <input ref={uploadInput} type="file" multiple hidden aria-label="Choose files to upload" onChange={e => { const chosen = Array.from(e.target.files ?? []); e.target.value = ''; void upload({ dirs: [], files: chosen.map(file => ({ dirs: [], file })) }); }} />
+        <input ref={againInput} type="file" hidden aria-label="Choose the file again" onChange={e => { const file = e.target.files?.[0], u = chooseFor.current; e.target.value = ''; if (!file || !u) return; forget(u); void upload({ dirs: [], files: [{ dirs: [], file }] }, folders.some(f => f.id === u.parent) ? u.parent : ''); }} />
         <input ref={folderInput} type="file" hidden aria-label="Choose folder to upload" {...{ webkitdirectory: '' }} onChange={e => { const chosen = e.target.files; if (chosen) { const tree = fromFolderInput(chosen); e.target.value = ''; void upload(tree); } }} />
       </>}
     </header>
