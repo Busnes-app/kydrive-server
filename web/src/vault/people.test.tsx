@@ -259,7 +259,8 @@ describe('people folders: the client', () => {
     });
 
   it('seals the file again for each key when people are taken out one after another', async () => {
-    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1'), member('cleo'), member('dan')]);
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1'), member('cleo'), member('dora')]);
+    fake.keys.set('dora', keyOf('dora'));
     const s = await opened(await ready()), lists = [[member('ben', 'manager'), member('u1'), member('cleo')], [member('ben', 'manager'), member('u1')]];
     let starts = 0;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
