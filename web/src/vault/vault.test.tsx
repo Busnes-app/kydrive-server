@@ -1767,6 +1767,42 @@ describe('vault client', () => {
     expect(s.takeLate()).toBe('');
   });
 
+  // The run that saw it has saved that it is over, so no later one names it again.
+  it.each(['moves', 'fails'])('says so also if the last look at the head %s once', async how => {
+    const { s, vault } = await readyVault(), id = crypto.randomUUID();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/items\//.test(String(input))) throw new TypeError('network');
+      return fake.fetch(input, init);
+    });
+    await expect(s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'one' }, vault)).rejects.toThrow('network');
+    const add = async (file: string, intent?: string) => {
+      const list = fake.feed.get(vault) ?? [];
+      fake.feed.set(vault, [...list, { seq: list.length + 1, op: { vault, file, action: 'create', kind: 'folder', name: seal('one') }, intent: intent ?? crypto.randomUUID() }]);
+      await fake.fetch(`/api/vault-witness/feed-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: list.length + 2 } }]) });
+    };
+    await add(id, fake.cancels[0]);
+    const was = fake.bridge.wait;
+    let ran = false, hit = 0;
+    fake.bridge.wait = async <T,>(action: string, input: unknown, t: Transport): Promise<T> => { const r = await was<T>(action, input, t); ran = true; return r; };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (ran && !hit && String(input).includes('/vault-witness/feed-')) {
+        hit++;
+        if (how === 'fails') return Response.json({ error: 'unavailable' }, { status: 503 });
+        await add(crypto.randomUUID());
+      }
+      return fake.fetch(input, init);
+    });
+    try {
+      if (how === 'fails') {
+        await expect(s.loadTree()).rejects.toThrow();
+        expect(s.takeLate()).toBe('');
+      }
+      await s.loadTree();
+    } finally { fake.bridge.wait = was; }
+    expect(hit).toBe(1);
+    expect([s.takeLate(), s.takeLate()]).toEqual(['A change you were told wasn\'t saved is there after all: one', '']);
+  });
+
   // Tried again, the person is told that it is saved: nothing else is said, and nothing is sent twice.
   for (const what of ['folder', 'file']) it(`finds a ${what} that came late by its next try, and sends nothing more`, async () => {
     const { s, vault } = await readyVault(), id = crypto.randomUUID(), step = what === 'folder' ? /\/items\// : /\/complete$/, kept: Kept = {};

@@ -1514,6 +1514,8 @@ export class VaultSession {
         throw why;
       }
       await settled();
+      // This run saved that it is over, so no later one names it again, whatever comes now.
+      if (r.late && !this.repeating.has(r.late)) this.late = { vault, item: r.late };
       // Another device's write between two of the early answers can look like a rollback. Only
       // answers asked for in order, with the whole feed, are believed when they refuse or ask to
       // acknowledge a restart, also the last that is behind. An unrecorded vault is one whose record had no answer,
@@ -1539,7 +1541,6 @@ export class VaultSession {
         continue;
       }
       if (r.code !== 'ack_required') this.acked = null;
-      if (r.late && !this.repeating.has(r.late)) this.late = { vault, item: r.late };
       await this.settle(vault, r, seen.full, seen.signInAgain);
       this.markReduced(vault, r, first);
       for (const [w, v] of this.made) if (v === vault) this.made.delete(w);
