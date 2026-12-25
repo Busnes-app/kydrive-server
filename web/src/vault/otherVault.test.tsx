@@ -307,14 +307,14 @@ describe('a workspace whose vault changed', () => {
     know('w9', 'known');
     rerender(page({ id: 'w9' }, { onBound }));
     await screen.findByText(/The server now shows none/);
-    expect(onBound).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(onBound).toHaveBeenCalledTimes(2)); // an effect of what is shown
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
     expect(onBound).toHaveBeenCalledTimes(3);
     rerender(page({ id: 'w8', role: 'reader' }, { onBound })); // one that is as it was
     await screen.findByText(/A manager of this workspace must open it once/);
     rerender(page({ id: 'w9' }, { onBound }));
     await screen.findByText(/The server now shows none/);
-    expect(onBound).toHaveBeenCalledTimes(4);
+    await waitFor(() => expect(onBound).toHaveBeenCalledTimes(4)); // an effect of what is shown
   });
 
   it('takes no choice while something else is under way', () => {
