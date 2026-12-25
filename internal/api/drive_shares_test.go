@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -92,4 +93,43 @@ func TestShareRoutes(t *testing.T) {
 	expect(send(t, srv, "DELETE", "/api/drive/shares/"+sh.ID, "", guest, "").Code, 403, "share holder removes share")
 	expect(send(t, srv, "DELETE", "/api/drive/shares/"+sh.ID, "", owner, "").Code, 204, "owner removes share")
 	expect(send(t, srv, "GET", "/api/drive/folders/"+folder.ID+"/children", "", guest, "").Code, 403, "children after unsharing")
+}
+
+// Somebody a single file is shared with has no list it is in. The file's own answer says all that the
+// owner's list does, for an app to check what it downloaded (digest).
+func TestSharedFileAnswersAsTheListDoes(t *testing.T) {
+	t.Parallel()
+	srv, st, _ := setupTestServer(t)
+	owner, guest := loginAs(t, srv, st, "owner", "user"), loginAs(t, srv, st, "guest", "user")
+	read := func(path string, as *http.Cookie, out any) {
+		t.Helper()
+		if got := send(t, srv, "GET", path, "", as, ""); got.Code != 200 || json.Unmarshal(got.Body.Bytes(), out) != nil {
+			t.Fatalf("%s: %d %s", path, got.Code, got.Body)
+		}
+	}
+	mine, err := st.Drive().EnsurePersonalWorkspace(t.Context(), "usr_owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := "/api/drive/workspaces/" + mine
+	if got := send(t, srv, "POST", files+"/uploads?name=draft.txt&revision=0&mtime=2020-01-02T03:04:05Z", "draft text", owner, ""); got.Code != 201 {
+		t.Fatalf("upload %d %s", got.Code, got.Body)
+	}
+	var list []map[string]any
+	read(files+"/files", owner, &list)
+	if len(list) != 1 || list[0]["digest"] == "" || list[0]["modified"] == list[0]["mtime"] {
+		t.Fatalf("list %v", list)
+	}
+	path := "/api/drive/files/" + list[0]["id"].(string)
+	if got := send(t, srv, "PUT", path+"/shares", `{"principal_kind":"user","principal_id":"usr_guest","role":"reader"}`, owner, ""); got.Code != 200 {
+		t.Fatalf("share %d %s", got.Code, got.Body)
+	}
+	var file map[string]any
+	read(path, guest, &file)
+	delete(list[0], "trashed") // a trashed file has no answer here
+	for k, want := range list[0] {
+		if got, ok := file[k]; !ok || got != want {
+			t.Errorf("%s: %v, the list says %v", k, got, want)
+		}
+	}
 }

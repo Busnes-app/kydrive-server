@@ -160,7 +160,7 @@ func TestRestoredFolderIsClosedOnAHostedServer(t *testing.T) {
 func TestRestoredFolderGivesItsRecordsOnlyToTheWorkspace(t *testing.T) {
 	t.Parallel()
 	v, ws := newHostedUploadVault(t), uuid.NewString()
-	execSQL(t, v,
+	execSQL(t, v, testGroups,
 		`INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES('`+ws+`','Team',1048576,'`+v.org+`')`,
 		`INSERT INTO groups(id,display_name,external_id,created_at,updated_at,org_id) VALUES('m','m','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'`+v.org+`'),('e','e','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'`+v.org+`')`,
 		`INSERT INTO group_members VALUES('m','usr_upmgr'),('e','usr_upzed')`,

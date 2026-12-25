@@ -20,6 +20,9 @@ import (
 	"github.com/google/uuid"
 )
 
+// GrantingMembers is what counts as membership in a server (not test) binary.
+func GrantingMembers() string { return grantingMembers(false) }
+
 func PurgeFileUnauthorized(ctx context.Context, s *Store, id string) ([]string, error) {
 	var blobs []string
 	err := s.transaction(ctx, func(tx *sql.Tx) (err error) {
@@ -403,7 +406,8 @@ func VaultFits(ctx context.Context, s *Store, org, id string, extra int64) error
 
 // Admit is the completion admission CompleteUpload and CompleteVaultUpload wait in.
 func Admit(ctx context.Context, s *Store, org, session string, size int64) (context.Context, func(), error) {
-	return s.admit(ctx, org, session, size)
+	ctx, done, _, err := s.admit(ctx, org, session, size)
+	return ctx, done, err
 }
 
 // AdmissionLookupErr exposes admissionLookupErr for unit testing. Test-only.
@@ -573,6 +577,9 @@ func SetSettleFor(s *Store, d time.Duration) { s.settleFor = d }
 // CommitErr is what a transaction on s returns when its COMMIT fails with err.
 func CommitErr(s *Store, err error) error { return s.commitErr(err) }
 
+// EraseBatch is how many files one transaction of an erasure deletes.
+const EraseBatch = eraseBatch
+
 // ExpireLink ends one linked device as a logout that only asks for a new sign-in does.
 func ExpireLink(ctx context.Context, s *Store, id string) error {
 	return ExecSQL(ctx, s, `UPDATE drive_devices SET revoked_at=?,wipe=? WHERE id=?`, s.nowTime().Unix(), linkExpired, id)
@@ -580,3 +587,9 @@ func ExpireLink(ctx context.Context, s *Store, id string) error {
 
 // Now is the store's time.
 func Now(s *Store) time.Time { return s.nowTime() }
+
+// The editor's waits for a storage report.
+const (
+	CheckpointPoolWait = checkpointPoolWait
+	HistoryPoolWait    = historyPoolWait
+)

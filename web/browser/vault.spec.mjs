@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
 
@@ -342,6 +342,60 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   // The cancelled write is kept for the vault's lifetime.
   const cancelled = JSON.parse(await tab2.evaluate(k => localStorage.getItem(k), key1.replace('kydrive-vault-intent:', 'kydrive-vault-cancelled:').replace(/:[0-9a-f]{32}$/, '')));
   expect(cancelled.writes).toContainEqual(expect.objectContaining({ head: intent.head }));
+  await context.close();
+});
+
+test('refuses a workspace whose encrypted folder the server no longer shows, and opens it again once it does', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  // What the server says of the workspace: another vault, none, or files that are not encrypted.
+  let shows = {};
+  const foreign = randomUUID(), asked = [], writes = [];
+  await context.route(/\/api\/drive\/workspaces(\?|$)/, async route => {
+    const answer = await route.fetch(), list = await answer.json();
+    await route.fulfill({ response: answer, json: list.map(w => ({ ...w, ...shows })) });
+  });
+  context.on('request', r => { if (r.url().includes(foreign)) asked.push(`${r.method()} ${r.url()}`); });
+  context.on('request', r => { if (r.method() !== 'GET' && /\/api\/(vaults|drive\/workspaces)\b/.test(r.url())) writes.push(r.url()); });
+  const tab = await context.newPage(), refusal = tab.getByRole('alert', { name: "This isn't the encrypted folder this browser knows" });
+  const open = async (as) => {
+    shows = as;
+    await tab.goto('/');
+    const passphrase = tab.getByLabel('Passphrase', { exact: true });
+    await expect(refusal.or(passphrase)).toBeVisible({ timeout: 20000 });
+    if (await passphrase.isVisible()) { await passphrase.fill(PASSPHRASE); await tab.getByRole('button', { name: 'Unlock' }).click(); }
+  };
+  const known = () => tab.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('kydrive-vault-workspace')).map(([k, v]) => [k.split(':')[0], v]));
+  const files = tab.getByRole('button', { name: 'New', exact: true });
+  await open({});
+  await expect(files).toBeVisible({ timeout: 20000 });
+  const before = await known();
+  expect(before).toEqual([['kydrive-vault-workspace', expect.stringMatching(/^[0-9a-f-]{36}$/)]]);
+
+  await open({ vault: '', items: 3 });
+  await expect(refusal.getByText('shows this workspace as not encrypted')).toBeVisible({ timeout: 20000 });
+  await expect(refusal.getByRole('button')).toHaveText(['Check again']);
+  await expect(tab.locator('input[type=file]')).toHaveCount(0);
+  await open({ vault: foreign, role: 'editor' });
+  await expect(refusal.getByText('shows a different one')).toBeVisible({ timeout: 20000 });
+  await expect(refusal.getByRole('button')).toHaveText(['Check again']);
+  await open({ vault: '', items: 0 });
+  await expect(refusal.getByText('shows none')).toBeVisible({ timeout: 20000 });
+  expect(writes.filter(u => !u.includes(before[0][1]))).toEqual([]); // no new vault
+  expect(asked).toEqual([]); // and nothing read from the other one
+  await refusal.getByRole('button', { name: 'Start a new encrypted folder…' }).click();
+  const dialog = tab.getByRole('dialog'), go = dialog.getByRole('button', { name: 'Start a new encrypted folder' });
+  await expect(go).toBeDisabled();
+  await tab.screenshot({ path: info.outputPath('refused.png') });
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  // The server shows it again: Check again is enough, and the browser still knows it.
+  shows = {};
+  await refusal.getByRole('button', { name: 'Check again' }).click();
+  await expect(files).toBeVisible({ timeout: 20000 });
+  expect(await known()).toEqual(before);
   await context.close();
 });
 

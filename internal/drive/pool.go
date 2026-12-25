@@ -50,10 +50,11 @@ const poolRetryCap = 11 * time.Second
 
 // RetryPool retries fn while it returns ErrPoolRefreshing, using short bounded backoff up to
 // poolRetryCap so concurrent writes wait out an in-flight storage-pool report instead of failing
-// with quota exceeded. Never call inside a database transaction; store methods themselves return
-// ErrPoolRefreshing immediately without sleeping.
-func RetryPool(ctx context.Context, fn func() error) error {
-	deadline := time.Now().Add(poolRetryCap)
+// with quota exceeded. Never call inside a database transaction or while holding an org's turn.
+func RetryPool(ctx context.Context, fn func() error) error { return retryPool(ctx, poolRetryCap, fn) }
+
+func retryPool(ctx context.Context, limit time.Duration, fn func() error) error {
+	deadline := time.Now().Add(limit)
 	for attempt := 0; ; attempt++ {
 		err := fn()
 		if !errors.Is(err, ErrPoolRefreshing) {

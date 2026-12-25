@@ -262,19 +262,7 @@ AND NOT EXISTS(SELECT 1 FROM drive_vaults v WHERE v.workspace=drive_workspaces.i
 			if err != nil {
 				return err
 			}
-			candidates, err := column(ctx, tx, `SELECT DISTINCT v.blob FROM drive_versions v JOIN drive_files f ON f.id=v.file_id WHERE f.workspace=?`, id)
-			if err != nil {
-				return err
-			}
-			counts, err := run(ctx, tx, id, []step{
-				// Rows left by the removed Euro-Office (D10), until a schema version drops the tables.
-				{"", `DELETE FROM drive_editor_saves WHERE key IN (SELECT key FROM drive_editor_documents WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?))`},
-				{"", `DELETE FROM drive_editor_documents WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-				{"", `DELETE FROM drive_editor_sessions WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-				{"versions", `DELETE FROM drive_versions WHERE file_id IN (SELECT id FROM drive_files WHERE workspace=?)`},
-				{"files", `DELETE FROM drive_files WHERE workspace=?`},
-				{"folders", `DELETE FROM drive_folders WHERE workspace=?`},
-			})
+			ids, counts, err := purgeItems(ctx, tx, id)
 			if err != nil {
 				return err
 			}
@@ -296,10 +284,6 @@ AND NOT EXISTS(SELECT 1 FROM drive_vaults v WHERE v.workspace=drive_workspaces.i
 			if err != nil {
 				return err
 			}
-			ids, err := unreferenced(ctx, tx, candidates)
-			if err != nil {
-				return err
-			}
 			b = inOrg(org, append(ids, vaultBlobs...))
 			return event(WithOrg(ctx, org), tx, "system", "workspace.purged", id+counts+rest)
 		})
@@ -311,13 +295,27 @@ AND NOT EXISTS(SELECT 1 FROM drive_vaults v WHERE v.workspace=drive_workspaces.i
 	return blobs, nil
 }
 
-// step is one statement over a workspace ID; a labelled step's row count goes into the event.
+// step is one statement over a workspace ID (runArgs: over the caller's parameters); a labelled step's row count goes into the event.
 type step struct{ label, query string }
 
 func run(ctx context.Context, tx *sql.Tx, workspace string, steps []step) (string, error) {
+	return runArgs(ctx, tx, steps, workspace)
+}
+
+// purgeItems deletes a workspace's files and folders, and returns the blobs left unreferenced.
+func purgeItems(ctx context.Context, tx *sql.Tx, workspace string) (blobs []string, counts string, err error) {
+	blobs, counts, _, err = purgeSet(ctx, tx, `SELECT f.id FROM drive_files f WHERE f.workspace=?1`, workspace)
+	if err != nil {
+		return nil, "", err
+	}
+	folders, err := run(ctx, tx, workspace, []step{{"folders", `DELETE FROM drive_folders WHERE workspace=?`}})
+	return blobs, counts + folders, err
+}
+
+func runArgs(ctx context.Context, tx *sql.Tx, steps []step, args ...any) (string, error) {
 	out := ""
 	for _, c := range steps {
-		res, err := tx.ExecContext(ctx, c.query, workspace)
+		res, err := tx.ExecContext(ctx, c.query, args...)
 		if err != nil {
 			return "", err
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
@@ -109,8 +110,9 @@ func admissionLookupErr(lookup context.Context, err error) error {
 // The first attempt ignores ctx's cancellation, so a free slot is taken even for a dropped
 // connection; later ones heed it. The returned context, which runs the work, ignores it (a
 // dropped connection must not waste a re-seal) but ends at the budget, after which the session
-// is still there to retry. done ends the lease.
-func (s *Store) admit(ctx context.Context, org, session string, size int64) (context.Context, func(), error) {
+// is still there to retry. done ends the work and the lease, free the lease alone: for work whose heavy
+// part is over.
+func (s *Store) admit(ctx context.Context, org, session string, size int64) (work context.Context, done, free func(), err error) {
 	waitCtx, ctx := ctx, context.WithoutCancel(ctx)
 	budget, giveUp := completionBudget(size), time.Now().Add(s.admission.Wait)
 	var lease int64
@@ -121,29 +123,29 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (con
 		timedOut := errors.Is(bounded.Err(), context.DeadlineExceeded) && waitCtx.Err() == nil
 		cancel()
 		if err != nil && !HasDomainRefusal(err) && (timedOut || time.Now().After(giveUp)) {
-			return nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
+			return nil, nil, nil, ErrBusy // the attempt outlasted the wait: the cell is busy
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if lease > 0 {
 			break
 		}
 		remaining := time.Until(giveUp)
 		if remaining <= 0 {
-			return nil, nil, ErrBusy
+			return nil, nil, nil, ErrBusy
 		}
 		if err := s.waitAdmission(waitCtx, remaining, admitPoll/2+rand.N(admitPoll)); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	work, cancel := context.WithTimeout(ctx, budget)
-	return work, func() {
-		cancel()
+	free = sync.OnceFunc(func() {
 		cleanup, stop := completionCleanup(ctx)
 		defer stop()
 		_, _ = s.db.ExecContext(cleanup, `DELETE FROM drive_completions WHERE session=? AND lease=?`, session, lease)
-	}, nil
+	})
+	return work, func() { cancel(); free() }, free, nil
 }
 
 func (s *Store) waitAdmission(ctx context.Context, remaining, poll time.Duration) error {

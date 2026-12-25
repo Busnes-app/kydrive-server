@@ -643,6 +643,37 @@ there.
 Until the first check of a vault it created has passed, the page refuses another vault for that
 workspace, and that vault for another workspace.
 
+**Which vault belongs to a workspace** is only the server's word too, so the browser remembers it
+(`kydrive-vault-workspace:<user>:<workspace>`), from the moment the files are shown: after a check that asks
+nothing, or after Open or Start. Cancel keeps nothing. From then on the page refuses, before it opens or
+creates anything:
+
+- another vault in that workspace, and that vault in another workspace;
+- no vault: the page makes no new one by itself;
+- a workspace shown as not encrypted, whatever the page has heard about encryption on this server. It never
+  shows the readable view there. Shared with me opens and offers nothing of such a workspace, and no readable
+  file is copied or moved into it.
+
+When it refuses, the page reads the list of workspaces once more by itself, once per chosen workspace.
+
+The way out is for managers, by their own choice, and only for the first two answers about the workspace
+itself (another vault, or none): they type the workspace's name. What they accept is the one vault they were
+shown, for as long as the page is unlocked, or one attempt to make a new one; if the server shows something
+else by then, they are asked again. A vault known in another workspace is refused without a question. The remembered vault stays until the files of the other one
+were shown, so a server that then calls the workspace readable is still refused. It then moves to an entry
+that nothing reads (`kydrive-vault-workspace-was:…`). Nothing is deleted on the server. A wipe removes both, and a tab still open then keeps nothing
+anew and shows no files.
+
+What this doesn't do:
+
+- It begins with the first opening in each browser. Before that, and after the browser's data was cleared,
+  the question above is all there is.
+- Who is a manager of a workspace that can't be opened is the server's word. The name to type and the words
+  are for the person, not against the server.
+- Other members have no way out in the page. If a vault is really lost, a manager starts a new one, and
+  every other browser that knew the old one has to clear this site's data and be linked again (a self-hosted
+  account needs its recovery key for that).
+
 A device that has a local floor uses it in every case. If the record (or, after row 5, its
 witness) is unavailable, the vault stays closed (§4.4).
 
