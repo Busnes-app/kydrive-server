@@ -693,6 +693,7 @@ export function installLocks(): FakeLocks {
 // writable got shows only after close, and a missing name is a NotFoundError. full: the disk is.
 export class FakeFolder {
   full = false;
+  refuses: (name: string) => boolean = () => false;
   private readonly at = new Map<string, Uint8Array>();
   private readonly dirs = new Set<string>(['']);
   constructor(files: Record<string, string> = {}) { for (const [p, c] of Object.entries(files)) this.write(p, c); }
@@ -701,7 +702,7 @@ export class FakeFolder {
   files(): Record<string, string> { return Object.fromEntries([...this.at].map(([p, c]) => [p, dec.decode(c)])); }
   get handle(): FileSystemDirectoryHandle { return this.dir(''); }
   private dir(path: string): FileSystemDirectoryHandle {
-    const join = (n: string) => path ? `${path}/${n}` : n, none = () => new DOMException('none', 'NotFoundError');
+    const join = (n: string) => { if (this.refuses(n)) throw new TypeError('Name is not allowed.'); return path ? `${path}/${n}` : n; }, none = () => new DOMException('none', 'NotFoundError');
     return {
       getDirectoryHandle: async (n: string, o?: { create?: boolean }) => { const p = join(n); if (!this.dirs.has(p)) { if (!o?.create) throw none(); this.dirs.add(p); } return this.dir(p); },
       getFileHandle: async (n: string, o?: { create?: boolean }) => {

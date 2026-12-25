@@ -551,7 +551,7 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,d.export_only,CASE WHEN d.export_only=1 THEN `+exportSessionSQL("d.session_hash")+` AND `+exportPrincipal("d.user_id")+` ELSE `+activePrincipal("d.user_id")+` END,d.export_only=0 OR `+exportSessionSQL("d.session_hash")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &exportOnly, &active, &signedIn, &fenced, &bar, &ended, &accountUnread)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,d.export_only,CASE WHEN d.export_only=1 THEN `+liveExportSQL("d.session_hash")+` AND `+exportPrincipal("d.user_id")+` ELSE `+activePrincipal("d.user_id")+` END,d.export_only=0 OR `+liveExportSQL("d.session_hash")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &exportOnly, &active, &signedIn, &fenced, &bar, &ended, &accountUnread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}

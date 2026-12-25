@@ -204,7 +204,8 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
 	`DROP TABLE IF EXISTS drive_vault_turns`,                                                          // schema 65
-	`DROP TABLE IF EXISTS drive_vault_unplaced, drive_vault_items_purged`,                             // schema 64
+	`DROP TABLE IF EXISTS drive_vault_unplaced`,                                                       // schema 64
+	`DROP INDEX IF EXISTS drive_vault_items_purged`,                                                   // schema 64
 	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS export_allowed, DROP COLUMN IF EXISTS export_until`, // schema 63
 	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS export_only`,                                     // schema 63
 	`DROP TABLE IF EXISTS drive_unread_accounts`,                                                      // schema 62
