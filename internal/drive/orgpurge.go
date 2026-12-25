@@ -447,8 +447,18 @@ func (s *Store) purgeOrg(ctx context.Context, org string, until time.Time) (blob
 	// holds back the rows and the key: destroying the key makes every object left unreadable
 	// at once. The storage date waits for a hide after the write fence (PurgeOrgs), since a
 	// request from before the purge may still publish under the prefix until then.
+	// Not once the org's state is too old to go by: the steps before may have taken long.
 	var due any // NULL: not yet confirmed gone from object storage
 	var storageErr error
+	if err := unfenced(func(tx *sql.Tx) error {
+		var one int
+		return tx.QueryRowContext(ctx, deleted, org).Scan(&one)
+	}); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // purged by another server, or a later pass goes on
+		}
+		return blobs, err
+	}
 	if s.storage == nil {
 		due = s.now().Unix()
 	} else if _, err := s.storage.HideOrg(ctx, org); err != nil {

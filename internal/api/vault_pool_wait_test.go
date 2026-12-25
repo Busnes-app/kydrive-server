@@ -84,6 +84,7 @@ func TestEncryptedSaveWaitsForTheStorageReport(t *testing.T) {
 				case <-time.After(20 * time.Second):
 					t.Fatalf("%s still waits", what)
 				}
+				v.exec(`UPDATE drive_devices SET revoked_at=0`)
 				now, _ := v.feedHead(v.mgrA)
 				return code, v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, rev.File),
 					int(now.Sequence - base.Sequence), blobFiles(t, dir) - blobs, in
@@ -113,6 +114,13 @@ func TestEncryptedSaveWaitsForTheStorageReport(t *testing.T) {
 			if code != http.StatusConflict || versions != 0 || entries != 0 || objects != 0 {
 				t.Fatalf("cancelled: %d, %d versions, %d feed entries, %d objects", code, versions, entries, objects)
 			}
+			code, versions, entries, objects, _ = held("from a removed device", func(drive.VaultIntent) {
+				v.exec(`UPDATE drive_devices SET revoked_at=1`)
+				v.answer(1 << 20)
+			})
+			if code != http.StatusForbidden || versions != 0 || entries != 0 || objects != 0 {
+				t.Fatalf("from a removed device: %d, %d versions, %d feed entries, %d objects", code, versions, entries, objects)
+			}
 			code, versions, entries, objects, _ = held("no room", func(drive.VaultIntent) { v.answer(0) })
 			if code != http.StatusRequestEntityTooLarge || versions != 0 || entries != 0 || objects != 0 {
 				t.Fatalf("no room: %d, %d versions, %d feed entries, %d objects", code, versions, entries, objects)
@@ -133,6 +141,41 @@ func (r *report) Read(p []byte) (int, error) {
 		r.before = nil
 	}
 	return r.Reader.Read(p)
+}
+
+// A report that begins while the body is read holds a save up as well, and a device that is removed
+// then saves nothing.
+func TestEncryptedSaveWaitsAfterItsBody(t *testing.T) {
+	t.Parallel()
+	v := newPoolVault(t)
+	v.freeze(0)
+	v.answer(1 << 20)
+	v.post(v.mgrA, v.op("usr_ann", v.mgrKey, vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString()), 204)
+	var device string
+	if err := v.db.QueryRow(`SELECT id FROM drive_devices`).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	ctx := drive.WithVaultDevice(t.Context(), device)
+	save := func(during func()) (error, int) {
+		t.Helper()
+		body := v.seal([]byte("a report during the body"))
+		rev := v.revision("usr_ann", v.mgrKey, uuid.NewString(), 1, vault.Digest(body), int64(len(body)))
+		base, _ := v.feedHead(v.mgrA)
+		err := v.st.Drive().WriteVaultVersion(ctx, objects.Dir(t.TempDir()), "usr_ann", rev, newIntent(t, base), v.cp, v.cfg.Vault.Witness, &report{bytes.NewReader(body), during}, time.Now)
+		return err, v.count(`SELECT COUNT(*) FROM drive_vault_versions WHERE file_id=?`, rev.File)
+	}
+	var asked time.Time
+	err, n := save(func() {
+		v.freeze(1 << 20)
+		asked = time.Now()
+		time.AfterFunc(500*time.Millisecond, func() { v.answer(1 << 21) })
+	})
+	if err != nil || n != 1 || time.Since(asked) < 500*time.Millisecond {
+		t.Fatalf("%v after %v, %d versions", err, time.Since(asked), n)
+	}
+	if err, n = save(func() { v.exec(`UPDATE drive_devices SET revoked_at=1`) }); !errors.Is(err, vault.ErrDenied) || n != 0 {
+		t.Fatalf("a removed device: %v, %d versions", err, n)
+	}
 }
 
 // A save that waited before its body waits only for the rest of its time after it.
