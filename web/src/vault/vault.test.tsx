@@ -2662,18 +2662,18 @@ describe('EncryptedDrive', () => {
     expect(s.assurance()).toMatchObject({ reduced: true, fresh: false });
   });
 
-  it('refuses another vault than the new one, and the new one elsewhere, until it was shown or the session is locked', async () => {
+  it('refuses another vault than the new one, and the new one elsewhere, until its first check passed or the session is locked', async () => {
     const other = '7b0c0000-0000-4000-8000-000000000000', wrong = 'shows another encrypted workspace than the one this browser has just created';
     const s = await fresh(), first = await s.createWorkspaceVault('w1');
-    expect(() => s.expectMade('w1', other)).toThrow(wrong);
-    expect(() => s.expectMade('w2', first)).toThrow(wrong);
-    expect(() => s.expectMade('w1', first)).not.toThrow();
-    expect(() => s.expectMade('w2', other)).not.toThrow();
+    expect(() => s.expectVault('w1', other)).toThrow(wrong);
+    expect(() => s.expectVault('w2', first)).toThrow(wrong);
+    expect(() => s.expectVault('w1', first)).not.toThrow();
+    expect(() => s.expectVault('w2', other)).not.toThrow();
     await asks(s, first);
-    expect(() => s.expectMade('w1', other)).not.toThrow(); // a rightful later one, as after a restore
+    expect(() => s.expectVault('w1', other)).not.toThrow(); // a rightful later one, as after a restore
     await s.createWorkspaceVault('w3');
     s.lock();
-    expect(() => s.expectMade('w3', other)).not.toThrow();
+    expect(() => s.expectVault('w3', other)).not.toThrow();
   });
 
   const setUp = async () => {
