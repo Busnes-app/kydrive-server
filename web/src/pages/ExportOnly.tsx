@@ -11,6 +11,7 @@ import { DownloadAll, lostNote } from '../vault/DownloadAll';
 import { saveAs } from '../vault/EncryptedDrive';
 import { currentKek, keyringScope, startSignIn, wrapFor } from '../vault/keyring';
 import { signInAfresh } from '../vault/signin';
+import { onSignedOut as whenSignedOut, signedOut } from '../signedOut';
 
 // ExportOnly is all an export-only sign-in shows (GET /api/auth/me export_only): the person's
 // organization stopped, and they may still take their files out. Encrypted workspaces are opened
@@ -20,25 +21,28 @@ import { signInAfresh } from '../vault/signin';
 //
 // The server ends such a sign-in once the organization works again. The page looks for that (moved) and
 // loads anew, which signs in as any visit does, so nobody who just paid stays here or has to sign out. It
-// never leaves while a download is open. The regular look stops before the hour of the sign-in is over, so
+// never leaves while a download is open. Where another tab of this browser signed out (signedOut), it shows
+// that and does not sign in. The regular look stops before the hour of the sign-in is over, so
 // a forgotten page does not sign in again every hour.
 const LOOK = 15_000, LOOK_FOR = 55 * 60_000;
-export function ExportOnly({ user, until, onLogout, go = u => location.assign(u) }: { user: string; until?: string; onLogout: () => void; go?: (url: string) => void }) {
+export function ExportOnly({ user, until, onLogout, onSignedOut, go = u => location.assign(u) }: { user: string; until?: string; onLogout: () => void; onSignedOut: () => void; go?: (url: string) => void }) {
   const [places, setPlaces] = useState<Workspace[] | null>(null);
   const [session, setSession] = useState<VaultSession | null>(null);
   const [locked, setLocked] = useState(false);
   const [message, setMessage] = useState('');
   const [open, setOpen] = useState(false);
-  // over: the person signs out, or the page is gone. A late answer must not sign them in again.
-  const leave = useRef(go), downloading = useRef(false), over = useRef(false);
-  leave.current = go; downloading.current = open;
-  // moved reports whether this browser has another sign-in than this page's, or none, and then loads anew.
+  // over: the person signs in again, or the page is gone, and a late answer is for nobody. Signing out
+  // needs none: its mark is there before the sign-in ends.
+  const leave = useRef(go), stay = useRef(onSignedOut), downloading = useRef(false), over = useRef(false), since = useRef(Date.now());
+  leave.current = go; stay.current = onSignedOut; downloading.current = open;
+  // moved reports whether this browser has another sign-in than this page's, or none, and then loads anew or
+  // says that somebody signed out.
   // An outage or an organization that is not active now answers neither.
   const moved = useCallback(async () => {
     if (over.current) return false;
     const me: unknown = await fetch('/api/auth/me').then(r => r.ok ? r.json() : null).catch(() => null);
     if (over.current || downloading.current || !record(me) || typeof me.authenticated !== 'boolean' || me.authenticated && me.export_only === true && record(me.user) && me.user.id === user) return false;
-    leave.current('/');
+    if (!me.authenticated && signedOut()) { over.current = true; stay.current(); } else leave.current('/');
     return true;
   }, [user]);
   const fail = (e: unknown) => setMessage(e instanceof Error ? e.message : 'Your files could not be opened.');
@@ -67,10 +71,11 @@ export function ExportOnly({ user, until, onLogout, go = u => location.assign(u)
   useEffect(() => { over.current = false; return () => { over.current = true; }; }, []);
   useEffect(() => {
     if (open) return;
-    const since = Date.now(), look = () => { if (document.visibilityState === 'visible') void moved(); };
-    const timer = setInterval(() => { if (Date.now() - since < LOOK_FOR) look(); }, LOOK);
+    const look = () => { if (document.visibilityState === 'visible') void moved(); };
+    const timer = setInterval(() => { if (Date.now() - since.current < LOOK_FOR) look(); }, LOOK);
     document.addEventListener('visibilitychange', look);
-    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', look); };
+    const deaf = whenSignedOut(() => void moved()); // hidden or not
+    return () => { deaf(); clearInterval(timer); document.removeEventListener('visibilitychange', look); };
   }, [open, moved]);
 
   const unlock = () => void startSignIn('/', keyringScope()?.[0] ?? '', true).catch(fail);
@@ -91,7 +96,7 @@ export function ExportOnly({ user, until, onLogout, go = u => location.assign(u)
     {encrypted.length > 0 && <p>This sign-in ends after one hour at most. If a download stops because of that, sign in again and start it again: it goes on where it stopped.</p>}
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.6rem' }}>
       <button type="button" className="btn-secondary" onClick={() => { over.current = true; void signInAfresh().catch(e => { over.current = false; fail(e); }); }}>Sign in again</button>
-      <button type="button" className="btn-secondary" onClick={() => { over.current = true; onLogout(); }}>Sign out</button>
+      <button type="button" className="btn-secondary" onClick={onLogout}>Sign out</button>
     </div>
   </SignInNotice>
   {open && session && <DownloadAll session={session} user={user} workspaces={places ?? []} busy={work => work()} saveAs={saveAs} onClose={() => { downloading.current = false; setOpen(false); void moved(); }} />}</>;
