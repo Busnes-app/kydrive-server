@@ -15,12 +15,14 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { ClockWrong, loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, lockVaultSession, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, bindingKey, bindings, lockVaultSession, vaultSession } from './client';
+import { knownVault } from './known';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
 import { clearKeyring, currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
 import { secureFetch } from '../api';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
+import { OtherVault } from './OtherVault';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import type { Entitled, Undecided, Item, Kept, VaultConfig, VaultSession } from './client';
 
@@ -31,13 +33,12 @@ export { NOTICE } from '../components/LegalFooter';
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'relink' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<boolean> };
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
+type Visit = { workspace: string; vault?: string | null; visit: number };
 type Tree = { dirs: string[][]; files: Entry[] };
 
-// The WebAssembly holds one open vault, so every session call runs one at a time, and a vault
-// is created for a workspace at most once per page (React may run an effect twice).
+// The WebAssembly holds one open vault, so every session call runs one at a time.
 let queue: Promise<unknown> = Promise.resolve();
 function serial<T>(work: () => Promise<T>): Promise<T> { const next = queue.then(work, work); queue = next.catch(() => {}); return next; }
-const binding = new Map<string, Promise<string>>();
 const title = (role: string) => role[0].toUpperCase() + role.slice(1);
 
 // staleDevice is a refused device a hosted browser links again (internal/api devicePrincipal): an
@@ -77,9 +78,10 @@ export function saveAs(blob: Blob, name: string) {
 const closes = (e: unknown) => [DeviceWiped, FeedRolledBack, SignInAgain, AckRequired, PinChanged].some(c => e instanceof c) || e instanceof VaultRefused && !(e instanceof NotRecorded);
 
 // EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
-// are sealed and opened in this browser, and the tree is the verified feed's.
+// are sealed and opened in this browser, and the tree is the verified feed's. onBound reads the list of
+// workspaces again, and fails when that did.
 export function EncryptedDrive({ workspace, user, config, settings, openSettings = false, onBound, onPlaintext }: {
-  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; openSettings?: boolean; onBound: () => void; onPlaintext: () => void;
+  workspace: Workspace; user: string; config: VaultConfig; settings?: ReactNode; openSettings?: boolean; onBound: () => void | Promise<void>; onPlaintext: () => void;
 }) {
   useCodeNotice();
   const [session, setSession] = useState<VaultSession | null>(null);
@@ -90,6 +92,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   // refused: the account's record refused this device in an existing workspace; the user may
   // re-check the device (KyIdentity #473 §7.5).
   const [refused, setRefused] = useState<SeenRefused | null>(null);
+  // other: the server shows another vault than this browser knows in the workspace, or none.
+  const [other, setOther] = useState<OtherVaultShown | null>(null);
   // offer: the notice-bound restart a manager may accept ('none': no restore was announced);
   // discard: the discard restart awaiting the typed workspace name; ack: a restart this device
   // must acknowledge before it opens.
@@ -105,7 +109,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   const [clock, setClock] = useState('');
   const [tries, setTries] = useState(0);
   const tried = useRef(0);
-  const stopped = useRef<(() => Promise<void>)[]>([]);
+  const visited = useRef('');
+  const stopped = useRef<(() => Promise<unknown>)[]>([]);
   const [assurance, setAssurance] = useState<Assurance>(NONE);
   const [notice, setNotice] = useState('');
   // resetLink: KyIdentity's reset page with the record reset this browser signed (account cap).
@@ -143,6 +148,9 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   shown.current = { workspace: workspace.id, vault: workspace.vault };
   // visit counts how often the workspace on the screen changed: back in the same one is another visit.
   const visit = useRef(0);
+  // now is the visit on the screen, for what is begun in it; gone says that it was left since.
+  const now = () => ({ ...shown.current, visit: visit.current });
+  const gone = useCallback((at: Visit) => at.workspace !== shown.current.workspace || at.vault !== shown.current.vault || at.visit !== visit.current, []);
   const role = session && phase === 'ready' ? session.role(workspace.vault ?? undefined) : '';
   // Nothing is written while a change is not yet recorded, or in a browser without Web Locks.
   const canEdit = (role === 'editor' || role === 'manager') && !assurance.held;
@@ -170,7 +178,11 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     return () => { live = false; };
   }, [canEdit]);
 
-  const fail = useCallback((e: unknown) => {
+  // at is the visit it went wrong in. What was wrong with a workspace that was left says nothing about the
+  // one on the screen, and its way out would act on that one. Only a wipe is about all of them, and
+  // VaultChanged says itself that something was left.
+  const fail = useCallback((e: unknown, at: Visit) => {
+    if (gone(at) && !(e instanceof DeviceWiped || e instanceof VaultChanged)) return;
     if (e instanceof ClockWrong) { setClock(e.message); return; }
     // Something else is wrong, and the server looks at a device only once its clock is right.
     if (closes(e) || deviceMessage(e)) { setClock(''); stopped.current = []; }
@@ -189,6 +201,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       else if (e instanceof FeedRolledBack) setRolled(e);
       else if (e instanceof SignInAgain) setSignIn(true);
       else if (e instanceof AckRequired) setAck(e);
+      else if (e instanceof OtherVaultShown) setOther(e);
       else if (e instanceof SeenRefused && shown.current.vault) setRefused(e);
       else setMessage((e as Error).message);
       return;
@@ -199,7 +212,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       setItems([]); setFolders([]); setPeople([]); setWaiting([]);
       setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
       setNewFolder(null); setEdit(null); setSharing(null); setPin(null);
-      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setNotice('');
+      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setOther(null); setNotice('');
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
       return;
@@ -210,8 +223,10 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       setNewFolder(null); setEdit(null); setSharing(null);
       setPhase('relink');
     }
+    // What was left behind never takes the place of what is wrong with the workspace on the screen.
+    if (e instanceof VaultChanged) { setMessage(m => m || e.message); return; }
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
-  }, []);
+  }, [gone]);
 
   const show = useCallback((s: VaultSession, place = parent, inTrash = trash) => {
     const all = s.all();
@@ -234,35 +249,45 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     const { workspace: id, vault } = shown.current;
     if (!vault) {
       setPhase('opening');
-      let made = binding.get(id);
-      if (!made) { made = serial(() => s.createWorkspaceVault(id)); binding.set(id, made); }
-      try { await made; } catch (e) { binding.delete(id); if (e instanceof HttpError && e.status === 409) { onPlaintext(); return; } throw e; }
-      onBound();
+      s.expectKnown(id, '');
+      // React may run an effect twice, and the list may lag behind.
+      const key = bindingKey(user, id);
+      let made = bindings.get(key);
+      if (!made) { made = serial(() => s.createWorkspaceVault(id)); bindings.set(key, made); }
+      try { await made; } catch (e) { if (bindings.get(key) === made) bindings.delete(key); if (e instanceof HttpError && e.status === 409) { onPlaintext(); return; } throw e; }
+      await onBound();
       return;
     }
+    bindings.delete(bindingKey(user, id));
     setPhase('opening');
     const left = await serial(async () => {
-      s.expectMade(id, vault);
+      s.expectVault(id, vault);
       await s.open(vault);
       const w = workspace.kind === 'shared' ? await s.reconcile(again) : { waiting: [], undecided: [] };
       await s.loadTree();
       return w;
     });
-    if (shown.current.vault !== vault) return;
+    if (shown.current.workspace !== id || shown.current.vault !== vault) return;
     setWaiting(left.waiting); setUndecided(left.undecided); setParent(''); setPath([]); setTrash(false);
     show(s, '', false);
     setNotice(s.restoreNotice());
     // Reduced assurance (§4.5): nothing earlier to compare with, so the user chooses.
     setPhase(s.assurance().reduced ? 'reduced' : 'ready');
-  }, [workspace.kind, onBound, onPlaintext, show]);
+  }, [user, workspace.kind, onBound, onPlaintext, show]);
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setSignIn(false); setClock(''); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files');
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setPeople([]); setView(openSettings ? 'settings' : 'files');
     // Try again keeps the uploads; another workspace does not.
-    if (tried.current === tries) { visit.current++; setUploads([]); stopped.current = []; }
-    tried.current = tries;
-    if (!workspace.vault && workspace.role !== 'manager') { setPhase('needs-manager'); return; }
+    const place = `${workspace.id}/${workspace.vault ?? ''}`;
+    if (tried.current === tries || visited.current !== place) { visit.current++; setUploads([]); stopped.current = []; }
+    tried.current = tries; visited.current = place;
+    const at = now();
+    if (!workspace.vault && workspace.role !== 'manager') {
+      if (knownVault(user, workspace.id) !== null) setOther(new OtherVaultShown(workspace.id, ''));
+      setPhase('needs-manager');
+      return;
+    }
     setPhase('loading');
     vaultSession(user, config).then(async s => {
       if (!live) return;
@@ -314,7 +339,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
         return;
       } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
       await openAll();
-    }).catch(e => { if (live) fail(e); });
+    }).catch(e => { if (live || e instanceof DeviceWiped) fail(e, at); });
     return () => { live = false; };
     // Only a change of workspace or vault, or Try again, reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role, tries]);
@@ -331,47 +356,78 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   };
   const signInPrompt = <div className="button-row"><button onClick={() => void signInAgain()}>Sign in again</button></div>;
   const unlockWithAccount = () => startSignIn(location.pathname + location.search + location.hash, keyringScope()?.[0] ?? '', true).catch(e => setMessage(e instanceof Error ? e.message : 'Could not start sign-in'));
-  async function run(action: () => Promise<unknown>) {
+  // run does what was begun in the visit on the screen, and says whether it was done. After a wait the
+  // action asks left before it touches the page again: another workspace may be on it.
+  async function run(action: (left: () => boolean) => Promise<unknown>): Promise<boolean> {
+    const at = now();
     setBusy(true); setMessage('');
-    try { await action(); } catch (e) { fail(e); return; } finally { setBusy(false); }
+    try { await action(() => gone(at)); } catch (e) { fail(e, at); return false; } finally { setBusy(false); }
+    if (gone(at)) return true;
     // In an open workspace only a check that passed tells that the clock is right.
     if (phase !== 'ready' || !session) setClock('');
     if (session) goOn(session);
+    return true;
   }
+  // asked is a confirmation that still means the workspace on the screen.
+  const asked = async (question: Parameters<typeof confirm>[0]) => { const at = now(); return await confirm(question) && !gone(at); };
   // goOn does what the clock stopped, one after the other, once a check has passed and the person
   // chose Open, if they are asked (reduced).
   function goOn(s: VaultSession) {
     if (!s.isChecked(shown.current.vault)) return;
     setClock('');
     if (s.assurance().reduced) return;
-    void stopped.current.splice(0).reduce((before, go) => before.then(go), Promise.resolve());
+    void stopped.current.splice(0).reduce<Promise<unknown>>((before, go) => before.then(go), Promise.resolve());
   }
+  // The list of workspaces may be older than what another tab kept: it is read once more, and only
+  // once until another workspace is chosen, or a server that alternates would keep the page reading.
+  const readAgain = useRef('');
+  useEffect(() => { readAgain.current = ''; }, [workspace.id]);
+  useEffect(() => { if (other && readAgain.current !== other.workspace) { readAgain.current = other.workspace; const at = now(); (async () => onBound())().catch(e => fail(e, at)); } }, [other]);
+  // checkAgain reads the list too, and then opens the workspace anew even if the list says the same: what
+  // this browser knows may have changed, in another tab.
+  const checkAgain = () => void run(async left => { await onBound(); if (!left()) setTries(n => n + 1); });
   // A manager facing older files sees Accept the restored copy only with an operator notice the
   // device accepts (rollback spec §5.1).
   useEffect(() => {
     if (!rolled?.canAccept || !session) return;
     let live = true;
-    serial(() => session.restoreOffer()).then(o => { if (live) setOffer(o ?? 'none'); }, e => { if (live) { setOffer('none'); fail(e); } });
+    const at = now();
+    serial(() => session.restoreOffer()).then(o => { if (live) setOffer(o ?? 'none'); }, e => { if (live) { setOffer('none'); fail(e, at); } });
     return () => { live = false; };
   }, [rolled, session, fail]);
   // accept posts a restart the manager confirmed; the panel, and its button, stay until it is
   // accepted, so a refusal can be retried.
-  const accept = (o: RestoreOffer) => session && run(async () => {
-    await serial(() => session.acceptRestart(o)); setRolled(null); setOffer(null); setDiscard(null); await open(session);
+  const accept = (o: RestoreOffer) => session && run(async left => {
+    await serial(() => session.acceptRestart(o));
+    if (left()) return;
+    setRolled(null); setOffer(null); setDiscard(null); await open(session);
+  });
+  // replace opens what the manager saw the server show (seen) in place of the vault this browser
+  // knows, after they typed the workspace's name. The choice is for that one: if the server shows
+  // something else by now, open refuses it again.
+  const replace = (seen: OtherVaultShown) => session && seen.workspace === shown.current.workspace && run(async () => {
+    bindings.delete(bindingKey(user, seen.workspace));
+    session.giveVault(seen.workspace, seen.now); setOther(null); await open(session);
   });
   const acceptRestored = async (o: RestoreOffer) => {
-    if (o.notice && await confirm({ title: 'Accept the restored copy?', confirm: 'Accept the restored copy', danger: true, body: <>
+    if (o.notice && await asked({ title: 'Accept the restored copy?', confirm: 'Accept the restored copy', danger: true, body: <>
       <p>Your administrator announced this restore from a backup. Everyone will see this copy, and {range(o)} are lost for everyone.</p>
       <p>The backup was checked at {new Date(o.notice.checkpoint.issued_ms).toLocaleString()}. Restore ID: <code>{o.notice.restore_id}</code></p></> })) void accept(o);
+  };
+  // start is Open or Start on the question before a first opening.
+  const start = () => {
+    if (!session) return;
+    try { session.confirmReduced(); } catch (e) { fail(e, now()); return; }
+    setAssurance(session.assurance()); setPhase('ready'); goOn(session);
   };
   // recheck drops this device's record pin only, after the user confirms, and opens again: it keeps
   // what this device saw of each workspace, so older files are still refused.
   const recheck = async () => {
     const vault = shown.current.vault;
-    if (!session || !vault || !await confirm({ title: 'Re-check this device?', confirm: 'Re-check this device', body: <>
+    if (!session || !vault || !await asked({ title: 'Re-check this device?', confirm: 'Re-check this device', body: <>
       <p>Do this only if your administrator told you they restored or reset your device record. This device then checks the record again from its current start.</p>
       <p>It keeps what it saw of each workspace, so files older than that are still refused. Workspaces it never opened may ask you to confirm before they open.</p></> })) return;
-    void run(async () => { await serial(() => session.recheck(vault)); setRefused(null); await open(session); });
+    void run(async left => { await serial(() => session.recheck(vault)); if (left()) return; setRefused(null); await open(session); });
   };
   // resetRecord is the owner's way out of the account's cancellation cap (docs/VAULT-INTEGRATION.md,
   // "Recovering from the account cap"): after they confirm what it costs, this browser signs the
@@ -385,28 +441,31 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     void run(async () => setResetLink(await serial(() => session.recordResetURL())));
   };
   // Discard newer changes… is in the manager's menu, never on the refusal screen (§5.2).
-  const startDiscard = () => session && run(async () => setDiscard({ offer: await serial(() => session.discardOffer()), typed: '' }));
+  const startDiscard = () => session && run(async left => { const offer = await serial(() => session.discardOffer()); if (!left()) setDiscard({ offer, typed: '' }); });
   // openRestored is this device's acknowledgement of the restart it showed (§5.2).
-  const openRestored = (shown: AckRequired) => session && run(async () => {
+  const openRestored = (shown: AckRequired) => session && run(async left => {
     setAck(null); setPhase('opening');
     await serial(() => session.acknowledge(shown.ack));
+    if (left()) return;
     show(session, '', false); setNotice(session.restoreNotice()); setPhase(session.assurance().reduced ? 'reduced' : 'ready');
   });
   // act runs a tree change in the vault on the screen, which it names, and shows the verified result.
-  const act = (action: (s: VaultSession, vault: string) => Promise<unknown>) => {
-    const vault = shown.current.vault;
-    return session && vault && run(() => serial(async () => { if (shown.current.vault !== vault) throw new VaultChanged(); if (!session.role(vault)) await session.renew(vault); await action(session, vault); show(session); }));
+  const act = (action: (s: VaultSession, vault: string, workspace: string) => Promise<unknown>) => {
+    const { workspace: id, vault } = shown.current;
+    return session && vault && run(left => serial(async () => { if (left()) throw new VaultChanged(); if (!session.role(vault)) await session.renew(id, vault); await action(session, vault, id); if (!left()) show(session); }));
   };
 
-  const keyStep = (work: (s: VaultSession) => Promise<string | null | void>) => session && run(async () => {
-    const shown = await work(session);
-    setPassphrase(''); setAgain(''); setRecoveryInput('');
-    if (typeof shown === 'string') { setRecovery(shown); setPhase('recovery'); } else await open(session);
-  });
+  // The key is the account's: what it opens is the workspace on the screen by then, a run of its own.
+  const keyStep = async (work: (s: VaultSession) => Promise<string | null | void>) => {
+    if (!session) return;
+    let key: string | null | void = null;
+    if (!await run(async () => { key = await work(session); setPassphrase(''); setAgain(''); setRecoveryInput(''); })) return;
+    if (typeof key === 'string') { setRecovery(key); setPhase('recovery'); } else await run(() => open(session));
+  };
   const approve = (body: Record<string, string>) => stepUp(() => change('/api/devices/approve', 'POST', body));
-  const link = () => session && run(async () => {
+  const link = () => session && run(async left => {
     const kind = await session.link(approve);
-    setPhase(kind === 'new' ? 'new-key' : 'restore');
+    if (!left()) setPhase(kind === 'new' ? 'new-key' : 'restore');
   });
 
   const go = (id: string, name?: string) => {
@@ -417,7 +476,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   // look lists a folder or the trash. Without a verified tree the view stays where it is.
   const look = (id: string, inTrash: boolean): boolean => {
     if (!session) return false;
-    try { show(session, id, inTrash); } catch (e) { fail(e); return false; }
+    try { show(session, id, inTrash); } catch (e) { fail(e, now()); return false; }
     setParent(id); setTrash(inTrash);
     return true;
   };
@@ -434,8 +493,8 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   // vault, the session refuses it once another is open, and a batch stops when its workspace
   // is left, also if somebody comes back to it. One the clock stopped waits, and begins again in
   // that visit only.
-  function upload(tree: Tree | Promise<Tree>, dest = shown.current.vault, during = visit.current): Promise<void> {
-    const s = session, here = () => shown.current.vault === dest, left = () => !here() || visit.current !== during;
+  function upload(tree: Tree | Promise<Tree>, at = shown.current, during = visit.current): Promise<unknown> {
+    const s = session, { workspace: id, vault: dest } = at, here = () => shown.current.workspace === id && shown.current.vault === dest, left = () => !here() || visit.current !== during;
     if (!s || !dest || left()) return Promise.resolve();
     // Listed in the session's turn: during another's check the tree is empty.
     const list = () => { if (here()) showNow.current(s); };
@@ -447,7 +506,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       const taken = await serial(async () => {
         if (left()) return [];
         // A list needs a check that passed.
-        if (!s.isChecked(dest)) await s.renew(dest);
+        if (!s.isChecked(dest)) await s.renew(id, dest);
         for (const dir of [...dirs].sort((a, b) => a.length - b.length)) {
           const under = ids.get(dir.slice(0, -1).join('/')) ?? target, name = dir[dir.length - 1];
           let found = s.list(under).find(i => i.kind === 'folder' && i.state === 'live' && i.name === name)?.id;
@@ -460,7 +519,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
           names.set(under, new Set(there.map(i => i.name)));
           return { e, under, existing: there.find(i => i.state === 'live' && i.name === e.file.name) };
         });
-      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, dest, during)); throw e; });
+      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, at, during)); throw e; });
       const clashes = taken.filter(x => x.existing);
       const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
       // The batch's own names are taken before the first file is sent, so none that is numbered gets
@@ -516,9 +575,9 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
     else if (phase === 'ready') void refresh();
     else setTries(n => n + 1);
   };
-  const refresh = () => act((s, vault) => s.renew(vault));
+  const refresh = () => act((s, vault, id) => s.renew(id, vault));
   // retry is one file again. Its row says what is wrong; the clock is also told where Try again is.
-  const retry = (u: Upload) => void u.run().then(done => { if (session?.isChecked(shown.current.vault)) { show(session); if (done) goOn(session); } }).catch(fail);
+  const retry = (u: Upload) => { const at = now(); void u.run().then(done => { if (session?.isChecked(shown.current.vault)) { show(session); if (done) goOn(session); } }).catch(e => fail(e, at)); };
   const clockAlert = clock && <section className="panel" role="alert" aria-labelledby="vault-clock-heading" style={{ marginBottom: '1rem' }}>
     <h2 id="vault-clock-heading">Check your computer&apos;s clock</h2>
     <p>{clock}</p>
@@ -546,13 +605,13 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
   ];
   const letIn = async (p: Undecided) => {
     const name = p.name || p.user_id;
-    if (session && await confirm(p.now
+    if (session && await asked(p.now
       ? { title: `Make ${name} ${title(p.role)} again?`, confirm: 'Change the role', danger: true, body: `After the backup, ${name} was made ${title(p.now)}. This undoes it.` }
       : { title: `Add ${name} again?`, confirm: 'Add again', danger: true, body: `${name} was removed after the backup. They get a key again and can open every file in this workspace.` }))
       void run(() => open(session, p));
   };
   const purge = async (item: Item) => {
-    if (await confirm({ title: `Delete ${item.name} permanently?`, body: 'It is removed from the drive at once and cannot be restored here; only a backup can bring it back.', confirm: 'Delete permanently', danger: true }))
+    if (await asked({ title: `Delete ${item.name} permanently?`, body: 'It is removed from the drive at once and cannot be restored here; only a backup can bring it back.', confirm: 'Delete permanently', danger: true }))
       void act((s, vault) => s.change({ Action: 'purge', Kind: item.kind, Item: item.id, Revision: 0 }, vault));
   };
 
@@ -602,6 +661,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
         <div className="button-row"><button className="btn-danger" disabled={busy} onClick={() => void acceptRestored(offer)}>Accept the restored copy</button></div>
       </>}
     </section>
+    : other ? <OtherVault now={other.now ? 'other' : 'none'} name={workspace.name} busy={busy} onCheck={checkAgain} onReplace={workspace.role === 'manager' ? () => void replace(other) : undefined} />
     : refused ? <section className="panel" role="alert" aria-labelledby="vault-refused-heading">
       <h2 id="vault-refused-heading">Can't check this workspace</h2>
       <p className="alert alert-error">{refused.message}</p>
@@ -620,7 +680,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
         <p>There is no earlier record of this workspace to compare with yet, so we can't check whether these are the newest files. From now on this browser will notice if older ones are shown.</p>
         <p>This is normal the first time you open a workspace in this browser, or after its data was cleared.</p>
       </>}
-      <div className="button-row"><button className="btn-secondary" onClick={() => { stopped.current = []; setPhase('declined'); }}>Cancel</button><button onClick={() => { session?.confirmReduced(); if (session) setAssurance(session.assurance()); setPhase('ready'); if (session) goOn(session); }}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
+      <div className="button-row"><button className="btn-secondary" onClick={() => { stopped.current = []; setPhase('declined'); }}>Cancel</button><button onClick={start}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>This workspace was not opened on this device. Open it again from the workspace list when you are ready.</p></div>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)
@@ -699,7 +759,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
 
   // verify marks a member verified once the user says they compared the number shown.
   const verify = async (p: Checked) => {
-    if (await confirm({ title: `Mark ${p.user} as verified?`, body: <><p>Only if {p.user} read you exactly this safety number, in person or on a call you trust:</p><p><code>{p.safety}</code></p></>, confirm: 'Mark as verified' }))
+    if (await asked({ title: `Mark ${p.user} as verified?`, body: <><p>Only if {p.user} read you exactly this safety number, in person or on a call you trust:</p><p><code>{p.safety}</code></p></>, confirm: 'Mark as verified' }))
       void act(async s => s.markVerified(p));
   };
 
@@ -801,7 +861,7 @@ export function EncryptedDrive({ workspace, user, config, settings, openSettings
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}
-    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={fail}
+    {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={e => fail(e, now())}
       seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}
     {discard && <Dialog title="Discard newer changes?" onClose={() => setDiscard(null)}
       onSubmit={() => { if (discard.typed.trim() === workspace.name) void accept(discard.offer); }}
