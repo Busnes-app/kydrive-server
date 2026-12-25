@@ -2,6 +2,7 @@ import { HttpError, bytes } from '../pages/drive/client';
 import { AckRequired, PinChanged, REMOVED, SeenRefused, SignInAgain, VaultRefused, removedDevice } from './client';
 import { ClockWrong } from './bridge';
 import type { Item, VaultSession } from './client';
+import { histories } from './history';
 
 // "Download all my files": the newest version of every file in the workspaces the user ticks, each
 // workspace in a folder of its own. plan reads the lists, save fetches, checks and stores one file
@@ -17,8 +18,8 @@ export type Wanted = { vault: string; item: Item; path: string[]; shown: string 
 // key, or the hash of a restart that lost changes.
 export type Problem = { path: string; reason: string; vault?: string; ask?: string };
 // places, by vault, answers the same questions when save opens the vault again: a read-only device
-// keeps no answer.
-export type Plan = { files: Wanted[]; folders: string[][]; size: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; places: Record<string, Place> };
+// keeps no answer. roots names the vault of each workspace's own folder; limit is plan's.
+export type Plan = { roots: Record<string, string>; limit: number; files: Wanted[]; folders: string[][]; size: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; places: Record<string, Place> };
 // Report: stopped says why the download ended early ('' when it went through every file); signIn: a new
 // sign-in goes on.
 export type Report = { signIn?: boolean; saved: number; earlier: number; total: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; stopped: string };
@@ -27,8 +28,9 @@ export type Report = { signIn?: boolean; saved: number; earlier: number; total: 
 export type Done = Record<string, { latest: number; path: string[] }>;
 type Write = (piece: Uint8Array) => Promise<void>;
 // Sink stores files. file calls read once and keeps what it wrote only when read resolves. saved is
-// called once a file is stored for good, with the path it got. end stores what is left, also of a download that stops early.
-export type Sink = { folder(path: string[]): Promise<void>; file(f: Wanted, read: (write: Write) => Promise<void>, saved: (f: Wanted, path: string[]) => void): Promise<void>; end(): Promise<void> };
+// called once a file is stored for good, with the path it got. end stores what is left, also of a download that
+// stops early (stopped).
+export type Sink = { folder(path: string[]): Promise<void>; file(f: Wanted, read: (write: Write) => Promise<void>, saved: (f: Wanted, path: string[]) => void): Promise<void>; end(stopped?: boolean): Promise<void> };
 
 // What a browser that cannot write into a folder puts together: measured to 4 GB in Firefox and
 // WebKit on a computer. PHONE is a cautious guess, not a measurement.
@@ -47,24 +49,36 @@ const STORAGE = 'The server could not read its storage for several minutes.';
 const UNSENT = 'The server could not send its content.';
 export const SIGNED_OUT = 'Your sign-in ended. While you can still sign in, a new download goes on where this one stopped.';
 
+// folded is a name as systems that ignore upper and lower case compare it.
+const folded = (t: string) => t.normalize('NFC').toLowerCase();
+const tooLarge = (item: Item, limit: number) => `It is ${bytes(item.size ?? 0)}, and this browser can save files up to ${bytes(limit)}.`;
+
 // safeName is the one rule for names that Windows, macOS, Linux or a zip can't take: a forbidden
 // character becomes "_", a trailing dot or space too, a name Windows or the browser reserves gets
 // a "_", a very long one is cut before its ending, and a name already in the folder (upper and
 // lower case count as the same) gets a number. taken holds the folder's names so far.
 export function safeName(name: string, taken: Set<string>): string {
-  // eslint-disable-next-line no-control-regex
-  let s = name.normalize('NFC').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/[. ]+$/, m => '_'.repeat(m.length)) || '_';
-  if (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|desktop\.ini|thumbs\.db)(\.|$)/i.test(s)) s = '_' + s;
-  if (/\.(lnk|local|scf|url|crswap|crdownload)$/i.test(s)) s += '_';
-  const dot = s.lastIndexOf('.'), end = dot > 0 && s.length - dot <= 16 ? s.slice(dot) : '';
-  const base = [...s.slice(0, s.length - end.length)];
   const size = (t: string) => new TextEncoder().encode(t).length;
   // 240 bytes: every system takes 255, and a number may follow.
-  while (size(base.join('') + end) > 240) base.pop();
-  const key = (t: string) => t.normalize('NFC').toLowerCase();
-  let out = base.join('') + end;
-  for (let n = 2; taken.has(key(out)); n++) out = `${base.join('')} (${n})${end}`;
-  taken.add(key(out));
+  const cut = (t: string) => {
+    const dot = t.lastIndexOf('.'), end = dot > 0 && t.length - dot <= 16 ? t.slice(dot) : '', base = [...t.slice(0, t.length - end.length)];
+    while (size(base.join('') + end) > 240) base.pop();
+    return { base: base.join(''), end };
+  };
+  // eslint-disable-next-line no-control-regex
+  let s = name.normalize('NFC').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_') || '_';
+  // What a cut leaves can end in what may not end a name, and what is added can need another cut.
+  for (let was = ''; s !== was;) {
+    was = s;
+    const { base, end } = cut(s);
+    s = (base + end).replace(/[. ]+$/, m => '_'.repeat(m.length));
+    if (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|desktop\.ini|thumbs\.db)(\.|$)/i.test(s)) s = '_' + s;
+    if (/\.(lnk|local|scf|url|crswap|crdownload)$/i.test(s)) s += '_';
+  }
+  const { base, end } = cut(s);
+  let out = base + end;
+  for (let n = 2; taken.has(folded(out)); n++) out = `${base} (${n})${end}`;
+  taken.add(folded(out));
   return out;
 }
 
@@ -128,8 +142,10 @@ const UNKNOWN = 'This device has nothing earlier to compare it with. Its files m
 const unsure = (place: Place): Problem => ({ path: place.name, reason: UNKNOWN, vault: place.vault, ask: 'unknown' });
 
 // plan opens each place and lists what will be saved. limit is the largest file this browser saves.
-export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause): Promise<Plan> {
-  const out: Plan = { files: [], folders: [], size: 0, problems: [], closed: [], renamed: [], places: Object.fromEntries(places.map(p => [p.vault, p])) }, roots = new Set<string>(), turns = { n: 0 };
+// had is what earlier downloads saved: a workspace keeps the folder it got there, and no other gets that one.
+export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause, had: Done = {}): Promise<Plan> {
+  const earlier = Object.entries(had).map(([k, d]) => ({ vault: vaultOf(k), root: folded(d.path[0]) }));
+  const out: Plan = { roots: {}, limit, files: [], folders: [], size: 0, problems: [], closed: [], renamed: [], places: Object.fromEntries(places.map(p => [p.vault, p])) }, roots = new Set<string>(), turns = { n: 0 };
   for (const place of places) {
     if (o.stopped()) throw new Stopped();
     try {
@@ -141,7 +157,9 @@ export async function plan(s: VaultSession, places: Place[], limit: number, o: P
       continue;
     }
     if (!sure(s, place)) { out.closed.push(unsure(place)); continue; }
-    const root = safeName(place.name, roots);
+    const root = safeName(place.name, new Set([...roots, ...earlier.filter(e => e.vault !== place.vault).map(e => e.root)]));
+    roots.add(folded(root));
+    out.roots[root] = place.vault;
     if (root !== place.name) out.renamed.push({ from: place.name, to: root });
     out.folders.push([root]);
     const walk = (parent: string, path: string[], shown: string) => {
@@ -154,7 +172,7 @@ export async function plan(s: VaultSession, places: Place[], limit: number, o: P
         if (item.name_error || to.at(-1) !== name) out.renamed.push({ from: here, to: to.join('/') });
         if (item.kind === 'folder') { out.folders.push(to); walk(item.id, to, here); }
         else if (item.latest < 1) out.problems.push({ path: here, reason: 'It has no content: its upload was never finished.' });
-        else if ((item.size ?? 0) > limit) out.problems.push({ path: here, reason: `It is ${bytes(item.size ?? 0)}, and this browser can save files up to ${bytes(limit)}.` });
+        else if ((item.size ?? 0) > limit) out.problems.push({ path: here, reason: tooLarge(item, limit) });
         else { out.files.push({ vault: place.vault, item, path: to, shown: here }); out.size += item.size ?? 0; }
       }
     };
@@ -164,6 +182,9 @@ export async function plan(s: VaultSession, places: Place[], limit: number, o: P
 }
 
 const key = (f: Wanted) => `${f.vault}:${f.item.id}`;
+export const vaultOf = (saved: string) => saved.slice(0, saved.indexOf(':'));
+// unlisted is what done holds of files that p does not list: another choice of workspaces must not forget it.
+export const unlisted = (done: Done, p: Plan): Done => { const mine = new Set(p.files.map(key)); return Object.fromEntries(Object.entries(done).filter(([k]) => !mine.has(k))); };
 export const saved = (done: Done, f: Wanted) => done[key(f)]?.latest === f.item.latest;
 
 export type Progress = { files: number; bytes: number; name: string; waiting: boolean };
@@ -268,6 +289,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
         const item = now.get(f.item.id);
         if (!item || item.state !== 'live') report.problems.push({ path: f.shown, reason: 'It was deleted during the download.' });
         else if (item.latest < f.item.latest) report.problems.push({ path: f.shown, reason: 'Only an older version than the one listed is there now.' });
+        else if ((item.size ?? 0) > p.limit) report.problems.push({ path: f.shown, reason: tooLarge(item, p.limit) });
         else if (item.latest !== f.item.latest) changed.push({ ...f, item });
         else report.problems.push({ path: f.shown, reason });
       }
@@ -279,7 +301,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
     report.stopped = e instanceof Stopped ? e.message : text(e);
     report.signIn = e instanceof Stopped && e.why === 'signin';
     // What is ready is still stored, unless this browser may keep nothing of the account.
-    if (!(e instanceof Stopped && e.why === 'removed')) await sink.end().catch(() => {});
+    if (!(e instanceof Stopped && e.why === 'removed')) await sink.end(true).catch(() => {});
   }
   await o.keep(o.done).catch(() => {});
   return report;
@@ -428,7 +450,8 @@ export function intoZips(limit: number, give: (zip: Blob, number: number) => Pro
       inside.push(() => saved(f, f.path));
       if (zip.size >= limit) await flush();
     },
-    end: flush,
+    // A stop before the first file leaves nothing worth a zip.
+    end: async stopped => { if (!stopped || inside.length) await flush(); },
   };
 }
 
@@ -444,3 +467,5 @@ export const doneStore = (s: VaultSession, how: 'folder' | 'zip') => ({
   },
   put: async (done: Done) => { try { await s.kept.put(s.user, 'export-' + how, s.sealNote(JSON.stringify(done))); } catch { /* the next one is kept */ } },
 });
+// forgetDone drops both records of an account that signs out by itself. One whose sign-in only ran out goes on later.
+export const forgetDone = (user: string) => histories.drop(user, ['export-folder', 'export-zip']).catch(() => {});

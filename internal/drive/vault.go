@@ -275,7 +275,8 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		// A restored list of members may still name someone removed since: only those with access to
 		// the workspace now get what it takes to repair it.
 		err = s.vaultReadable(ctx, tx, org, id)
-		if errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
+		// An export-only caller can repair nothing, so it hears at once that the vault is closed.
+		if !Exporting(ctx) && (errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored)) {
 			_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		}
 		if err != nil {
@@ -321,6 +322,9 @@ func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.
 		}
 		if vault.VerifyCheckpoint(key, cp, head, clock()) != nil {
 			return vault.ErrConflict
+		}
+		if Exporting(ctx) { // it writes nothing
+			return nil
 		}
 		return noteWitnessRestore(ctx, tx, record.Org, id, cp)
 	})

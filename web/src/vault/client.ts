@@ -148,6 +148,8 @@ const sameCheckpoint = (a: Checkpoint | null, b: Checkpoint | null) => a?.head.h
 const invalid = () => new Error('Invalid vault response');
 const digest = async (data: string | ArrayBuffer) => toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', typeof data === 'string' ? new TextEncoder().encode(data) : data)));
 
+// OtherKey: the account has another key by now than this browser.
+class OtherKey extends Error { constructor() { super('The enrolled encryption key does not match this browser.'); } }
 // Stale is an upload sealed against a head or generation the server no longer holds.
 class Stale extends Error { constructor() { super('The encrypted workspace changed while this was prepared. Try again.'); } }
 
@@ -439,15 +441,15 @@ export class VaultSession {
   // stops counts the answers of a stopped org (org_not_active): a paused upload tells by it that
   // its step failed for that reason, also where a check turned the answer into another refusal.
   private stops = 0;
-  // busy counts the answers of a KyDrive or KyIdentity with too much to do, whatever a check made of
-  // them: the download of all files (export.ts) waits and goes on after one.
+  // busy counts the answers of a KyDrive or KyIdentity that is away or has too much to do, and those
+  // that never came, whatever a check made of them: the download of all files (export.ts) waits and goes on after one.
   busy = 0;
 
   // request signs method, path and body with the device key and sends them without cookies.
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
-    const r = await this.requestOnce(method, path, body, extra, stop);
+    const r = await this.requestOnce(method, path, body, extra, stop).catch(e => { if (e instanceof TypeError) this.busy++; throw e; });
     if (await orgStopped(r)) this.stops++;
-    if (r.status === 429 || r.status === 503) this.busy++;
+    if (r.status === 429 || r.status >= 500) this.busy++;
     return r;
   }
   // stop ends the request unless it has answered 401, which may be a wipe and is always read.
@@ -593,7 +595,7 @@ export class VaultSession {
 
   private async checkEnrolled(key: Key) {
     const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
-    if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new Error('The enrolled encryption key does not match this browser.');
+    if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new OtherKey();
   }
 
   // unlock opens the sealed key for this page; it returns a recovery key to show when registering one
@@ -635,7 +637,12 @@ export class VaultSession {
     this.lock();
     if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
     const kept = await this.keptHosted();
-    if (kept) try { await this.keep('existing', kept); return; } catch (e) { if (e instanceof HttpError) throw e; }
+    if (kept) try { await this.keep('existing', kept); return; } catch (e) {
+      if (!(e instanceof OtherKey)) throw e;
+      // The key was replaced since. The WebAssembly holds the old one now and takes another only on a new link.
+      this.lock();
+      if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
+    }
     await this.restoreHosted();
   }
 
@@ -985,7 +992,7 @@ export class VaultSession {
     let head: Head;
     do {
       const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`)
-        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : e; });
+        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : this.config.read_only && e instanceof HttpError && e.status === 409 ? this.closedByRestore() : e; });
       if (!record(page) || !Array.isArray(page.records) || !page.records.length || !Array.isArray(page.receipts) || page.receipts.length !== page.records.length || !record(page.head) || records.length > 4096) throw new Error('Invalid vault history page');
       records.push(...page.records as VaultRecord[]);
       receipts.push(...page.receipts as Receipt[]);
