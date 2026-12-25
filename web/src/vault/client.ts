@@ -2260,7 +2260,12 @@ export class VaultSession {
           }
           if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops) {
             // What was sent and is known not to be saved is kept too: it only needs another place.
-            if (!unanswered(e) || !maybe && !s?.sent) { if (!maybe) await drop(); throw e; }
+            if (!unanswered(e) || !maybe && !s?.sent) {
+              if (!maybe) await drop();
+              // Told and refused: nothing is left to ask for at the next opening.
+              if (!maybe && !unanswered(e)) localStorage.removeItem(kept.note!);
+              throw e;
+            }
             if (checks === CHECK_AGAIN.length) throw new Error(maybe ? MAYBE_SAVED : (e as Error).message === NOT_THERE ? NOT_THERE : NOT_SAVED);
             if (!maybe) s!.counted = false;
             waiting = true;
@@ -2389,7 +2394,6 @@ export class VaultSession {
           return { Revision: signed = this.sign(s.manifest) };
         }, header => {
           s.sent = s.asked = true;
-          if (place) this.remind(vault, s, place);
           if (s.offset === size && s.counted) s.sealed = undefined; // the server confirmed every part
           return this.request('POST', `${s.url}/complete`, undefined, { 'KyDrive-Vault-Revision': jsonHeader(signed), 'KyDrive-Vault-Checkpoint': checkpoint, 'KyDrive-Vault-Intent': header }).catch(e => { lost = e; return null; });
         }).catch(e => { if (e instanceof Already) return null; throw e; });
@@ -2408,9 +2412,9 @@ export class VaultSession {
     }));
   }
 
-  // remind notes where a new file belongs, sealed, before its version is saved: a page that closes
-  // between that and placing it would leave the file in no folder, where nobody finds it. An upload
-  // does not depend on it: without the note it only is as it was before there were any.
+  // remind notes where a file belongs, sealed, before its bytes are sent: a page that closes before they
+  // all are leaves only that, and one that closes between saving the version and placing a new file would
+  // leave it in no folder, where nobody finds it. An upload does not depend on the note.
   private remind(vault: string, s: Sending, place: { parent: string; name: string }) {
     const note = s.note ?? uploadName(this.user, vault) + crypto.randomUUID();
     try {
@@ -2461,7 +2465,7 @@ export class VaultSession {
 
   private canWrite(): boolean { return this.role() === 'editor' || this.role() === 'manager'; }
 
-  // reminded is the upload a note is about while its version is saved and its file not placed.
+  // reminded is the upload a note is about until its version is saved and its file placed.
   private reminded(vault: string, note: string): Unplaced | null {
     const sealed = localStorage.getItem(note);
     if (sealed === null) return null;
