@@ -76,7 +76,7 @@ Interface and behaviour changes, newest first.
   storage any more.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
-  database ended, or a changed or reset local password. It gets
+  database ended; a changed local password ends a link as before. It gets
   the same plain refusal as before, is not listed and takes no place. If the account is then signed out
   everywhere, disabled or deleted, the device hears the same as one that was still linked. **Stop every older
   KyDrive server before the first one of this release starts, and don't go back to an older one:** it

@@ -313,6 +313,14 @@ func (s *Store) publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r 
 		if r.Signer != user || r.Org != principal {
 			return vault.ErrDenied
 		}
+		// The quota lock before drive_vaults, as an erasure takes them (chargeAnew, leaveVaults), and
+		// before the upload session goes: its trigger's updates to drive_org_usage_buckets always
+		// follow the quota lock.
+		if r.Size > 0 {
+			if err := s.lockVaultQuota(ctx, tx, r.Org, r.Vault); err != nil {
+				return err
+			}
+		}
 		// Lock drive_vaults before reading any vault state or consuming upload sessions so
 		// concurrent saves, membership changes, tree ops, editor bindings, intent cancels
 		// and purges on this vault strictly serialize even under READ COMMITTED.
@@ -322,16 +330,14 @@ func (s *Store) publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r 
 		}
 	}
 	if consume != nil {
-		if s.pg && r.Size > 0 {
-			// Acquire the quota advisory lock before consuming the upload session so trigger
-			// updates to drive_org_usage_buckets always follow the quota lock.
-			if err := s.lockVaultQuota(ctx, tx, r.Org, r.Vault); err != nil {
-				return err
-			}
-		}
 		if err := consume(tx); err != nil {
 			return err
 		}
+	}
+	// The device may have been removed while the version was sealed, or waited for a storage report. After
+	// consume: on SQLite a transaction that reads before it writes fails when another one writes between.
+	if err := liveVaultDevice(ctx, tx, user); err != nil {
+		return err
 	}
 	if _, err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, pre); err != nil {
 		return err
@@ -411,9 +417,33 @@ func vaultWorkspace(ctx context.Context, tx *sql.Tx, org, id string) (string, er
 	return ws.String, err
 }
 
+type vaultDeviceKey struct{}
+
+// WithVaultDevice names the linked device that sent the request, for liveVaultDevice.
+func WithVaultDevice(ctx context.Context, device string) context.Context {
+	return context.WithValue(ctx, vaultDeviceKey{}, device)
+}
+
+// liveVaultDevice refuses, inside tx, a request whose device was removed since it was authenticated.
+// Requests without one pass (tests).
+func liveVaultDevice(ctx context.Context, tx *sql.Tx, user string) error {
+	device, ok := ctx.Value(vaultDeviceKey{}).(string)
+	if !ok {
+		return nil
+	}
+	var live bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_devices WHERE id=? AND user_id=? AND revoked_at=0)`, device, user).Scan(&live); err != nil || !live {
+		return cmp.Or(err, vault.ErrDenied)
+	}
+	return nil
+}
+
 // lockVaultQuota acquires the PostgreSQL quota advisory lock for a vault's quota scope
 // (org pool in multi-tenant, owning workspace in single-tenant).
 func (s *Store) lockVaultQuota(ctx context.Context, tx *sql.Tx, org, id string) error {
+	if !s.pg {
+		return nil // one writer at a time
+	}
 	var multi bool
 	if err := tx.QueryRowContext(ctx, `SELECT `+multiTenantSQL).Scan(&multi); err != nil {
 		return err
