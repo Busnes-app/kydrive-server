@@ -240,11 +240,11 @@ started; `started` and wins are logged when the race ends. Events have sealed by
 but no object identifiers. Track them by replica; `started` also counts races that fail.
 
 A cancelled request may already have committed. In a versioned bucket, two commits leave
-one extra noncurrent version with the same bytes. Use the cell's 35-day noncurrent-version
+one extra noncurrent version with the same bytes. Use the cell's 32-day noncurrent-version
 lifecycle, subject to the [capsule retention requirements](RESTORE.md). Budget the sum of
-`sealed_bytes` on `started` events across all replicas over 35 days as extra provider storage
+`sealed_bytes` on `started` events across all replicas over 32 days as extra provider storage
 if every hedge commits; allow additional headroom for SDK retries after ambiguous responses.
-For example, 10 GiB/day of hedged bytes adds up to 350 GiB before that retry allowance.
+For example, 10 GiB/day of hedged bytes adds up to 320 GiB before that retry allowance.
 These copies affect the provider bill, not logical tenant quota. Check actual noncurrent
 bytes against the estimate during cell qualification.
 
@@ -252,7 +252,7 @@ An org purge hides every current object under the org prefix with plain deletes,
 delete markers. The server never deletes an object version or a marker, so it needs
 `s3:DeleteObject` and `s3:GetObjectVersion` but not `s3:DeleteObjectVersion`, matching the
 hosted policy; `bulk-restore` writes only fresh names (RESTORE.md). The deposit does not need
-`s3:GetBucketVersioning` either: it checks versioning with a probe object. The bucket's 35-day noncurrent-version lifecycle is the only thing that erases
+`s3:GetBucketVersioning` either: it checks versioning with a probe object. The bucket's 32-day noncurrent-version lifecycle is the only thing that erases
 the hidden bytes. Until then they are sealed under the org key, which the purge destroys.
 Member erasure and file purges also use plain deletes.
 
@@ -276,12 +276,12 @@ marked purged without a storage estimate. Later passes hide the objects again. P
 `{"done": bool, "storage_erasure_due_at": RFC 3339, "storage_erasure_due_basis":
 "conditional_lifecycle_estimate"}`, and the date is absent until the objects are confirmed
 hidden. It is a conditional estimate, never a deletion receipt or a latest deletion time: it
-holds only while the bucket's 35-day noncurrent-version rule is in force and the provider
+holds only while the bucket's 32-day noncurrent-version rule is in force and the provider
 does not commit a write after KyDrive gave up on it. KyDrive cannot prove the second, so it
 records every S3 publish in its database before sending it and clears the record only once
 the service confirms it. If the database cannot take the record, the upload is refused and
 sent again by the client. A failed, timed-out or interrupted publish stays recorded, is
-hidden before any date in its org, and is rechecked for 35 days; dated purged orgs' prefixes are rechecked too. An object found current again is
+hidden before any date in its org, and is rechecked for 32 days; dated purged orgs' prefixes are rechecked too. An object found current again is
 hidden, its dates are withdrawn and given again later, and the server logs
 `ALERT storage:`, raises the `kydrive_storage_reappeared` counter and writes a
 `platform.storage_reappeared` platform event. Clocks of replicas, the worker and the
