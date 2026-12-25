@@ -1094,6 +1094,13 @@ func newPoolVault(t *testing.T) *poolVault {
 	return &poolVault{v, m.db}
 }
 
+func (v *poolVault) exec(q string, args ...any) {
+	v.t.Helper()
+	if _, err := v.db.Exec(q, args...); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
 // set changes the organization's row.
 func (v *poolVault) set(q string, args ...any) {
 	v.t.Helper()

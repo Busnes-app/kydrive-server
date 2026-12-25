@@ -37,7 +37,7 @@ func TestDirectoryDisableEndsCredentials(t *testing.T) {
 }
 
 // An MFA reset ends sessions and credentials but leaves the account active; a local account
-// is refused.
+// is none of KyIdentity's.
 func TestRevokeDirectoryCredentials(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -57,7 +57,7 @@ func TestRevokeDirectoryCredentials(t *testing.T) {
 	if _, err = st.Drive().CreateServiceToken(ctx, u.ID, ws, "Robot", "editor", token); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Users().RevokeDirectoryCredentials(ctx, u.ID); err != nil {
+	if err := st.Users().RevokeDirectoryCredentials(ctx, "s-mfa", time.Now(), "evt"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Sessions().GetSession(ctx, "mfa"); !errors.Is(err, store.ErrNotFound) {
@@ -69,11 +69,17 @@ func TestRevokeDirectoryCredentials(t *testing.T) {
 	if got, _ := st.Users().GetUserByID(ctx, u.ID); got.Status != "active" {
 		t.Fatalf("account disabled: %+v", got)
 	}
-	if err := st.Users().CreateUser(ctx, &store.User{ID: "local-mfa", Username: "admin2", Role: "admin", Status: "active", SSOProvider: "local"}); err != nil {
+	if err := st.Users().CreateUser(ctx, &store.User{ID: "local-mfa", Username: "admin2", Role: "admin", Status: "active", SSOProvider: "local", SSOSubject: "s-local"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Users().RevokeDirectoryCredentials(ctx, "local-mfa"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("local account: %v", err)
+	if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: "local", UserID: "local-mfa", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Users().RevokeDirectoryCredentials(ctx, "s-local", time.Now(), "evt-local"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Sessions().GetSession(ctx, "local"); err != nil {
+		t.Fatalf("a local account's session: %v", err)
 	}
 }
 
@@ -89,7 +95,7 @@ func TestRevokeDirectoryCredentialsFencesPendingLogins(t *testing.T) {
 	}
 	// The login and the cutoff can be expressed in different time zones.
 	verified := time.Now().Add(-time.Minute).In(time.FixedZone("east", 5*60*60))
-	if err := st.Users().RevokeDirectoryCredentials(ctx, u.ID); err != nil {
+	if err := st.Users().RevokeDirectoryCredentials(ctx, "s-fence", time.Now(), "evt"); err != nil {
 		t.Fatal(err)
 	}
 	session := func(hash string, iat time.Time) error {
@@ -103,5 +109,34 @@ func TestRevokeDirectoryCredentialsFencesPendingLogins(t *testing.T) {
 	}
 	if err := session("fresh", time.Now().Add(2*time.Second).In(time.FixedZone("west", -5*60*60))); err != nil {
 		t.Fatalf("post-reset login: %v", err)
+	}
+}
+
+// A password makes no local account, and no administrator, of one that KyIdentity manages.
+func TestPasswordsAreForLocalAccounts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st := newTestStore(t)
+	for _, provider := range []string{"kysignon", "scim"} {
+		u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: provider, Subject: "s-" + provider, Username: provider + "@example.com", Active: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: provider, UserID: u.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}, "", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Users().ResetAdminPassword(ctx, u.ID, "new"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s: administrator's reset: %v", provider, err)
+		}
+		if err := st.Users().CompletePasswordChange(ctx, u.ID, u.PasswordHash, "new", ""); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("%s: change: %v", provider, err)
+		}
+		got, err := st.Users().GetUserByID(ctx, u.ID)
+		if err != nil || got.PasswordHash != u.PasswordHash || got.Role != "user" || got.MustChangePassword {
+			t.Fatalf("%s: %+v %v", provider, got, err)
+		}
+		if _, err := st.Sessions().GetSession(ctx, provider); err != nil {
+			t.Fatalf("%s: session: %v", provider, err)
+		}
 	}
 }

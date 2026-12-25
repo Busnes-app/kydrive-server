@@ -187,7 +187,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 			}
 		}
 		du := &store.DirectoryUser{Provider: "kysignon", Subject: user.ID, Username: user.UserName, Email: user.email(),
-			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, KeepFiles: knownReason(user.Reason) == ReasonSignInAgain, Revision: revision, OrgID: org}
+			DisplayName: user.displayName(), Active: user.Active, Paused: !user.Active && knownReason(user.Reason) == ReasonOrgNotActive, KeepFiles: !user.Active && knownReason(user.Reason) == ReasonSignInAgain, Revision: revision, OrgID: org}
 		if existing != nil {
 			du.ID = existing.ID
 		}
@@ -209,14 +209,8 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		err = k.store.Users().EraseDirectoryUser(ctx, user.ID, org, revision)
 	case "user.mfa_reset":
 		// The person's second factor may have been lost or taken. Whatever was signed in or
-		// minted with it ends, whatever the revision: revoking is restrictive and repeatable.
-		if existing == nil {
-			// No account yet, but a first login may be in flight with a pre-reset ID token.
-			// Fence the subject so it cannot finish, as a back-channel logout does.
-			now := time.Now()
-			return k.store.Sessions().EndSSOSubject(ctx, "kysignon", user.ID, now.Add(time.Second), now.Add(store.SSOLogoutFence), store.LogoutToken{})
-		}
-		err = k.store.Users().RevokeDirectoryCredentials(ctx, existing.ID)
+		// minted with it ends, whatever the revision, also a first login still in flight.
+		err = k.store.Users().RevokeDirectoryCredentials(ctx, user.ID, event.At, event.ID)
 	default:
 		return nil // acknowledge events this version does not consume
 	}
