@@ -87,7 +87,7 @@ pins the S3 version of every blob the database references. The deposit refuses a
 without versioning (it probes with one object under `<app>/versioning-probe/`, since the hosted
 key may not read the bucket's versioning setting), and a referenced blob that has no current version or the wrong size.
 Keep noncurrent versions (the bucket's lifecycle rule) at least as long as you keep capsules.
-An org purge hides that org's blobs behind delete markers, and the lifecycle expires them 35
+An org purge hides that org's blobs behind delete markers, and the lifecycle expires them 32
 days later. The purge also destroys the org key, and the next poll that reports the org
 deleted purges a restored copy again.
 
@@ -131,7 +131,7 @@ is sent and cleared only in the transaction that repoints the database to it, so
 between the write and the repoint leaves it recorded for the next run to hide; a copy that failed, timed out or is not
 wanted stays recorded, and the restore hides it and confirms it is no longer current before it
 reports success. If it cannot, the command fails: rerun it before importing. The records go
-with the import, and the cell rechecks them for 35 days. It refuses a pinned version that is gone. The drill writes nothing. It
+with the import, and the cell rechecks them for 32 days. It refuses a pinned version that is gone. The drill writes nothing. It
 checks that every pinned version exists at its size, then reads the smallest one back whole
 and checks its length (and its MD5, for a single-part upload). It does not decrypt blobs. `restore` and `restore-reset` keep that tenancy. Instead of step 5's
 SQLite switch, copy the opened database into an empty PostgreSQL database with
@@ -382,7 +382,7 @@ run it again.
 
 To bring one back on a hosted cell, use an operator's credentials for the bucket. The
 server's own key may not delete versions. A plain delete leaves the bytes in the bucket, behind a
-delete marker, until the lifecycle rule for noncurrent versions removes them after 35 days.
+delete marker, until the lifecycle rule for noncurrent versions removes them after 32 days.
 
 1. Set the bucket and the key, copied from `object=`:
 
