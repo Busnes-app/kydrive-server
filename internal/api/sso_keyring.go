@@ -122,6 +122,9 @@ func (s *Server) handleKeyringBinding(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, raw)
 }
 
+// exportLinks bounds the browser links one person's export-only sign-ins ask for in a minute.
+const exportLinks = 10
+
 // requireStepUpOrKeyring is requireStepUp for the approval of a browser link: a session whose
 // keyring sign-in KyIdentity vouched for ("delivered") may link one vault browser within the
 // approve-only window without step-up. Computers and other credentials, and every other
@@ -133,8 +136,16 @@ func (s *Server) requireStepUpOrKeyring(h http.HandlerFunc) http.HandlerFunc {
 		// An export-only sign-in cannot step up. What it links (handleApproveDevice: a browser) only
 		// reads what its own GET /api/export does not cover, and ends with it.
 		if sess != nil && sess.ExportOnly {
-			s.audit(r.Context(), &store.AuditRecord{UserID: sess.UserID, Action: "device.approve_export", Resource: "session"})
-			h(w, r)
+			if !s.allowAttempt("export-link:"+sess.UserID, exportLinks, time.Minute) {
+				w.Header().Set("Retry-After", "60")
+				s.writeError(w, http.StatusTooManyRequests, "Too many attempts")
+				return
+			}
+			rec := &statusRecorder{ResponseWriter: w}
+			h(rec, r)
+			if rec.status < 400 {
+				s.audit(r.Context(), &store.AuditRecord{UserID: sess.UserID, Action: "device.approve_export", Resource: "session"})
+			}
 			return
 		}
 		if sess != nil && !s.stepUpFresh(sess, stepUpApprove) {

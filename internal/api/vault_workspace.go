@@ -58,12 +58,12 @@ func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user
 }
 
 func (s *Server) vaultWorkspaceMembers(w http.ResponseWriter, r *http.Request, user string) {
-	workspace, members, replayed, err := s.store.Drive().VaultWorkspaceMembers(r.Context(), user, r.PathValue("id"))
+	workspace, members, gone, replayed, err := s.store.Drive().VaultWorkspaceMembers(r.Context(), user, r.PathValue("id"))
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace, "members": members, "replayed": replayed})
+	s.writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace, "members": members, "gone": gone, "replayed": replayed})
 }
 
 const witnessLimit = 1 << 20

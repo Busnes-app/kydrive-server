@@ -214,6 +214,9 @@ func (s *Store) CancelVaultIntent(ctx context.Context, user, id, intent string) 
 	var out IntentOutcome
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		out = IntentOutcome{}
+		if _, err := vaultPrincipal(ctx, tx, user); err != nil {
+			return err // the scope below is a reader's, which an export-only caller has too
+		}
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
 			return err

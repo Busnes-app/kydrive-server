@@ -317,7 +317,18 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	if exportOnly {
 		need = store.Exporter
 	}
-	if err := store.Standing(r.Context(), s.store, user, need); err != nil {
+	asked := time.Now()
+	err = store.Standing(r.Context(), s.store, user, need)
+	if exportOnly && (errors.Is(err, store.ErrOrgNotActive) || errors.Is(err, drive.ErrDenied)) {
+		// KyIdentity says that this person may export, and the org list here can be a poll behind it.
+		ctx, cancel := context.WithTimeout(r.Context(), exportPollWait)
+		if pollErr := s.pollOrgsAfter(ctx, asked); pollErr != nil {
+			log.Printf("export sign-in: suite orgs: %s", qmark.LogText(pollErr))
+		}
+		cancel()
+		err = store.Standing(r.Context(), s.store, user, need)
+	}
+	if err != nil {
 		refused(err)
 		return
 	}
@@ -354,6 +365,9 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	}
 	http.Redirect(w, r, back, http.StatusFound)
 }
+
+// exportPollWait bounds the org poll that an export-only sign-in waits for.
+const exportPollWait = 15 * time.Second
 
 // adminRole is the KyIdentity app role that makes a person of the staff org an administrator here.
 const adminRole = "kydrive.admin"

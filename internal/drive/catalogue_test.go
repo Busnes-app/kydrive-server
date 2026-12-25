@@ -203,15 +203,15 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 // dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 64 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
-	`DROP TABLE IF EXISTS drive_vault_unplaced`,                                                    // schema 64
-	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS export_allowed`,                                  // schema 63
-	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS export_only`,                                  // schema 63
-	`DROP TABLE IF EXISTS drive_unread_accounts`,                                                   // schema 62
-	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS restored_at, DROP COLUMN IF EXISTS resync_since`, // schema 62
-	`DROP TABLE IF EXISTS drive_removals`,                                                          // schema 61
-	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`,                               // schema 60
-	`DROP TABLE IF EXISTS drive_ended_devices`,                                                     // schema 59
-	`DROP TABLE IF EXISTS drive_upload_receipts`,                                                   // schema 58
+	`DROP TABLE IF EXISTS drive_vault_unplaced`,                                                       // schema 64
+	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS export_allowed, DROP COLUMN IF EXISTS export_until`, // schema 63
+	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS export_only`,                                     // schema 63
+	`DROP TABLE IF EXISTS drive_unread_accounts`,                                                      // schema 62
+	`ALTER TABLE drive_orgs DROP COLUMN IF EXISTS restored_at, DROP COLUMN IF EXISTS resync_since`,    // schema 62
+	`DROP TABLE IF EXISTS drive_removals`,                                                             // schema 61
+	`ALTER TABLE drive_vault_records DROP COLUMN IF EXISTS replayed`,                                  // schema 60
+	`DROP TABLE IF EXISTS drive_ended_devices`,                                                        // schema 59
+	`DROP TABLE IF EXISTS drive_upload_receipts`,                                                      // schema 58
 	`DROP VIEW IF EXISTS drive_org_usage`,
 	`DROP TABLE IF EXISTS drive_org_usage_buckets`,
 	`ALTER TABLE drive_vaults DROP COLUMN IF EXISTS feed_head_seq, DROP COLUMN IF EXISTS feed_epoch, DROP COLUMN IF EXISTS feed_link_seq, DROP COLUMN IF EXISTS feed_head_hash`,
@@ -316,7 +316,7 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP FUNCTION drive_public_links_org_exists(), drive_public_links_org_fixed(),
 			drive_public_link_usage_org_exists(), drive_public_link_usage_org_fixed(),
 			drive_public_strikes_org_exists(), drive_public_strikes_org_fixed()`,
-		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at, DROP COLUMN export_allowed`,
+		`ALTER TABLE drive_orgs DROP COLUMN first_payment_completed_at, DROP COLUMN export_allowed, DROP COLUMN export_until`,
 		`DROP INDEX drive_device_codes_session, drive_device_codes_sids, drive_device_codes_user`,
 		`DROP INDEX drive_shares_workspace`,
 		`DROP INDEX drive_devices_sids`,

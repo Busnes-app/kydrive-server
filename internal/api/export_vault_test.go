@@ -51,6 +51,10 @@ func newExportVault(t *testing.T) *exportVault {
 	f.org = org
 	f.seen = func(w http.ResponseWriter, r *http.Request) {
 		v.seen = append(v.seen, r.Method+" "+r.Header.Get("Authorization"))
+		if r.Method != http.MethodGet && r.Header.Get("Authorization") == "Bearer export-token" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized) // KyIdentity's docs/SEEN-HEADS.md
+			return
+		}
 		_, _ = io.WriteString(w, `{"entries":[]}`)
 	}
 	m.srv = api.NewServer(m.cfg, m.st)
@@ -230,7 +234,7 @@ func TestExportOnlyBrowserReadsEncryptedFiles(t *testing.T) {
 	}
 	v.call(b, "GET", v.version(), nil, 401, "Origin", b.origin)
 	v.stop("suspended", true)
-	v.call(b, "GET", v.version(), nil, 403, "Origin", b.origin)
+	v.call(b, "GET", v.version(), nil, 401, "Origin", b.origin)
 
 	// It opens only what the person is a member of.
 	v.stop("active", false)
