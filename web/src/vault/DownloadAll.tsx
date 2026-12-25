@@ -62,7 +62,7 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
     return () => window.removeEventListener('beforeunload', warn);
   }, [running]);
 
-  const store = doneStore(session.kept, user, pick ? 'folder' : 'zip');
+  const store = doneStore(session, pick ? 'folder' : 'zip');
   const look = async (yes = accepted) => {
     stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage('');
     try {

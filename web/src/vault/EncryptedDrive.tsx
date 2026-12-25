@@ -15,7 +15,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { ClockWrong, loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, knownVault, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, REMOVED, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, knownVault, removedDevice, vaultSession } from './client';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
 import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
@@ -54,7 +54,7 @@ const staleDevice = (e: unknown) => refused(e) && (e.message === 'Invalid device
 function deviceMessage(e: unknown): string | null {
   if (!refused(e)) return null;
   if (keyringScope() && staleDevice(e)) return 'This browser could not be linked to your drive again. Reload the page; if this keeps happening, tell your administrator.';
-  if (e.message === 'device_wipe_pending' || (e.message === 'device_revoked' && e.wipe !== false)) return 'This browser was removed from your account, so it cannot open encrypted files.';
+  if (removedDevice(e)) return REMOVED;
   if (e.message === 'device_revoked') return 'The link between this browser and your drive has ended (signing out or removing the browser ends it).';
   if (!staleDevice(e)) return null;
   return 'The server no longer recognises this browser (it was removed, or the server was restored).';

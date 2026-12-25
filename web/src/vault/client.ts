@@ -324,13 +324,21 @@ export class FeedRolledBack extends Error { constructor(message: string, readonl
 export const SIGN_IN_AGAIN = 'Your sign-in ended, so this workspace can\'t be checked against your other devices. Sign in again to open it and make changes.';
 export class SignInAgain extends Error { constructor() { super(SIGN_IN_AGAIN); } }
 
+// NO_VAULT stands where a note names its workspace.
+const NO_VAULT = '00000000-0000-4000-8000-000000000000';
+
 // DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
 // held for the account (wipeLocal) and refuses every request after it on this page.
 // wipedAccounts are the accounts wiped on this page: terminal until the page reloads, whatever
 // session, sign-out or remount comes after, so nothing links or signs for them again.
 const wipedAccounts = new Set<string>();
 
-export class DeviceWiped extends Error { constructor() { super('This browser was removed from your account, so it cannot open encrypted files.'); } }
+export const REMOVED = 'This browser was removed from your account, so it cannot open encrypted files.';
+export class DeviceWiped extends Error { constructor() { super(REMOVED); } }
+// removedDevice is a browser that was removed with a wipe, done or still to be confirmed: it is never
+// linked again.
+export const removedDevice = (e: unknown): boolean => e instanceof DeviceWiped || e instanceof HttpError && e.status === 401
+  && (e.message === 'device_wipe_pending' || e.message === 'device_revoked' && e.wipe !== false);
 
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
@@ -615,7 +623,8 @@ export class VaultSession {
   }
 
   // unlockReading opens the account's key for an export-only sign-in. This browser's link belongs to
-  // an earlier sign-in unless the page was reloaded, so it is linked again when the server refuses it.
+  // an earlier sign-in unless the page was reloaded, so it is linked again when the server refuses it,
+  // but never once it was removed (removedDevice).
   // The key saved here is tried before the server's copy: it may be the only one.
   async unlockReading(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
     if (this.hasKey() && !this.needsPassphrase()) try {
@@ -624,6 +633,7 @@ export class VaultSession {
       return;
     } catch (e) {
       if (e instanceof HttpError && e.status === 404) throw new VaultRefused(NO_KEY);
+      if (removedDevice(e)) throw e instanceof DeviceWiped ? e : new VaultRefused(REMOVED);
       if (e instanceof ClockWrong || e instanceof HttpError && e.status !== 401 && e.status !== 403) throw e;
     }
     this.lock();
@@ -2027,6 +2037,10 @@ export class VaultSession {
   }
   // kept is where this browser keeps what it saw of its vaults and saved of their files.
   get kept(): Histories { return this.held; }
+  // sealNote and openNote keep something of the account's that belongs to no one workspace (export.ts)
+  // in this browser: only the account's key opens it, and only here.
+  sealNote(note: string): string { return this.b.call<string>('localSeal', { Vault: NO_VAULT, Device: this.deviceId(), Note: note }); }
+  openNote(sealed: string): string { return this.b.call<string>('localOpen', { Vault: NO_VAULT, Device: this.deviceId(), Sealed: sealed }); }
 }
 
 let shared: { user: string; session: Promise<VaultSession> } | undefined;
