@@ -79,7 +79,25 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   expect(recovery.length).toBeGreaterThan(20);
   await expect(page.getByText(/nobody can open your personal files again/)).toBeVisible();
   await page.getByRole('button', { name: 'I saved my recovery key' }).click();
-  // The record holds nothing earlier for the new vault, so the first open asks first.
+  // This page made the workspace, and says so. Nothing is shown until the user chooses Start.
+  const made = page.getByRole('alert', { name: 'Your new encrypted workspace is ready' }), empty = page.getByText('No files here yet');
+  await expect(made.getByText("If you expected files here, don't continue")).toBeVisible({ timeout: 20000 });
+  await expect(empty).toHaveCount(0);
+  await made.getByRole('button', { name: 'Start' }).click();
+  await expect(empty).toBeVisible({ timeout: 20000 });
+  const saved = () => page.evaluate(() => Object.keys(localStorage).filter(k => /^kydrive-vault-(feed|reduced):/.test(k)).map(k => k.split(':')[0]));
+  expect(await saved()).toEqual(['kydrive-vault-feed']);
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect(empty).toBeVisible({ timeout: 20000 });
+  expect(await saved()).toEqual(['kydrive-vault-feed']);
+  // A browser and a record that hold nothing of it ask, in other words.
+  seen.length = 0;
+  await page.evaluate(() => { for (const k of Object.keys(localStorage)) if (/^kydrive-vault-(feed|seen|seen-counter|seen-generation):/.test(k)) localStorage.removeItem(k); });
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
   const reduced = page.getByRole('alert', { name: 'Nothing earlier to compare with' });
   await expect(reduced).toBeVisible({ timeout: 20000 });
   // Cancel and a new page do not clear the question: the first open already saved a floor, but
@@ -292,8 +310,10 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   const sent = new Promise(r => { sending = r; });
   let drop;
   const dropped = new Promise(r => { drop = r; });
-  // Never sent: aborted once tab1 is frozen (a request left pending is sent when the page closes).
-  await tab1.route(ITEM, async route => { sending(); await dropped; await route.abort(); });
+  let gone;
+  const aborted = new Promise(r => { gone = r; });
+  // Never sent: aborted once tab1 is frozen, and before it closes (a request left pending is sent then).
+  await tab1.route(ITEM, async route => { sending(); await dropped; await route.abort(); gone(); });
   const cancels = [], items = [];
   for (const [name, tab] of [['tab1', tab1], ['tab2', tab2]]) tab.on('request', r => {
     const path = new URL(r.url()).pathname;
@@ -313,6 +333,7 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   const cdp = await context.newCDPSession(tab1);
   await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
   drop();
+  await aborted;
   await tab1.close();
   await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 20000 });
   expect(cancels).toEqual([`tab2 ${new URL(`http://x/api/vaults/${intent.vault}/intents/${intent.intent_id}/cancel`).pathname}`]);

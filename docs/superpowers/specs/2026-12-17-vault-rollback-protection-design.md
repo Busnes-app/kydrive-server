@@ -623,10 +623,25 @@ witness restore stamp, so only the first two conditions apply. A device with no 
 a slot in the record opens without the reduced-assurance prompt, trusting the head KyIdentity
 serves; that is the launch residual (§1).
 
-In reduced assurance the device shows: "This device has no earlier record of this workspace to
-compare with. Its files match what the witness holds now, but this can't show whether they are
-the newest." The choices are **Open** and **Cancel**, per vault and per device. The same rule
-replaces a first open with no record.
+In reduced assurance the device shows: "There is no earlier record of this workspace to compare with yet,
+so we can't check whether these are the newest files. From now on this browser will notice if older ones
+are shown. This is normal the first time you open a workspace in this browser, or after its data was
+cleared." The choices are **Open** and **Cancel**, per vault and per device. The same rule replaces a
+first open with no record.
+
+**No vault is spared the question,** a new account's first one neither. That an account has no key, that
+its record is empty (KyDrive relays it, and an empty answer carries no signature) and that a workspace has
+no vault or files are all only the server's word, and a page makes a new vault whenever it hears so.
+
+A vault that this page made during this visit is asked about in other words, as long as it is as it was
+made: one membership record, this account's, an empty feed, nothing held or unrecorded. The page says "Your
+new encrypted workspace is ready. It is empty. If you expected files here, don't continue and tell your
+administrator" (Krotri support in a Krotri build), with **Start** and **Cancel**, which do what Open and
+Cancel do. That choice is the page's own and only picks the words; after a reload the ordinary ones stand
+there.
+
+Until the first check of a vault it created has passed, the page refuses another vault for that
+workspace, and that vault for another workspace.
 
 A device that has a local floor uses it in every case. If the record (or, after row 5, its
 witness) is unavailable, the vault stays closed (§4.4).

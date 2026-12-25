@@ -831,6 +831,7 @@ func TestUsageBeforeCreatingAVault(t *testing.T) {
 		}
 		return c.served()
 	}
+	const otherKey = "the account's record under another key"
 	for _, c := range []struct {
 		name   string
 		seen   *SeenServed
@@ -842,6 +843,8 @@ func TestUsageBeforeCreatingAVault(t *testing.T) {
 		{"full with this vault", record(append(g.otherSlots(vaultclient.MaxSeenVaults-1), g.slot(g.b, 0, ""))), OK, vaultclient.MaxSeenVaults},
 		{"no record", g.noRecord(), OK, 0},
 		{"unavailable", nil, Unrecorded, 0},
+		// KyDrive was restored to before the account had a key, so a fresh browser made another one.
+		{otherKey, record(g.otherSlots(1)), SeenRefused, 0},
 	} {
 		for _, launch := range []bool{false, true} {
 			cfg := g.config(editorUser)
@@ -853,6 +856,9 @@ func TestUsageBeforeCreatingAVault(t *testing.T) {
 				t.Fatal(err)
 			}
 			storage := NewMemoryStorage()
+			if c.name == otherKey {
+				cfg.Identity = g.secrets(managerUser)
+			}
 			u, err := NewReference(cfg, storage).Usage(tr)
 			if err != nil || u.Code != c.code || u.Vaults != c.vaults || u.Limits.MaxVaults != vaultclient.MaxSeenVaults {
 				t.Errorf("%s (launch %v): %+v, %v", c.name, launch, u, err)

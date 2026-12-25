@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { FakeVault, RECOVERY, installLocks, seal, sealedFor } from './fake.test-support';
 import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
+import { askForHelp } from '../brand';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
 import type { CachedKek, HandoffBinding, KeyringStore, SeedRow } from '../ky-ui/keyring.js';
 import type { Workspace } from '../pages/drive/client';
@@ -705,18 +706,35 @@ describe('hosted EncryptedDrive', () => {
     expect(bound).not.toHaveBeenCalled();
   });
 
+  // Nothing is typed here, so the question is the first thing a new customer sees of encryption.
+  it('tells a new hosted account that its first workspace is ready, and opens it with Start only', async () => {
+    const kek = await hostedKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
+    fake.reduceUnfloored = true;
+    const bound = vi.fn(), w = fresh();
+    const page = (vault?: string) => <EncryptedDrive workspace={{ ...w, vault }} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    rerender(page([...fake.records.keys()][0]));
+    expect(await screen.findByRole('heading', { name: 'Your new encrypted workspace is ready' })).toBeTruthy();
+    expect(screen.getByText(`It is empty. If you expected files here, don't continue and ${askForHelp}.`)).toBeTruthy();
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+  });
+
   it('wipes a hosted browser revoked with wipe:true while its files are open, and shows none of them', async () => {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
-    const bound = vi.fn();
-    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    const bound = vi.fn(), w = fresh();
+    render(<EncryptedDrive workspace={w} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
     await waitFor(() => expect(bound).toHaveBeenCalled());
     const vault = [...fake.records.keys()][0];
     fake.feed.set(vault, [{ seq: 1, op: { vault, file: 'f1', action: 'create', kind: 'file', parent: '', name: btoa(String.fromCharCode(...new TextEncoder().encode('report.pdf').map(x => x ^ 0x5a).reverse())) } }]);
     cleanup();
     let wipe = false;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => wipe && String(input).startsWith('/api/vault') ? new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 }) : fake.fetch(input, init));
-    render(<EncryptedDrive workspace={{ ...fresh(), vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    render(<EncryptedDrive workspace={{ ...w, vault }} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     expect(await screen.findByText('report.pdf')).toBeTruthy();
     seedState(); localStorage.setItem(PENDING, 'cGVuZGluZw=='); wipe = true;
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
@@ -731,14 +749,14 @@ describe('hosted EncryptedDrive', () => {
   async function openDrive(ops: { file: string; kind: string; parent: string; name: string }[], answer: (url: string, method: string) => Response | null | Promise<Response | null>, settings?: ReactNode) {
     const kek = await hostedKek();
     keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek, error: null });
-    const bound = vi.fn();
-    render(<EncryptedDrive workspace={fresh()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    const bound = vi.fn(), w = fresh();
+    render(<EncryptedDrive workspace={w} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
     await waitFor(() => expect(bound).toHaveBeenCalled());
     const vault = [...fake.records.keys()][0];
     fake.feed.set(vault, ops.map((o, i) => ({ seq: i + 1, op: { vault, action: 'create', ...o, name: seal(o.name) } })));
     cleanup();
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => (String(input).startsWith('/api/vault') ? await answer(String(input), init?.method ?? 'GET') : null) ?? fake.fetch(input, init));
-    render(<EncryptedDrive workspace={{ ...fresh(), name: 'Mine', vault }} user="u1" config={config} settings={settings} onBound={() => {}} onPlaintext={() => {}} />);
+    render(<EncryptedDrive workspace={{ ...w, name: 'Mine', vault }} user="u1" config={config} settings={settings} onBound={() => {}} onPlaintext={() => {}} />);
     return vault;
   }
   const wiped = () => new Response(JSON.stringify({ error: 'device_revoked', wipe: true }), { status: 401 });

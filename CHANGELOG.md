@@ -4,6 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
+  that it is empty and what to do if you expected files, and opens with **Start**. Every other first
+  opening still asks, in plainer words.
+- **A page refuses another encrypted workspace** in place of the one it has just created.
 - **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
   a fraction of a second behind the witness's was refused, and the page said that the workspace did not
   verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
