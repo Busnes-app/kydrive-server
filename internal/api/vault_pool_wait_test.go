@@ -64,7 +64,9 @@ func TestEncryptedSaveWaitsForTheStorageReport(t *testing.T) {
 						done <- 0
 						return
 					}
+					said, _ := io.ReadAll(w.Body)
 					w.Body.Close()
+					t.Logf("%s: %d %s %s", what, w.StatusCode, w.Header.Get("Retry-After"), said)
 					done <- w.StatusCode
 				}()
 				select {

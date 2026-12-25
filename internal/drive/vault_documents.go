@@ -329,14 +329,15 @@ func (s *Store) publishVaultRow(ctx context.Context, tx *sql.Tx, user string, r 
 			return err
 		}
 	}
-	// The device may have been removed while the version was sealed, or waited for a storage report.
-	if err := liveVaultDevice(ctx, tx, user); err != nil {
-		return err
-	}
 	if consume != nil {
 		if err := consume(tx); err != nil {
 			return err
 		}
+	}
+	// The device may have been removed while the version was sealed, or waited for a storage report. After
+	// consume: on SQLite a transaction that reads before it writes fails when another one writes between.
+	if err := liveVaultDevice(ctx, tx, user); err != nil {
+		return err
 	}
 	if _, err := verifyVaultRevision(ctx, tx, user, r, cp, witness, clock, pre); err != nil {
 		return err
