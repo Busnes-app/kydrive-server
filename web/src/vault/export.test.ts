@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { HttpError } from '../pages/drive/client';
 import { ClockWrong } from './bridge';
+import { DeviceWiped } from './client';
 import type { Item, VaultSession } from './client';
 import { Stopped, Zip, crc32, doneStore, intoFolder, intoZips, listText, missing, plan, safeName, save, stillThere } from './export';
 import type { Done, Options, Place, Sink } from './export';
@@ -227,8 +228,9 @@ describe('save into a folder', () => {
 
   it.each<[string, () => unknown, string]>([
     ['the server stays away', () => new TypeError('Failed to fetch'), 'could not be reached for several minutes'],
-    ['the sign-in ended', () => new HttpError('device_revoked', 401), 'Sign in again, then start the download again'],
-    ['the browser was wiped', () => new Error('This browser was removed'), 'This browser was removed'],
+    ['the sign-in ended', () => new HttpError('device_revoked', 401, '', '', '', false), 'Sign in again, then start the download again'],
+    ['the browser was removed', () => new HttpError('device_wipe_pending', 401), 'This browser was removed'],
+    ['the browser was wiped', () => new DeviceWiped(), 'This browser was removed'],
   ])('stops, and says why, when %s', async (_name, error, want) => {
     const f = two();
     f.content.set('a', async () => { throw error(); });
@@ -295,6 +297,27 @@ describe('save into zip files', () => {
     expect(r).toMatchObject({ saved: 4, stopped: '' });
   });
 
+  it('asks again when a workspace has nothing left to be compared with once it is saved', async () => {
+    const f = new Files({ v1: [file('a', 'a.txt')], v2: [file('b', 'b.txt')] }), root = new FakeFolder();
+    const p = await planned(f, [...MINE, { workspace: 'w2', vault: 'v2', name: 'Team', accepted: ['unknown'] }]);
+    f.reduced = true;
+    const r = await save(f.session, p, intoFolder(root.handle), options());
+    expect(root.files()).toEqual({ 'Team/b.txt': 'content of b' }); // the person said yes to Team only
+    expect(r).toMatchObject({ saved: 1, total: 2, closed: [{ path: 'My files', vault: 'v1', ask: 'unknown' }] });
+    expect(p.closed).toEqual([]);
+  });
+
+  it.each([['asked about', true], ['an older version', false]])('never saves an older version than the one listed (%s)', async (_how, reduced) => {
+    const f = new Files({ v1: [file('a', 'a.txt', '', { latest: 3 })] }), root = new FakeFolder(), p = await planned(f);
+    // The listed version is refused; the workspace opened for the second look is behind it.
+    f.content.set('a', async () => { f.tree.v1 = [file('a', 'a.txt', '', { latest: 2 })]; f.reduced = reduced; throw new Error('not in the tree'); });
+    const r = await save(f.session, p, intoFolder(root.handle), options());
+    expect(root.files()).toEqual({});
+    expect(f.reads).toEqual(['a@3', 'a@3']);
+    expect(r.problems).toEqual([{ path: 'My files/a.txt', reason: reduced ? 'Its content is damaged or incomplete.' : 'Only an older version than the one listed is there now.' }]);
+    expect(r.closed.length).toBe(reduced ? 1 : 0);
+  });
+
   it('counts a file only once its zip file was saved', async () => {
     const f = new Files({ v1: [file('a', '1.txt'), file('b', '2.txt')] }), done: Done = {};
     let given = 0;
@@ -312,13 +335,20 @@ describe('the list', () => {
     const t = listText({ saved: 1, earlier: 1, total: 3, problems: [{ path: 'My files/x', reason: 'Its content is damaged.' }], closed: [{ path: 'Team', reason: 'no' }], renamed: [{ from: 'a', to: 'b' }], stopped: '' }, 'KyDrive', new Date(0));
     expect(t.split('\r\n').slice(1)).toEqual(['2 of 3 files saved.', '', 'NOT SAVED', 'My files/x: Its content is damaged.', '', 'WORKSPACES NOT OPENED', 'Team: no', '', 'SAVED UNDER ANOTHER NAME', 'a -> b', '']);
   });
-  it('keeps the record per way of saving, and lives without storage', async () => {
-    const m = new Map<string, unknown>(), held = { get: async (u: string, v: string) => m.get(u + v), put: async (u: string, v: string, h: unknown) => { m.set(u + v, h); }, forget: async () => {}, allow: async () => {} };
-    await doneStore(held, 'u1', 'zip').put({ a: { latest: 1, path: [] } });
-    expect(await doneStore(held, 'u1', 'folder').get()).toEqual({});
-    expect(await doneStore(held, 'u1', 'zip').get()).toEqual({ a: { latest: 1, path: [] } });
-    const broken = { get: async () => { throw new Error(); }, put: async () => { throw new Error(); }, forget: async () => {}, allow: async () => {} };
-    await doneStore(broken, 'u1', 'zip').put({});
-    expect(await doneStore(broken, 'u1', 'zip').get()).toEqual({});
+  it('keeps the record per way of saving, sealed, and lives without storage', async () => {
+    const m = new Map<string, unknown>(), held = { get: async (u: string, v: string) => m.get(u + v), put: async (u: string, v: string, h: unknown) => { m.set(u + v, h); } };
+    const by = (kept: object) => ({ user: 'u1', kept, sealNote: (n: string) => btoa(n), openNote: (n: string) => atob(n) }) as unknown as VaultSession;
+    const done: Done = { a: { latest: 1, path: ['Budget.xlsx'] } };
+    await doneStore(by(held), 'zip').put(done);
+    expect(JSON.stringify([...m])).not.toContain('Budget');
+    expect(await doneStore(by(held), 'folder').get()).toEqual({});
+    expect(await doneStore(by(held), 'zip').get()).toEqual(done);
+    const broken = by({ get: async () => { throw new Error(); }, put: async () => { throw new Error(); } });
+    await doneStore(broken, 'zip').put({});
+    expect(await doneStore(broken, 'zip').get()).toEqual({});
+    const locked = { ...by(held), sealNote: () => { throw new Error('locked'); }, openNote: () => { throw new Error('locked'); } } as unknown as VaultSession;
+    await doneStore(locked, 'zip').put({});
+    expect(await doneStore(locked, 'zip').get()).toEqual({});
+    expect(await doneStore(by(held), 'zip').get()).toEqual(done);
   });
 });

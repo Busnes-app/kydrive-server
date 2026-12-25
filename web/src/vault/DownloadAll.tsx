@@ -4,7 +4,7 @@ import { Alert } from '../components/Alert';
 import { bytes } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { askForHelp, names } from '../brand';
-import { knownVault } from './client';
+import { knownVault } from './known';
 import type { VaultSession } from './client';
 import { COMPUTER, PHONE, Stopped, doneStore, intoFolder, intoZips, listText, missing, plan, save, saved, stillThere } from './export';
 import type { Done, Plan, Problem, Progress, Report } from './export';
@@ -62,7 +62,7 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
     return () => window.removeEventListener('beforeunload', warn);
   }, [running]);
 
-  const store = doneStore(session.kept, user, pick ? 'folder' : 'zip');
+  const store = doneStore(session, pick ? 'folder' : 'zip');
   const look = async (yes = accepted) => {
     stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage('');
     try {

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FakeFolder, FakeVault, installLocks, sealedFor } from '../vault/fake.test-support';
-import { fingerprint, resetVaultSession, vaultSession } from '../vault/client';
+import { fingerprint, lockVaultSession, resetVaultSession, vaultSession } from '../vault/client';
+import { histories } from '../vault/history';
 import type { CachedKek, KeyringStore } from '../ky-ui/keyring.js';
 
 let forgotten = 0;
@@ -166,6 +167,40 @@ describe('the page of an export-only sign-in', () => {
     }
     expect(localStorage.getItem(KEY)).toBe(before);
     expect((screen.getByRole('button', { name: 'Download all my files' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it.each([
+    ['whose wipe still waits', { error: 'device_wipe_pending' }],
+    ['with a wipe', { error: 'device_revoked', wipe: true }],
+    ['by a server that does not say how', { error: 'device_revoked' }],
+  ])('never links a browser again that was removed %s', async (_how, answer) => {
+    await used();
+    const kept = localStorage.getItem(KEY);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => /^\/api\/(vaults|vault-keys|vault-recovery|vault-witness)/.test(String(input)) ? Response.json(answer, { status: 401 }) : server(input, init));
+    page();
+    expect(await screen.findByText('This browser was removed from your account, so it cannot open encrypted files.')).toBeTruthy();
+    expect(sent()).toEqual([]);
+    expect(localStorage.getItem(KEY)).toBe('wipe' in answer ? null : kept);
+    expect((screen.getByRole('button', { name: 'Download all my files' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('keeps no file name in clear text for the next download, which still goes on after a new sign-in', async () => {
+    const m = new Map<string, unknown>();
+    vi.spyOn(histories, 'get').mockImplementation(async (u, v) => m.get(u + v));
+    vi.spyOn(histories, 'put').mockImplementation(async (u, v, h) => { m.set(u + v, h); });
+    await used();
+    page();
+    const root = new FakeFolder();
+    Object.assign(window, { showDirectoryPicker: async () => root.handle });
+    const go = async () => { await click('Download all my files'); await click('Continue'); };
+    await go(); await click('Choose a folder and download');
+    await screen.findByText('1 of 1 file saved.');
+    await lockVaultSession();
+    expect(m.get('u1export-folder')).toBeTruthy();
+    expect(JSON.stringify([...m])).not.toContain('a.txt');
+    reload(); refusing(); page();
+    await go();
+    expect(await screen.findByText(/This browser saved 1 of these files? before/)).toBeTruthy();
   });
 
   it('asks for the account key when the sign-in brought none, and links nothing before', async () => {
