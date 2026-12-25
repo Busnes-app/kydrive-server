@@ -414,6 +414,19 @@ describe('the page of an export-only sign-in', () => {
       await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
     });
 
+    it('does not sign in again somebody who signs out while it is looking', async () => {
+      let answer = (_: Response) => {};
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/auth/me' ? new Promise<Response>(r => { answer = r; }) : server(input, init));
+      const go = vi.fn();
+      shown(go);
+      await screen.findByText('There are no files to download.');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await click('Sign out');
+      answer(Response.json({ authenticated: false }));
+      await new Promise(r => setTimeout(r, 20));
+      expect(go).not.toHaveBeenCalled();
+    });
+
     it('opens no download any more', async () => {
       await used();
       const go = vi.fn();

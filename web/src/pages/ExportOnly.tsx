@@ -29,13 +29,15 @@ export function ExportOnly({ user, until, onLogout, go = u => location.assign(u)
   const [locked, setLocked] = useState(false);
   const [message, setMessage] = useState('');
   const [open, setOpen] = useState(false);
-  const leave = useRef(go), downloading = useRef(false);
+  // over: the person signs out, or the page is gone. A late answer must not sign them in again.
+  const leave = useRef(go), downloading = useRef(false), over = useRef(false);
   leave.current = go; downloading.current = open;
   // moved reports whether this browser has another sign-in than this page's, or none, and then loads anew.
   // An outage or an organization that is not active now answers neither.
   const moved = useCallback(async () => {
+    if (over.current) return false;
     const me: unknown = await fetch('/api/auth/me').then(r => r.ok ? r.json() : null).catch(() => null);
-    if (downloading.current || !record(me) || typeof me.authenticated !== 'boolean' || me.authenticated && me.export_only === true && record(me.user) && me.user.id === user) return false;
+    if (over.current || downloading.current || !record(me) || typeof me.authenticated !== 'boolean' || me.authenticated && me.export_only === true && record(me.user) && me.user.id === user) return false;
     leave.current('/');
     return true;
   }, [user]);
@@ -62,6 +64,7 @@ export function ExportOnly({ user, until, onLogout, go = u => location.assign(u)
     })().catch(async e => { if (live && !await moved() && live) fail(e); });
     return () => { live = false; };
   }, [user, moved]);
+  useEffect(() => { over.current = false; return () => { over.current = true; }; }, []);
   useEffect(() => {
     if (open) return;
     const since = Date.now(), look = () => { if (document.visibilityState === 'visible') void moved(); };
@@ -87,8 +90,8 @@ export function ExportOnly({ user, until, onLogout, go = u => location.assign(u)
     {other.length > 0 && <p>Not included, because their files are not end-to-end encrypted: {other.map(w => w.name).join(', ')}. Write to support if you need them.</p>}
     {encrypted.length > 0 && <p>This sign-in ends after one hour at most. If a download stops because of that, sign in again and start it again: it goes on where it stopped.</p>}
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '.6rem' }}>
-      <button type="button" className="btn-secondary" onClick={() => void signInAfresh().catch(fail)}>Sign in again</button>
-      <button type="button" className="btn-secondary" onClick={onLogout}>Sign out</button>
+      <button type="button" className="btn-secondary" onClick={() => { over.current = true; void signInAfresh().catch(e => { over.current = false; fail(e); }); }}>Sign in again</button>
+      <button type="button" className="btn-secondary" onClick={() => { over.current = true; onLogout(); }}>Sign out</button>
     </div>
   </SignInNotice>
   {open && session && <DownloadAll session={session} user={user} workspaces={places ?? []} busy={work => work()} saveAs={saveAs} onClose={() => { downloading.current = false; setOpen(false); void moved(); }} />}</>;
