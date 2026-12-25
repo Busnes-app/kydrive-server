@@ -96,6 +96,7 @@ func TestBulkGroupsStagesBeforeOrgAndMemberExist(t *testing.T) {
 			m, f := multiSSOWith(t, setupEmptyMultiServer(t))
 			ctx := t.Context()
 			d := m.st.Drive()
+			m.exec(t, testGroups)
 			mirror := func(status string, enabled bool, rev int64) {
 				t.Helper()
 				if _, err := d.ApplyOrgs(ctx, []suitedir.Org{{ID: feedOrgA, Status: status, Enabled: enabled, Revision: rev}}, rev); err != nil {
