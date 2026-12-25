@@ -521,8 +521,10 @@ describe('vault client', () => {
   // Every cancelled version takes room in the account's record for good, so the page doesn't go on for ever.
   it('uploads a file anew only once by itself when every completion is lost, and again on Retry', async () => {
     const { s, vault } = await readyVault();
-    const kept: Kept = {}, call = vi.spyOn(fake.bridge, 'call');
+    const real = fake.bridge.call.bind(fake.bridge), kept: Kept = {}, call = vi.spyOn(fake.bridge, 'call');
     let off = false, lost = 0;
+    const seen: (string | undefined)[] = [];
+    call.mockImplementation((action, input) => { if (action === 'sealBegin') seen.push('sealed'); return real(action, input); });
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       if (!off && init?.method === 'POST' && String(input).endsWith('/complete')) { lost++; throw new TypeError('network'); }
       return fake.fetch(input, init);
@@ -530,17 +532,99 @@ describe('vault client', () => {
     const send = async () => {
       vi.useFakeTimers({ toFake: ['setTimeout'] });
       try {
-        const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, () => {}, work => work(), kept).then(() => 'saved', (e: Error) => e.message);
+        const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (on, why) => seen.push(on ? why : 'said no more'), work => work(), kept).then(() => 'saved', (e: Error) => e.message);
         await elapse(done);
         return await done;
       } finally { vi.useRealTimers(); }
     };
     expect(await send()).toBe(NOT_SAVED);
+    // The check that ended each write told already: nothing says that the file may be saved.
+    expect(seen).toEqual(['sealed', AGAIN, 'said no more', 'sealed']);
     expect([lost, fake.cancels.length, kept.sending, s.list('')]).toEqual([2, 2, undefined, []]);
+    // Neither version keeps its room.
+    expect(fake.requests.filter(r => r.method === 'DELETE').map(r => r.url)).toEqual([...fake.uploads.keys()].map(id => `/api/vault-uploads/${id}`));
+    expect([...fake.uploads.values()].map(u => u.done)).toEqual([true, true]);
     off = true;
     expect(await send()).toBe('saved');
     expect(call.mock.calls.filter(([action]) => action === 'sealBegin')).toHaveLength(3);
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // Each version has its own checks, however many the one before it took.
+  it('checks a file uploaded anew as often as the first one', async () => {
+    const { s, vault } = await readyVault();
+    const why: (string | undefined)[] = [];
+    let away = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/complete')) away = true;
+      if (away) throw new TypeError('network');
+      return fake.fetch(input, init);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (on, reason) => { if (!on) return; why.push(reason); if (why.length === 3) away = false; }).then(() => 'saved', (e: Error) => e.message);
+      await elapse(done);
+      expect(await done).toBe(MAYBE_SAVED);
+    } finally { vi.useRealTimers(); }
+    expect(why).toEqual(Array(6).fill(CHECKING));
+    expect(fake.uploads.size).toBe(2);
+  });
+
+  it('says that a file is not saved when its version is cancelled and the workspace can\'t be opened again', async () => {
+    const { s, vault } = await readyVault();
+    const why: (string | undefined)[] = [], kept: Kept = {};
+    let away = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (away || !why.length && init?.method === 'POST' && String(input).endsWith('/complete')) throw new TypeError('network');
+      return fake.fetch(input, init);
+    });
+    const send = () => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (on, reason) => { if (!on) return; if (!why.length) { away = true; s.close(); } why.push(reason); }, work => work(), kept);
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const done = send().then(() => 'saved', (e: Error) => e.message);
+      await elapse(done);
+      expect(await done).toBe(NOT_SAVED);
+    } finally { vi.useRealTimers(); }
+    expect([why, kept.sending]).toEqual([[AGAIN, AGAIN, AGAIN], undefined]);
+    away = false;
+    await s.open(vault);
+    await s.loadTree();
+    await send();
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
+  // The members' checkpoint of the check is too old after a long last part. The new one is there before
+  // the version is announced: opening the workspace again, or a stop, would cancel what is announced.
+  for (const what of ['the members changed', 'the org stops', 'the check that follows leaves a change open']) it(`saves a file at most once, and cancels nothing, when ${what} during a long last part`, async () => {
+    const { s, vault } = await readyVault();
+    const call = vi.spyOn(fake.bridge, 'call'), clock = Date.now.bind(Date);
+    const open = what === 'the check that follows leaves a change open';
+    let ahead = 0, stop = false, stops = 0;
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (stop && url.startsWith(`/api/vault-witness/log-${vault}`)) { stop = false; stops++; return STOPPED(); }
+      const r = await fake.fetch(input, init);
+      if (init?.method !== 'PUT' || !url.startsWith('/api/vault-uploads/')) return r;
+      await vi.waitFor(() => expect((s as unknown as { verified: string }).verified).toBe(vault)); // the check beside it is over
+      ahead = 31_000;
+      if (what === 'the org stops') { stop = true; return r; }
+      if (what !== 'the members changed') fake.outcomes.push({ code: 'ok', shown: { log: `feed-${vault}`, sequence: 1, hash: 'f1' }, held: true });
+      const recs = fake.records.get(vault)!, last = recs[recs.length - 1];
+      recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } });
+      fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+      await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', body: JSON.stringify([{ link: { sequence: recs.length } }]) });
+      return r;
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const done = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}).then(() => 'saved', (e: Error) => e.message);
+      await elapse(done, 30_000);
+      expect(await done).toEqual(open ? expect.stringContaining('not yet recorded') : 'saved');
+    } finally { vi.useRealTimers(); now.mockRestore(); }
+    expect(stops).toBe(what === 'the org stops' ? 1 : 0);
+    expect([call.mock.calls.filter(([action]) => action === 'sealBegin').length, fake.cancels, s.list('').map(i => i.name)]).toEqual([1, [], open ? [] : ['p.txt']]);
+    expect(fake.requests.filter(r => r.url.endsWith('/complete'))).toHaveLength(open ? 0 : 1);
   });
 
   // The browser holds the original by reference. Another content never goes up under its name.
