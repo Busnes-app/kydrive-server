@@ -10,6 +10,7 @@ import { SHARED_WITH_ME, change, ownFilesRefused, list, workspace } from './page
 import { Login } from './pages/Login';
 import { HostedSignIn, SignInNotice } from './pages/HostedSignIn';
 import { ExportOnly } from './pages/ExportOnly';
+import { forgetSignedOut, markSignedOut, signedOut } from './signedOut';
 import { ChangePassword } from './pages/ChangePassword';
 import { Backup } from './pages/Backup';
 
@@ -80,6 +81,7 @@ export const App: React.FC = () => {
   // loadSession reads who is signed in: at start, and after a sign-in, so a server that cannot
   // check the new session shows "unavailable" rather than a signed-in page.
   const loadSession = async () => {
+    const mark = signedOut();
     try {
       const authResp = await fetch('/api/auth/me');
       if (!authResp.ok) {
@@ -96,6 +98,7 @@ export const App: React.FC = () => {
       }
       const a: unknown = await authResp.json();
       if (isRecord(a) && a.authenticated && isDriveUser(a.user)) {
+        forgetSignedOut(mark);
         const scope = a.keyring_scope;
         setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
         setExportOnly(a.export_only === true);
@@ -168,6 +171,7 @@ export const App: React.FC = () => {
     await lockVaultSession();
     if (typeof settings?.keyring_issuer === 'string' || keyringScope()) await clearKeyring();
     if (user) await forgetDone(user.id);
+    markSignedOut(); // stays when signing out fails: the next sign-in that is seen drops it
     const signOut = async () => (await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null))?.ok === true;
     let done = await signOut();
     if (!done) {
@@ -181,7 +185,19 @@ export const App: React.FC = () => {
       setNotice('Sign out failed, so you are still signed in here. Try again.');
       return;
     }
-    // Drop everything the previous account loaded; settings may hold admin-only fields.
+    markSignedOut();
+    dropAccount();
+  };
+
+  // signedOutElsewhere shows the same page after a sign-out in another tab, which already told the server.
+  const signedOutElsewhere = async () => {
+    await lockVaultSession();
+    if (typeof settings?.keyring_issuer === 'string' || keyringScope()) await clearKeyring();
+    dropAccount();
+  };
+
+  // Drop everything the previous account loaded; settings may hold admin-only fields.
+  const dropAccount = () => {
     setHostedSignedOut(settings?.sso_required === true);
     setNotice('');
     setPaused(false);
@@ -248,7 +264,7 @@ export const App: React.FC = () => {
     }} /></>;
   }
 
-  if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} until={exportUntil} onLogout={() => void handleLogout()} /></>;
+  if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} until={exportUntil} onLogout={() => void handleLogout()} onSignedOut={() => void signedOutElsewhere()} /></>;
 
   if (linking) return <LinkDevice onClose={() => setLinking(false)} />;
 
