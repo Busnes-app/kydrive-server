@@ -41,7 +41,11 @@ func (s *Store) vaultContentScope(ctx context.Context, q queryer, user, id strin
 // only the membership records stay readable to them. Editing needs a writable vault, and in a people
 // folder no key change due (peopleMember).
 func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vault.Record, vault.Head, error) {
-	org, err := vaultPrincipal(ctx, q, user)
+	principal := vaultViewer
+	if need >= roleRank[vault.Editor] {
+		principal = vaultPrincipal
+	}
+	org, err := principal(ctx, q, user)
 	if err != nil {
 		return vault.Record{}, vault.Head{}, err
 	}
@@ -80,7 +84,7 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 // after the last can be asked for, as a device checks that no restart is hidden from it.
 func (s *Store) VaultWitnessLog(ctx context.Context, user, id, log string) error {
 	return s.readTransaction(ctx, func(tx *sql.Tx) error {
-		org, err := vaultPrincipal(ctx, tx, user)
+		org, err := vaultViewer(ctx, tx, user)
 		if err != nil {
 			return err
 		}

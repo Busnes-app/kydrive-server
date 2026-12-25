@@ -49,6 +49,7 @@ type Server struct {
 	revokeMu       sync.Mutex
 	orgsTurn       chan struct{} // one org poll at a time: each starts from the last one's revision
 	orgsOK         time.Time     // the last successful org poll, in a turn
+	orgsBegan      time.Time     // when it began, in a turn
 	orgsAsked      atomic.Int64  // when askForOrgs last polled, in Unix nanoseconds
 	personReads    chan struct{} // at most maxPersonReads at once
 	config         *config.Config
@@ -269,7 +270,9 @@ const sharedTimeout = 5 * time.Second
 // onShared runs one shared-state call. A failure is logged; callers treat it as a refusal
 // (the replica pattern: a counter-store failure never admits).
 func (s *Server) onShared(what string, call func(context.Context) error) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), sharedTimeout)
+	// With the statement limit of a request, whose connections these calls share: another one costs two
+	// more round trips (qmark.WithStatementLimit).
+	ctx, cancel := context.WithTimeout(qmark.WithStatementLimit(context.Background(), s.statementLimit), sharedTimeout)
 	defer cancel()
 	if err := call(ctx); err != nil {
 		log.Printf("shared state %s: %s", what, qmark.LogText(err))
@@ -748,7 +751,7 @@ func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
 		org := r.Header.Get("X-Ky-Org")
 		ok, err := d.OrgSelectable(r.Context(), org)
 		if err != nil {
-			s.writeError(w, http.StatusInternalServerError, "Internal server error")
+			s.writeUnavailable(w, err)
 			return
 		}
 		if !ok {
@@ -762,7 +765,7 @@ func (s *Server) orgAdmin(h http.HandlerFunc) http.HandlerFunc {
 				route = "orgAdmin.read"
 			}
 			if err := d.StaffRead(ctx, s.driveUser(r).ID, route); err != nil {
-				s.writeError(w, http.StatusInternalServerError, "Internal server error")
+				s.writeUnavailable(w, err)
 				return
 			}
 		}
@@ -910,12 +913,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		(r.URL.Path == vaultBrowserTokenPath || r.URL.Path == "/api/vault-keys" || r.URL.Path == "/api/vault-recovery" ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-keys/") || strings.HasPrefix(r.URL.Path, "/api/vaults/") ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-recovery/") || strings.HasPrefix(r.URL.Path, "/api/vault-witness/") ||
+			strings.HasPrefix(r.URL.Path, "/api/vault-seen-witness/") ||
 			strings.HasPrefix(r.URL.Path, "/api/vault-uploads/") ||
 			r.URL.Path == peopleFoldersPath || strings.HasPrefix(r.URL.Path, peopleFoldersPath+"/"))
 	if vaultBrowser {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, KyDrive-Date, KyDrive-Nonce, KyDrive-Signature, KyDrive-Content-SHA256, KyDrive-Vault-Revision, KyDrive-Vault-Checkpoint, KyDrive-Vault-Intent, KyDrive-Vault-Format, Content-Range")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, KyDrive-Date, KyDrive-Nonce, KyDrive-Signature, KyDrive-Content-SHA256, KyDrive-Vault-Revision, KyDrive-Vault-Checkpoint, KyDrive-Vault-Intent, KyDrive-Vault-Format, KyDrive-Vault, Content-Range")
 		w.Header().Set("Access-Control-Expose-Headers", "KyDrive-Vault-Revision, Upload-Offset")
 	} else if origin != "" && sameOrigin(origin, s.config.Server.AppURL) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)

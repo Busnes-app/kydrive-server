@@ -10,6 +10,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
@@ -215,5 +216,51 @@ func TestVaultHistoryAsksTheGrantAtTheEnd(t *testing.T) {
 				t.Fatalf("%v, want %v", err, want)
 			}
 		})
+	}
+}
+
+// The grant holds when the write is counted, also after it waited for the organization's row, which
+// only PostgreSQL makes it do.
+func TestVaultRelayWriteAsksTheGrantAfterItsLastWait(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("SQLite takes one writer at a time")
+	}
+	room, blob := strings.Repeat("c3", 16), strings.Repeat("e4", 24)
+	for name, write := range map[string]func(*orgs, drive.VaultRelayGrant) error{
+		"room": func(o *orgs, g drive.VaultRelayGrant) error {
+			return o.d.ReserveVaultHistory(o.ctx, g, room, 4, time.Now)
+		},
+		"checkpoint": func(o *orgs, g drive.VaultRelayGrant) error {
+			return o.d.WriteVaultCheckpoint(o.ctx, objects.Dir(t.TempDir()), g, blob, 4, strings.NewReader("blob"), time.Now)
+		},
+	} {
+		for _, changed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, members changed %v", name, changed), func(t *testing.T) {
+				t.Parallel()
+				o := poolOrgs(t)
+				g, used := historyFixture(t, o, []string{room}, []string{blob})
+				grant(t, o.db, g.Org, used+100)
+				holder, err := o.db.BeginTx(o.ctx, nil)
+				noErr(t, "holder", err)
+				defer func() { _ = holder.Rollback() }()
+				if _, err := holder.Exec(`SELECT id FROM drive_orgs WHERE id=? FOR UPDATE`, g.Org); err != nil {
+					t.Fatal(err)
+				}
+				pid := backend(t, holder)
+				done := make(chan error, 1)
+				go func() { done <- write(o, g) }()
+				until(t, "the write waits for the organization", func() bool { return blockedBy(t, o, pid) })
+				var want error
+				if changed {
+					want = vault.ErrDenied
+					o.exec(t, `UPDATE drive_vaults SET hash='newer'`)
+				}
+				noErr(t, "release", holder.Commit())
+				if err := <-done; !errors.Is(err, want) {
+					t.Fatalf("%v, want %v", err, want)
+				}
+			})
+		}
 	}
 }

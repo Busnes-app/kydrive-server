@@ -184,6 +184,9 @@ func PollOrgsForTest(s *Server, ctx context.Context) error { return s.pollOrgs(c
 // OrgsPassForTest runs the first pass of a server's worker that polls the orgs.
 func OrgsPassForTest(s *Server, ctx context.Context) { s.orgsPass(ctx, time.Now(), new(time.Time)) }
 
+// SweepOrphansForTest is the hourly clean-up of files that no row names.
+func SweepOrphansForTest(s *Server, ctx context.Context) { s.sweepOrphans(ctx) }
+
 // AlertUnreadForTest is what follows each org poll; last is when it last said anything.
 func AlertUnreadForTest(s *Server, ctx context.Context, last *time.Time) { s.alertUnread(ctx, last) }
 

@@ -70,12 +70,18 @@ func (v *uploadVault) coded(code string, d *signer, method, path string, body []
 	}
 }
 
-// erased erases user as KyIdentity's list asks.
-func (v *uploadVault) erased(user string) []drive.OrgBlob {
+// erasureAsked records that KyIdentity's list asks for user's erasure, which EraseMembers has yet to do.
+func (v *uploadVault) erasureAsked(user string) {
 	v.t.Helper()
 	execSQL(v.t, v, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-`+user+`' WHERE id='`+user+`'`,
 		`INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-`+user+`','`+v.org+`',1)`,
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('`+drive.OrgsFreshUntil+`',CAST(unixepoch()+86400 AS TEXT),CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+}
+
+// erased erases user as KyIdentity's list asks.
+func (v *uploadVault) erased(user string) []drive.OrgBlob {
+	v.t.Helper()
+	v.erasureAsked(user)
 	blobs, err := v.st.Drive().EraseMembers(v.t.Context())
 	if err != nil {
 		v.t.Fatal(err)
@@ -322,6 +328,17 @@ func TestPeopleFolderAfterAnErasure(t *testing.T) {
 	purge(time.Now().Add(31*24*time.Hour), 30, 1)
 	if n := c.count(`SELECT COUNT(*) FROM drive_vaults`) + c.count(`SELECT COUNT(*) FROM drive_people_members`); n != 0 {
 		t.Fatalf("%d rows are left", n)
+	}
+
+	// An erasure that was only recorded counts from then on: nobody writes, and nobody else has a place.
+	c = newPeopleVault(t)
+	c.erasureAsked("usr_upmgr")
+	c.want("erasure recorded", c.ed, map[string]int{"version": 200, "relay read": 204, "relay write": 409})
+	if f, got := c.folders(c.ed), c.states(c.ed); len(f) != 1 || !f[0].Due || got != "usr_upmgr=manager/gone usr_upzed=editor/active" {
+		t.Fatalf("%+v %s", f, got)
+	}
+	if got := c.call(c.ed, "POST", peopleFolders+"/"+c.head.Vault+"/leave", nil, 200).Body.String(); !strings.Contains(got, `"deleted":true`) {
+		t.Fatal(got)
 	}
 
 	// The manager is erased after the only other person left: nobody could open it any more.

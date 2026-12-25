@@ -261,6 +261,16 @@ func TestUnresolvedWritesHoldAndReopenDates(t *testing.T) {
 	if due() != nil {
 		t.Fatal("dated while a publish in its org is unresolved")
 	}
+	// The same row out of a backup may be a file that was saved: it waits for the operator, and says so.
+	o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES('file_clean_up_held','20261225-01',CURRENT_TIMESTAMP)`)
+	noErr(t, "reconcile, held", o.d.ReconcileWrites(o.ctx))
+	if len(hidden) != 0 || o.count(t, `SELECT COUNT(*) FROM drive_unresolved_writes WHERE hidden=0`) != 1 {
+		t.Fatalf("held since a restore, yet hidden: %v", hidden)
+	}
+	if st, err := o.d.MemberErasureStatus(o.ctx, "sub-a1"); err != nil || !st.Done || st.Held != "20261225-01" {
+		t.Fatalf("the status of a held erasure: %+v, %v", st, err)
+	}
+	o.exec(t, `DELETE FROM server_settings WHERE key='file_clean_up_held'`)
 	noErr(t, "reconcile", o.d.ReconcileWrites(o.ctx))
 	noErr(t, "date", o.d.RecordOrphanSweep(o.ctx, clock.Add(time.Hour), time.Hour))
 	first := due()

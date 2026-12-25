@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { UploadList, useUploads } from './Uploads';
 import type { Choice } from './Uploads';
-import { freeName, numbered } from './upload';
+import { fitName, freeName, numbered } from './upload';
 import { PAUSED } from './client';
 
 afterEach(() => { cleanup(); localStorage.clear(); vi.unstubAllGlobals(); });
@@ -244,5 +244,14 @@ describe('numbered names', () => {
     expect(numbered('.bashrc', 2)).toBe('.bashrc (2)');
     expect(numbered('README', 2)).toBe('README (2)');
     expect(freeName('a.txt', new Set(['a.txt', 'a (2).txt']))).toBe('a (3).txt');
+  });
+  it('keeps a long one within the 255 bytes the drive takes, whole letters and its extension', () => {
+    const size = (s: string) => new TextEncoder().encode(s).length, long = '予'.repeat(90) + '😀.xlsx';
+    for (const name of [fitName(long), numbered(long, 2), freeName(long, new Set([numbered(long, 2)])), numbered('x.' + 'y'.repeat(300), 2)]) {
+      expect(size(name)).toBeLessThanOrEqual(255);
+      expect(name).not.toContain('\ufffd');
+    }
+    expect(numbered(long, 12)).toMatch(/^予+ \(12\)\.xlsx$/);
+    expect(fitName('a.txt')).toBe('a.txt');
   });
 });

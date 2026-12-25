@@ -146,7 +146,10 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 // erasures once, and the next poll goes on from there. A restored cell
 // (drive.RestoreReplaySetting) replays both feeds to their head, and serves no customer org
 // until it has. Progress is saved per batch.
-func (s *Server) pollOrgs(ctx context.Context) error {
+func (s *Server) pollOrgs(ctx context.Context) error { return s.pollOrgsAfter(ctx, time.Time{}) }
+
+// pollOrgsAfter is pollOrgs, unless another poll that began after asked has succeeded by its turn.
+func (s *Server) pollOrgsAfter(ctx context.Context, asked time.Time) error {
 	client, ok := s.suiteClient()
 	if !ok {
 		return errNoSuite
@@ -157,8 +160,12 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	paid := paidOrgs{}
-	client.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: paid}
+	if !asked.IsZero() && s.orgsBegan.After(asked) {
+		return nil
+	}
+	began := time.Now()
+	dates := newOrgDates()
+	client.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: dates}
 	d := s.store.Drive()
 	holds, err := d.OrgHolds(ctx) // before anything is asked
 	if err != nil {
@@ -183,14 +190,14 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 		}
 		if len(orgs) == 0 || next <= since || !replaying && atHead(orgs, since, next) {
 			// The feed's head: the mirror is fresh.
-			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since), drive.FirstPayments(paid))
+			notActive, err := d.ApplyOrgs(ctx, orgs, max(next, since), drive.OrgDates(dates))
 			if err != nil {
 				return err
 			}
 			staffNotActive = staffNotActive || notActive
 			break
 		}
-		notActive, err := d.ApplyOrgPage(ctx, orgs, next, drive.FirstPayments(paid))
+		notActive, err := d.ApplyOrgPage(ctx, orgs, next, drive.OrgDates(dates))
 		if err != nil {
 			return err
 		}
@@ -202,7 +209,7 @@ func (s *Server) pollOrgs(ctx context.Context) error {
 	if err := d.ReleaseOrgs(ctx, holds); err != nil {
 		return err
 	}
-	s.orgsOK = time.Now()
+	s.orgsOK, s.orgsBegan = time.Now(), began
 	if replaying {
 		log.Printf("restore replay: done after %s; customer orgs are served again", time.Since(started).Round(time.Second))
 	}
@@ -230,8 +237,8 @@ func (s *Server) readFirstPayments(ctx context.Context) error {
 	if done, err := d.FirstPaymentsRead(ctx); done || err != nil {
 		return err
 	}
-	paid := paidOrgs{}
-	client.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: paid}
+	dates := newOrgDates()
+	client.HTTP = &http.Client{Timeout: 10 * time.Second, Transport: dates}
 	var ids []string
 	for since := int64(0); ; {
 		orgs, next, err := client.Orgs(ctx, since)
@@ -242,7 +249,7 @@ func (s *Server) readFirstPayments(ctx context.Context) error {
 			ids = append(ids, o.ID)
 		}
 		if atHead(orgs, since, next) {
-			return d.RecordFirstPayments(ctx, ids, drive.FirstPayments(paid))
+			return d.RecordFirstPayments(ctx, ids, dates.Paid)
 		}
 		since = next
 	}
@@ -254,16 +261,21 @@ func atHead(orgs []suitedir.Org, since, next int64) bool {
 	return len(orgs) == 0 || next <= since || next >= orgs[len(orgs)-1].Revision
 }
 
-// paidOrgs collects, from the org lists passing through it, the first payment of each org that
-// KyIdentity tells the state of, 0 for one that has not paid: external_send and external_send_since
-// beside the org's status, never its quotas, which org administrators can edit. suitedir.Org drops
-// both fields; once it has them, this goes.
-type paidOrgs drive.FirstPayments
+// orgDates collects, from the org lists passing through it, what suitedir.Org drops; once it has the
+// fields, this goes. Paid is the first payment of each org that KyIdentity tells the state of, 0 for one
+// that has not paid: external_send and external_send_since beside the org's status, never its quotas,
+// which org administrators can edit. Deleted is delete_after, when an org is deleted whose members may
+// export until then.
+type orgDates drive.OrgDates
+
+func newOrgDates() orgDates {
+	return orgDates{Paid: drive.FirstPayments{}, Deleted: map[string]int64{}}
+}
 
 // maxOrgsBody is suitedir's bound for one page, which it checks on what this passes on.
 const maxOrgsBody = 4 << 20
 
-func (p paidOrgs) RoundTrip(r *http.Request) (*http.Response, error) {
+func (d orgDates) RoundTrip(r *http.Request) (*http.Response, error) {
 	w, err := http.DefaultTransport.RoundTrip(r)
 	if err != nil || w.StatusCode != http.StatusOK || !strings.HasSuffix(r.URL.Path, "/api/suite/orgs") {
 		return w, err
@@ -279,19 +291,23 @@ func (p paidOrgs) RoundTrip(r *http.Request) (*http.Response, error) {
 			ID    string `json:"id"`
 			State string `json:"external_send"`
 			Since int64  `json:"external_send_since"`
+			Until int64  `json:"delete_after"`
 		} `json:"orgs"`
 	}
 	if err := json.Unmarshal(raw, &page); err != nil {
-		// suitedir refuses what isn't a list. A field of the wrong kind leaves its org unpaid and the
-		// others as they are.
-		log.Printf("ALERT suite orgs: a first payment in the list can't be read: %s", qmark.LogText(err))
+		// suitedir refuses what isn't a list. A field of the wrong kind leaves its org unpaid, or
+		// without a date, and the others as they are.
+		log.Printf("ALERT suite orgs: a date in the list can't be read: %s", qmark.LogText(err))
 	}
 	for _, o := range page.Orgs {
+		if o.Until > 0 {
+			d.Deleted[o.ID] = o.Until
+		}
 		switch {
 		case (o.State == "ramp" || o.State == "plan") && o.Since > 0:
-			p[o.ID] = o.Since
+			d.Paid[o.ID] = o.Since
 		case o.State != "":
-			p[o.ID] = 0
+			d.Paid[o.ID] = 0
 		}
 	}
 	return w, nil

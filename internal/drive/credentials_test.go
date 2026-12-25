@@ -54,6 +54,40 @@ func TestSweepOrphansKeepsReferencedAndFreshFiles(t *testing.T) {
 	}
 }
 
+// After a restore nothing that no row names is deleted before somebody released that very restore.
+func TestSweepOrphansWaitsAfterARestore(t *testing.T) {
+	t.Parallel()
+	st, _, root := fixture(t)
+	ctx, d := t.Context(), st.Drive()
+	db := drive.DB(d)
+	orphan := filepath.Join(root, blob(t, root, "saved after the backup").Blob)
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := drive.ReleaseFiles(ctx, db, "20261225-01", "no need"); err == nil || !strings.Contains(err.Error(), "not held") {
+		t.Fatalf("released without a hold: %v", err)
+	}
+	if err := st.Settings().SetSetting(ctx, "file_clean_up_held", "20261225-01"); err != nil {
+		t.Fatal(err)
+	}
+	if err := drive.ReleaseFiles(ctx, db, "20261224-01", "no need"); err == nil || !strings.Contains(err.Error(), "20261225-01") {
+		t.Fatalf("released by another restore's label: %v", err)
+	}
+	if n, err := d.SweepOrphans(ctx, objects.Dir(root), time.Hour); n != 0 || !errors.Is(err, drive.ErrFilesHeld) || !strings.Contains(err.Error(), "20261225-01") {
+		t.Fatalf("held: removed %d, %v", n, err)
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatal(err)
+	}
+	if err := drive.ReleaseFiles(ctx, db, "20261225-01", "all of it is back"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := d.SweepOrphans(ctx, objects.Dir(root), time.Hour); n != 1 || err != nil {
+		t.Fatalf("released: removed %d, %v", n, err)
+	}
+}
+
 func TestQuotaUsageUsesWorkspaceIndex(t *testing.T) {
 	t.Parallel()
 	testdb.SQLiteOnly(t, "EXPLAIN QUERY PLAN")

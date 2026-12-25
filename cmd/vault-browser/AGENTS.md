@@ -61,7 +61,7 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   held `too_many_cancelled`, `account_too_many_cancelled` or `record_full`) installs its session and
   confirmed tree as the open vault; anything else leaves an unconfirmed tree. The feed it verified
   stays (`browser.kept`) for the next `rollbackOpen` to continue (`feedFrom`; `Whole` reads all of
-  it): `treeKept` says from where, or null, before that run. `closeVault`, `lock`, `unlock`,
+  it): `treeKept` says from where, or null, before that run. `closeVault` (unless its `Keep` names that vault, opened again at once), `lock`, `unlock`,
   `rollbackRestore` and every refusal but `behind` drop it. A feed read whole comes in parts: `feed`
   gives the first and `moreFeed` the others, an empty one the end (`vaulttest.FeedParts`). `jsTransport.PutSeen`
   passes `full` (KyIdentity's `409 seen_heads_full`) and `refused` (`403 record_key_refused`)

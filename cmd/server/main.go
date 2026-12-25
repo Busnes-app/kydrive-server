@@ -136,6 +136,11 @@ func main() {
 				log.Fatal("fence-restored-database: ", err)
 			}
 			return
+		case "release-file-clean-up":
+			if err := releaseFiles(context.Background(), os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				log.Fatal("release-file-clean-up: ", err)
+			}
+			return
 		case "rename-local-admin":
 			fs := flag.NewFlagSet("rename-local-admin", flag.ExitOnError)
 			from := fs.String("from", "", "existing local administrator username")
@@ -260,6 +265,7 @@ func runServer() {
 		log.Fatal("KyDrive requires SQLite")
 	}
 	srv.StartKyPost(ctx)
+	go srv.RunSpoolSweep(ctx)
 	jobsDone := startJobs(ctx, st, srv.RunRetention, suiteGroupsJob(st, srv),
 		srv.RunSuiteOrgs, srv.RunBlobSealing, func(ctx context.Context) { cleanExpiredLoop(ctx, st) },
 		func(ctx context.Context) { backupLoop(ctx, cfg, st) }, srv.RunStoragePool, srv.RunVaultRestartReports, srv.RunVaultSelfCheck)
