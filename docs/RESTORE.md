@@ -356,23 +356,34 @@ newer. This ends when the later records are back, or when the folder has been op
 `kydrive-server missing-files` looks up the content of everything the database names: file
 versions, vault versions, editor checkpoints and public links. It only reads, changes neither the
 database nor the storage, and can run beside the server, also from a newer release than the one
-running. Run it with the server's own settings:
+running. Content is missing when it is not there, and of the wrong size when only part of it is, as after a
+copy that was cut off. It also counts what is stored and not in the database. Run it with the server's own
+settings:
 
 ```sh
 /app/kydrive-server missing-files            # at most 20 lookups a second
 /app/kydrive-server missing-files -rate 100
 ```
 
-It prints one line for each missing content, and a count at the end:
+It prints one line for each content that is missing or of the wrong size, and the counts at the end:
 
 ```text
 missing	file	<file ID>	revision=3	current	org=<org ID>	saved=<time>	object=<key>
-checked 1204, missing 1, not checked 0
+wrong size	file	<file ID>	revision=1	older	org=<org ID>	saved=<time>	object=<key>	bytes=524288
+checked 1204, missing 1, wrong size 1, not checked 0
+not in the database	org=<org ID>	files=12	bytes=48213	newest=<time>
+stored 1215, not in the database 12 (48213 bytes), too new to say 0
 ```
 
 `current` is what people open; `older` is only in the version history. File names are never
 printed. If some could not be checked, the reason is on standard error and the exit status is 1;
 run it again.
+
+`not in the database` are files that no row names. After a restore they are what was saved after the backup;
+`newest` says until when. The server's hourly clean-up deletes such files. A hosted bucket keeps what it
+deletes until the lifecycle rule for noncurrent versions removes it; a data directory doesn't, so copy `blobs/` before you
+start a server on a restored database if you still need them. Without a restore a few such files are
+normal. One that may belong to a save that is still running is `too new to say`.
 
 To bring one back on a hosted cell, use an operator's credentials for the bucket. The
 server's own key may not delete versions. A plain delete leaves the bytes in the bucket, behind a
@@ -408,6 +419,9 @@ delete marker, until the lifecycle rule for noncurrent versions removes them aft
    ```
 
 5. Run `missing-files` again: the line is gone. The file opens at once, without a restart.
+
+For content of the wrong size, list the versions the same way. If an older version has the right size, copy
+it over the key (`aws s3api copy-object` with its `versionId` in `--copy-source`), and run `missing-files` again.
 
 Bring back only keys that `missing-files` prints. Other delete markers belong to content that was
 removed on purpose. On a single-tenant install the content is a file in `blobs/` in the data
