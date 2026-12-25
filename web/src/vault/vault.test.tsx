@@ -3,10 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
 import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Kept } from './client';
-import { toBase64, wrap } from './bridge';
+import { ClockWrong, toBase64, wrap } from './bridge';
 import { SeenRecord } from './seen';
 import type { Histories } from './history';
-import { PAUSED } from '../pages/drive/client';
+import { HttpError, PAUSED } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -955,6 +955,21 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  // The server answers the replay itself: this browser's clock is off, or it can't take it now.
+  it.each([['device_clock', 401, ClockWrong], ['unavailable', 503, HttpError]])('leaves no workspace open when the server answers the replay %s, and gives the changes back later', async (error, status, kind) => {
+    const { s, vault, added } = await changedAfterBackup(), server = fake.fetch;
+    let asked = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/replay') ? (asked++, Response.json({ error }, { status })) : server(input, init));
+    await expect(s.open(vault)).rejects.toBeInstanceOf(kind);
+    expect(asked).toBe(1);
+    expect(s.role()).toBe('');
+    await expect(s.loadTree()).rejects.toThrow('Open the encrypted workspace first.');
+    expect(fake.replays).toHaveLength(0);
+    vi.stubGlobal('fetch', server);
+    await s.open(vault);
+    expect(fake.records.get(vault)!.at(-1)).toEqual(added);
   });
 
   // tookBack: u2 (Editor) and u3 (Manager) are in the backup. Then u2 was removed and u3 made Reader,
@@ -2482,6 +2497,173 @@ describe('EncryptedDrive', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Open the restored copy' }));
     expect(await prompt()).toBeTruthy();
     expect(screen.queryByText('a.txt')).toBeNull();
+  });
+
+  // Every first opening asks. A vault this page made, still as it was made, is asked about in words of
+  // their own (assurance.fresh). fresh is a new account, before it has a vault.
+  const fresh = async () => {
+    fake.reduceUnfloored = true;
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    await s.createKey(PASSPHRASE);
+    s.recoverySaved();
+    return s;
+  };
+  const asks = async (s: VaultSession, vault: string) => {
+    await s.open(vault); await s.loadTree();
+    const a = s.assurance();
+    return !a.reduced ? 'nothing' : a.fresh ? 'new' : 'first';
+  };
+  const stored = (name: string, vault: string) => localStorage.getItem(`kydrive-vault-${name}:u1:${vault}`);
+
+  it('asks about every new workspace until the person starts, and after a reload in the ordinary words', async () => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    expect(await asks(s, vault)).toBe('new');
+    expect(await asks(s, vault)).toBe('new');
+    expect(stored('reduced', vault)).toBe('reduced');
+    const page = new VaultSession('u1', config, fake.bridge);
+    await page.unlock(PASSPHRASE);
+    expect(await asks(page, vault)).toBe('first');
+    page.confirmReduced();
+    expect(await asks(page, vault)).toBe('nothing');
+    expect(stored('feed', vault)).not.toBeNull();
+    const again = await s.createWorkspaceVault('w2');
+    s.lock(); await s.unlock(PASSPHRASE);
+    expect(await asks(s, again)).toBe('first');
+  });
+
+  it('asks after a run that did not count, however the next one ends', async () => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    const unmoved = vi.spyOn(VaultSession.prototype as unknown as { unmoved: () => Promise<boolean> }, 'unmoved').mockResolvedValueOnce(false);
+    expect(await asks(s, vault)).toBe('new');
+    expect(unmoved.mock.calls.length).toBeGreaterThan(1);
+    unmoved.mockRestore();
+    expect(stored('reduced', vault)).toBe('reduced');
+  });
+
+  it('asks when the page stops between a run that did not count and the next', async () => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    await s.open(vault);
+    const unmoved = vi.spyOn(VaultSession.prototype as unknown as { unmoved: () => Promise<boolean> }, 'unmoved').mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('the page stopped'));
+    await expect(s.loadTree()).rejects.toThrow('the page stopped');
+    unmoved.mockRestore();
+    expect(stored('reduced', vault)).toBe('reduced');
+    await s.loadTree();
+    expect(s.assurance().reduced).toBe(true);
+  });
+
+  const me = { user_id: 'u1', name: 'Me', role: 'manager' }, bea = { user_id: 'u2', name: 'Bea', role: 'editor' };
+  const shown = (vault: string) => ({ log: `feed-${vault}`, sequence: 1, hash: 'f' });
+  const joined = (...steps: (typeof me)[][]) => async (_: string, s: VaultSession) => {
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    for (const members of steps) { fake.members = members; await s.reconcile(); }
+    expect(s.members()).toHaveLength(steps.at(-1)!.length - 1); // the others
+  };
+  it.each([
+    ['somebody else is in it', joined([me, bea])],
+    ['somebody else has been in it', joined([me, bea], [me])],
+    ['the feed has an entry', async (v: string) => {
+      const elsewhere = new VaultSession('u1', config, fake.bridge);
+      await elsewhere.unlock(PASSPHRASE); await elsewhere.open(v); await elsewhere.loadTree();
+      await elsewhere.upload(v, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    }],
+    ['its head could not be recorded', (v: string) => fake.outcomes.push({ code: 'ok', shown: shown(v), reduced: true, not_recorded: true })],
+    ['a write is held', (v: string) => fake.outcomes.push({ code: 'ok', shown: shown(v), reduced: true, held: true })],
+    ['it is shown with a warning', (v: string) => fake.outcomes.push({ code: 'vault_held', shown: shown(v), reduced: true })],
+  ])('does not call its new workspace empty when %s', async (_, given) => {
+    const s = await fresh(), vault = await s.createWorkspaceVault('w1');
+    await s.open(vault);
+    await given(vault, s);
+    await s.loadTree();
+    expect(s.assurance()).toMatchObject({ reduced: true, fresh: false });
+  });
+
+  it('refuses another vault than the new one, and the new one elsewhere, until it was shown or the session is locked', async () => {
+    const other = '7b0c0000-0000-4000-8000-000000000000', wrong = 'shows another encrypted workspace than the one this browser has just created';
+    const s = await fresh(), first = await s.createWorkspaceVault('w1');
+    expect(() => s.expectMade('w1', other)).toThrow(wrong);
+    expect(() => s.expectMade('w2', first)).toThrow(wrong);
+    expect(() => s.expectMade('w1', first)).not.toThrow();
+    expect(() => s.expectMade('w2', other)).not.toThrow();
+    await asks(s, first);
+    expect(() => s.expectMade('w1', other)).not.toThrow(); // a rightful later one, as after a restore
+    await s.createWorkspaceVault('w3');
+    s.lock();
+    expect(() => s.expectMade('w3', other)).not.toThrow();
+  });
+
+  const setUp = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Set up encryption' }));
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.change(screen.getByLabelText('Passphrase again'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create encryption key' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'I saved my recovery key' }));
+  };
+  const ready = () => screen.findByRole('heading', { name: 'Your new encrypted workspace is ready' });
+
+  it('tells a new account that its first workspace is ready, opens it with Start, and refuses another in its place', async () => {
+    const { vault: other } = await readyVault();
+    localStorage.clear(); fake.keys.clear(); resetVaultSession();
+    fake.reduceUnfloored = true;
+    const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), onBound = vi.fn();
+    const page = (vault?: string) => <EncryptedDrive workspace={ws({ id: 'w2', vault })} user="u1" config={config} onBound={onBound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    await setUp();
+    await waitFor(() => expect(onBound).toHaveBeenCalled());
+    const made = await create.mock.results[0].value as string;
+    rerender(page(other));
+    expect(await screen.findByText(/shows another encrypted workspace than the one this browser has just created/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^(Open|Start)$/ })).toBeNull();
+    rerender(page(made));
+    await ready();
+    const asked = () => {
+      expect(screen.getByText('It is empty. If you expected files here, don\'t continue and tell your administrator.')).toBeTruthy();
+      expect(screen.queryByText('No files here yet')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Open' })).toBeNull();
+      expect(screen.queryByText(/newest files/)).toBeNull();
+    };
+    asked();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('heading', { name: 'Not opened' })).toBeTruthy();
+    rerender(page(other)); rerender(page(made));
+    await ready();
+    asked();
+    // A reload: another page, which did not make it.
+    cleanup(); resetVaultSession();
+    render(page(made));
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByRole('heading', { name: 'Nothing earlier to compare with' })).toBeTruthy();
+    expect(screen.getByText('There is no earlier record of this workspace to compare with yet, so we can\'t check whether these are the newest files. From now on this browser will notice if older ones are shown.')).toBeTruthy();
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+    create.mockRestore();
+  });
+
+  // That a workspace has no vault and no files is only the server's word: a dishonest one, or one
+  // restored to before the vault, says so of a workspace that has files, and the page makes a new vault.
+  it('warns in a new workspace made where the server dropped the vault, and opens nothing by itself', async () => {
+    const { s, vault } = await readyVault();
+    await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
+    fake.reduceUnfloored = true;
+    const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), onBound = vi.fn();
+    const page = (v?: string) => <EncryptedDrive workspace={ws({ id: 'w-dropped', vault: v })} user="u1" config={config} onBound={onBound} onPlaintext={() => {}} />;
+    const { rerender } = render(page());
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await waitFor(() => expect(onBound).toHaveBeenCalled());
+    const made = await create.mock.results[0].value as string;
+    expect(made).not.toBe(vault);
+    rerender(page(made));
+    await ready();
+    expect(screen.getByText(/If you expected files here, don't continue/)).toBeTruthy();
+    await new Promise(r => setTimeout(r, 50));
+    expect(screen.queryByText('No files here yet')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect(await screen.findByText('No files here yet')).toBeTruthy();
+    expect(stored('reduced', made)).toBeNull();
+    create.mockRestore();
   });
 
   it('offers the owner the record reset at the account cap, explains the cost first, and hands KyIdentity the signed reset by link', async () => {

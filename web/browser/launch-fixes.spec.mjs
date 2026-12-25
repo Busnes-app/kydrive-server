@@ -71,13 +71,11 @@ test('uploading an existing name offers Replace, Keep both and Cancel', async ({
   await page.getByRole('menuitem', { name: 'Share', exact: true }).click();
   const sharing = page.getByRole('dialog', { name: `Share ${name}`, exact: true });
   await expect(sharing.getByLabel('Find a person', { exact: true })).toHaveAccessibleDescription(/choose Add as reader beside a matching person/);
-  const help = await sharing.locator('#share-person-help').boundingBox();
-  const person = await sharing.getByLabel('Find a person', { exact: true }).boundingBox();
+  // Measured in one step: the dialog may still be moving.
+  const [person, help, access] = await sharing.evaluate(dialog => ['search', 'help', 'role']
+    .map(part => dialog.querySelector(`#share-person-${part}`).getBoundingClientRect().toJSON()));
   expect(help.y).toBeGreaterThanOrEqual(person.y + person.height);
-  if (testInfo.project.use.viewport.width < 720) {
-    const access = await sharing.getByLabel('Access', { exact: true }).boundingBox();
-    expect(help.y + help.height).toBeLessThan(access.y);
-  }
+  if (testInfo.project.use.viewport.width < 720) expect(help.y + help.height).toBeLessThan(access.y);
   const close = sharing.getByRole('button', { name: 'Close', exact: true });
   const closeBox = await close.boundingBox();
   expect(closeBox.width).toBeGreaterThanOrEqual(40);
