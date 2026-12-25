@@ -8,6 +8,10 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   hybrid signing key. KyDrive signs receipts only after the store commits the record.
 - Witness checkpoints bind the exact log ID, sequence, hash and issue time. A delayed response
   must not renew a superseded head. The witness signs only extensions or the exact current head.
+- `Checkpoint.CheckAge` is the only copy of the time rule (less than `MaxCheckpointAge` old, at most
+  `MaxCheckpointAhead` ahead; why: native clients spec §4.3); never compare `issued_ms` with a clock
+  by hand. `VerifyCheckpoint` checks the time last, so `ErrClock` means that head and signature
+  are right. `ErrClock` still refuses: it only lets a caller say what is wrong.
 - The witness receives opaque hashes and keeps its own durable state and distinct signing key.
 - Every head change bumps `witness_counter` in the same transaction. No checkpoint is answered
   (`Advance`, retries included, or `Current`) until the marker file outside the database holds
