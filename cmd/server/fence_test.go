@@ -360,8 +360,12 @@ func TestFenceRestoredDatabase(t *testing.T) {
 // other says so. Both are processes of their own, as each names its sessions in its environment.
 func TestTwoFencesAtOnce(t *testing.T) {
 	const which = "KYDRIVE_TEST_FENCE_ON"
-	if dsn := os.Getenv(which); dsn != "" { // one of the two
+	pooled := os.Getenv("KY_TEST_POOLED") != "" // scripts/test-pgbouncer.sh
+	if dsn := os.Getenv(which); dsn != "" {     // one of the two
 		aloneEvery = 50 * time.Millisecond
+		if pooled {
+			aloneWait = 5 * time.Second
+		}
 		cfg := &config.Config{Database: config.DatabaseConfig{Driver: "postgres", DSN: dsn, Tenancy: drive.TenancyMulti, StaffOrg: fenceStaff, Cells: []string{"eu-1"}, MaxOpenConns: 10, DataDir: t.TempDir()}}
 		cfg.Security.EncryptionKey = testdb.Key
 		in := confirmed("one")
@@ -389,6 +393,19 @@ func TestTwoFencesAtOnce(t *testing.T) {
 	wg.Wait()
 	r.db = testdb.Open(t, r.cfg.Database)
 	both := outs[0] + outs[1]
+	// A pool keeps the other one's connections too, without their name: one gives up, or both do.
+	gaveUp := func(i int) bool {
+		return pooled && errs[i] != nil && strings.Contains(outs[i], "Stop every KyDrive server")
+	}
+	if gaveUp(0) && gaveUp(1) {
+		r.untouched("two at once through a pool")
+		return
+	}
+	for i := range outs {
+		if gaveUp(i) {
+			errs[i], both = nil, both+"Already done"
+		}
+	}
 	if errs[0] != nil || errs[1] != nil || strings.Count(both, "\nDone.") != 1 || strings.Count(both, "Already done") != 1 {
 		t.Fatalf("%v %v\n%s\n---\n%s", errs[0], errs[1], outs[0], outs[1])
 	}

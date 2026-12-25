@@ -506,6 +506,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		{"the same, organization deleted", []step{disable, enable, restore, gone, purgeOrg}, all, [5]string{keep, keep, wipe, keep, keep}},
 	} {
 		t.Run(c.when, func(t *testing.T) {
+			t.Parallel()
 			o, _, _, _, _ := eraseFixture(t)
 			e := &ended{t: t, d: o.d, user: "a1"}
 			names := map[string][5]string{"android": c.phone, "windows": c.computers}
