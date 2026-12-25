@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Dialog } from '../../components/Dialog';
 import { Alert } from '../../components/Alert';
-import { knownVault } from '../../vault/client';
+import { KnownEncrypted, knownVault } from '../../vault/known';
 import { change, folder, list, type DriveFile, type Folder, type Workspace } from './client';
 
 export type Item = { kind: 'file'; file: DriveFile } | { kind: 'folder'; folder: Folder };
-const REFUSED = 'This browser knows this workspace as encrypted, so nothing readable is added or changed there.';
+const REFUSED = new KnownEncrypted().message;
 export type Mode = 'rename' | 'move' | 'copy';
 
 function descendants(folders: Folder[], root: string): Set<string> {
