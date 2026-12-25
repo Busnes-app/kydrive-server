@@ -74,18 +74,6 @@ Interface and behaviour changes, newest first.
   and a changed password delete them, and so does a browser that was removed or signed out from
   elsewhere, when it is next used. A sign-in that only ran out keeps them. A deletion that is cut
   off is finished when KyDrive is next opened.
-- **An encrypted workspace with many changes of its members opens faster.** The check of 97 changes
-  takes 0.14 s instead of 0.8 s.
-- **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
-  and `Session.Kind` says what the founder signed. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
-- **People can share an encrypted folder with each other**, on multi-tenant servers. Off by default
-  (`KYDRIVE_PEOPLE_FOLDERS`). A folder needs no administrator and no workspace: choose **New shared
-  folder**, tick the people and create it. Its managers decide who is in it, and nobody gets in
-  without a manager's click beside their key. Whoever leaves can open nothing
-  more at once, and the others only read until a manager's page has made a new key. **Download all
-  my files** and the export page include shared folders. Switch it on only
-  when every replica runs this release, and don't go back to an older one afterwards
-  (`docs/VAULT-INTEGRATION.md`, "People folders").
 - **KyDrive sets its transaction level itself once it is connected to PostgreSQL,** no longer as a
   startup parameter, so PgBouncer needs no exception for it. PgBouncer must be in session mode. A
   direct connection behaves as before.
