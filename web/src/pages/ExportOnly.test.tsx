@@ -332,4 +332,98 @@ describe('the page of an export-only sign-in', () => {
     expect(asked).toEqual(['POST', 'POST']);
     expect(forgotten).toBeGreaterThan(0);
   });
+
+  describe('once this sign-in is over', () => {
+    const own = { authenticated: true, export_only: true, user: { id: 'u1' } };
+    let me: unknown, asked: number;
+    beforeEach(() => {
+      me = own; asked = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) !== '/api/auth/me' ? server(input, init) : (asked++, me ? Response.json(me) : new Response('', { status: 503 })));
+    });
+    afterEach(() => { vi.useRealTimers(); });
+    const shown = (go: (url: string) => void) => render(<ExportOnly user="u1" onLogout={() => {}} go={go} />);
+
+    it.each([['the organization works again', { authenticated: false }], ['another tab signed in as usual', { authenticated: true, user: { id: 'u1' } }], ['another account signed in', { ...own, user: { id: 'u2' } }]])('goes to sign-in by itself: %s', async (_, next) => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      const go = vi.fn();
+      shown(go);
+      await screen.findByText('There are no files to download.');
+      await vi.advanceTimersByTimeAsync(15_000);
+      await waitFor(() => expect(asked).toBe(1));
+      me = null; // an outage says nothing
+      await vi.advanceTimersByTimeAsync(15_000);
+      await waitFor(() => expect(asked).toBe(2));
+      expect(go).not.toHaveBeenCalled();
+      me = next;
+      await vi.advanceTimersByTimeAsync(15_000);
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('looks when somebody comes back to the page, and stops looking by itself before the hour is over', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      const go = vi.fn();
+      shown(go);
+      await screen.findByText('There are no files to download.');
+      await vi.advanceTimersByTimeAsync(55 * 60_000);
+      const before = asked;
+      expect(before).toBeGreaterThan(200);
+      me = { authenticated: false };
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(asked).toBe(before);
+      expect(go).not.toHaveBeenCalled();
+      vi.useRealTimers(); // waitFor's own
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+    });
+
+    it('goes to sign-in and not to an error when the page is opened too late', async () => {
+      me = { authenticated: false };
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => String(input) === '/api/auth/me' ? Response.json(me) : Response.json({ error: 'Authentication required' }, { status: 401 }));
+      const go = vi.fn();
+      shown(go);
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+      expect(screen.queryByText('Authentication required')).toBeNull();
+    });
+
+    it('asks before the zip file, and gets it while the sign-in lasts', async () => {
+      places = [place({ items: 2 })];
+      const go = vi.fn();
+      shown(go);
+      const link = await screen.findByRole('link', { name: 'Download My files as a zip' });
+      fireEvent.click(link);
+      await waitFor(() => expect(go).toHaveBeenLastCalledWith('/api/export'));
+      me = { authenticated: false };
+      fireEvent.click(link);
+      await waitFor(() => expect(go).toHaveBeenLastCalledWith('/'));
+      expect(go).toHaveBeenCalledTimes(2);
+    });
+
+    it('stays while a download is open, and goes when it is closed', async () => {
+      await used();
+      const go = vi.fn();
+      shown(go);
+      await click('Download all my files');
+      await screen.findByRole('button', { name: 'Continue' });
+      me = { authenticated: false };
+      const before = asked;
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(asked).toBe(before);
+      expect(go).not.toHaveBeenCalled();
+      await click('Cancel');
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+    });
+
+    it('opens no download any more', async () => {
+      await used();
+      const go = vi.fn();
+      shown(go);
+      const b = await screen.findByRole('button', { name: 'Download all my files' });
+      await waitFor(() => expect((b as HTMLButtonElement).disabled).toBe(false));
+      me = { authenticated: false };
+      fireEvent.click(b);
+      await waitFor(() => expect(go).toHaveBeenCalledWith('/'));
+      expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    });
+  });
 });
