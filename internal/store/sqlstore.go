@@ -1434,11 +1434,7 @@ const ssoSubjectUser = `u.sso_subject = f.subject AND (u.sso_provider = f.provid
 // A logout only inserts its fence and ends its own sessions, codes and devices. Expired fences
 // are reconciled and removed together by drive.PruneDevices.
 func (s *sessionStore) EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (int, error) {
-	if err := s.store.inTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO sso_logouts (sid, org_id, expires_at) VALUES (?, ?, ?)
-ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid, org, fenceUntil.UTC())
-		return err
-	}); err != nil {
+	if err := s.store.fenceSSOSession(ctx, sid, org, fenceUntil); err != nil {
 		return 0, err
 	}
 	if hook := s.store.afterSSOLogoutFence; hook != nil {
@@ -1456,6 +1452,29 @@ ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid,
 	return other, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
 		return s.store.drive.RevokeSSOSIDGrants(ctx, tx, sid, org)
 	}, `sso_sid = ? AND user_id IN (SELECT id FROM users WHERE org_id = ?)`, sid, org)
+}
+
+func (s *sessionStore) EndExportSignIns(ctx context.Context, sid, subject, org string, cutoff, fenceUntil time.Time) (ended int64, err error) {
+	if sid == "" {
+		err = s.store.fenceSSOSubject(ctx, drive.ExportFence("", org), subject, cutoff, fenceUntil)
+	} else {
+		err = s.store.fenceSSOSession(ctx, drive.ExportFence(sid, org), org, fenceUntil)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if hook := s.store.afterSSOLogoutFence; hook != nil {
+		hook()
+	}
+	err = s.store.inTx(ctx, func(tx *sql.Tx) error {
+		if sid == "" {
+			ended, err = drive.EndExportSubject(ctx, tx, subject, org, cutoff)
+		} else {
+			ended, err = drive.EndExportSID(ctx, tx, sid, org)
+		}
+		return err
+	})
+	return ended, err
 }
 
 // spendLogoutToken records token's jti until it expires, or answers ErrLogoutTokenSpent.
@@ -1476,6 +1495,15 @@ func (s *sessionStore) spendLogoutToken(ctx context.Context, tx *sql.Tx, token L
 		return ErrLogoutTokenSpent
 	}
 	return nil
+}
+
+// fenceSSOSession commits a fence refusing the sign-in sid in org until fenceUntil.
+func (s *SQLStore) fenceSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO sso_logouts (sid, org_id, expires_at) VALUES (?, ?, ?)
+ON CONFLICT (sid, org_id) DO UPDATE SET expires_at = excluded.expires_at`), sid, org, fenceUntil.UTC())
+		return err
+	})
 }
 
 // fenceSSOSubject commits a fence refusing the subject's logins issued before cutoff until
