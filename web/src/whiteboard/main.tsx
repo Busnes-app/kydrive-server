@@ -7,6 +7,7 @@ import type { ExcalidrawInitialDataState } from '@excalidraw/excalidraw/types';
 import { e2eOnly, secureFetch } from '../api';
 import './whiteboard.css';
 import { names } from '../brand';
+import { knownVault, refuseReadable } from '../vault/known';
 
 type Meta = { id: string; workspace: string; parent: string; name: string; revision: number; editable: boolean };
 type Scene = Parameters<NonNullable<React.ComponentProps<typeof Excalidraw>['onChange']>>;
@@ -22,20 +23,35 @@ async function errorText(r: Response): Promise<string> {
   return `HTTP ${r.status}`;
 }
 
-async function open(id: string): Promise<{ file: Meta; scene: ExcalidrawInitialDataState }> {
+type Opened = { file: Meta; scene: ExcalidrawInitialDataState; user: string };
+
+// account is who is signed in: what this browser knows of a workspace is kept per account.
+async function account(): Promise<string> {
+  const r = await fetch('/api/auth/me');
+  if (!r.ok) throw new Error(await errorText(r));
+  const v = await r.json() as { user?: { id?: unknown } } | null;
+  if (typeof v?.user?.id !== 'string') throw new Error('Sign in to open this whiteboard.');
+  return v.user.id;
+}
+
+// A whiteboard is readable on the server. In a workspace that this browser knows as encrypted it opens
+// nothing and, if another tab learned that meanwhile, saves nothing more.
+async function open(id: string): Promise<Opened> {
+  const user = await account();
   const info = await fetch(`/api/drive/files/${encodeURIComponent(id)}`);
   if (!info.ok) throw new Error(await errorText(info));
   const file: unknown = await info.json();
   if (!meta(file)) throw new Error('Invalid server response');
+  refuseReadable(user, file.workspace);
   const download = await fetch(`/api/drive/files/${encodeURIComponent(id)}/download`);
   if (!download.ok) throw new Error(await errorText(download));
   // Excalidraw's own loader validates and migrates the scene, so old or foreign files open as upstream would.
   const { elements, appState, files } = await loadFromBlob(await download.blob(), null, null);
   const theme = document.documentElement.style.colorScheme === 'dark' ? 'dark' : 'light';
-  return { file, scene: { elements, appState: { ...appState, theme }, files } };
+  return { user, file, scene: { elements, appState: { ...appState, theme }, files } };
 }
 
-function Board({ file, scene }: { file: Meta; scene: ExcalidrawInitialDataState }) {
+function Board({ file, scene, user }: Opened) {
   const [status, setStatus] = useState(file.editable ? 'Saved' : 'Read only');
   const revision = useRef(file.revision);
   const latest = useRef<Scene | null>(null);
@@ -50,6 +66,7 @@ function Board({ file, scene }: { file: Meta; scene: ExcalidrawInitialDataState 
     const [elements, appState, files] = latest.current;
     const body = serializeAsJSON(elements, appState, files, 'local');
     if (body === saved.current) { setStatus('Saved'); return; }
+    if (knownVault(user, file.workspace) !== null) { stopped.current = true; setStatus('Not saved: this browser knows this workspace as encrypted'); return; }
     saving.current = true;
     setStatus('Saving…');
     try {
@@ -118,7 +135,7 @@ function Board({ file, scene }: { file: Meta; scene: ExcalidrawInitialDataState 
 }
 
 function App() {
-  const [state, setState] = useState<{ file: Meta; scene: ExcalidrawInitialDataState } | string | null>(null);
+  const [state, setState] = useState<Opened | string | null>(null);
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get('file');
     if (!id) { setState('No whiteboard specified'); return; }
@@ -129,7 +146,7 @@ function App() {
   if (state === null) return <p className="wb-message">Opening…</p>;
   if (typeof state === 'string') return <p className="wb-message" role="alert">{state}</p>;
   document.title = `${state.file.name} · ${names.drive}`;
-  return <Board file={state.file} scene={state.scene} />;
+  return <Board {...state} />;
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
