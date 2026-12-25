@@ -82,8 +82,8 @@ export function saveAs(blob: Blob, name: string) {
 const closes = (e: unknown) => [DeviceWiped, FeedRolledBack, SignInAgain, AckRequired, PinChanged].some(c => e instanceof c) || e instanceof VaultRefused && !(e instanceof NotRecorded);
 
 // Shared is a folder that people share (people.tsx): how the server lists it, who joined as it was
-// made (asked once), and what the page around it does when it changes or this account is out of it.
-export type Shared = { folder: PeopleFolder; joined: () => string[]; reload: () => Promise<void>; onOut: (note: string) => void; onNewFolder?: () => void };
+// made and why somebody did not (asked once), and what the page around it does when it changes or this account is out of it.
+export type Shared = { folder: PeopleFolder; joined: () => { names: string[]; missing: string } | null; reload: () => Promise<void>; onOut: (note: string) => void; onNewFolder?: () => void };
 // counts is what the list says about a folder, worked out from its members.
 const counts = (who: FolderMember[]) => [who.some(isGone), who.filter(m => m.state !== 'left').length, who.filter(m => m.role === 'manager' && m.state === 'active').length].join();
 const LOST = 'This folder was restored from a backup that is missing its newest changes. Only someone who manages it could confirm that, and nobody can any more.';
@@ -347,7 +347,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   useEffect(() => {
     let live = true;
     setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setUnplaced([]); setPlaceIn(null); chooseFor.current = null; setPeople([]); setView(openSettings ? 'settings' : 'files'); setHistory(null); withdraw();
-    setInside({ members: [] }); setInvited([]); setPeopleOpen(false); setRenaming(null); setTakenOut([]); tidied.current = ''; const joined = shared?.joined() ?? []; setNews(joined.length ? joinedNews(joined) : '');
+    setInside({ members: [] }); setInvited([]); setPeopleOpen(false); setRenaming(null); setTakenOut([]); tidied.current = ''; const joined = shared?.joined(); setNews(joined?.names.length ? joinedNews(joined.names) : ''); if (joined?.missing) setMessage(joined.missing);
     // Try again keeps the uploads; another workspace does not.
     const place = `${workspace.id}/${workspace.vault ?? ''}`;
     if (tried.current === tries || visited.current !== place) { visit.current++; setUploads([]); stopped.current = []; }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { FakeVault, installLocks, seal } from './fake.test-support';
-import { FOLDER_LIMIT, KEY_CHANGE, KeyChange, UNMANAGED, Unconfirmed, VaultChanged, fingerprint, lockVaultSession, otherKey, resetVaultSession, vaultSession } from './client';
+import { FOLDER_LIMIT, KEY_CHANGE, KeyChange, UNMANAGED, Unconfirmed, VaultChanged, fingerprint, lockVaultSession, notChosen, otherKey, resetVaultSession, vaultSession } from './client';
 import type { Kept, VaultSession } from './client';
 import { toBase64 } from './bridge';
 import type { SharedFolders } from '../pages/Drive';
@@ -647,6 +647,32 @@ describe('people folders: the pages', () => {
     fireEvent.click(await button('Add Cleo'));
     await waitFor(() => expect(who(id)).toEqual(['ben:manager', `cleo:${role}`, 'u1:manager']));
     await waitFor(() => expect(screen.queryByText('Not in this folder yet: Cleo.')).toBeNull());
+  });
+
+  it('asks before it adds somebody whose key is not the one they were chosen with', async () => {
+    const s = await page();
+    await click('New shared folder');
+    const box = within(await screen.findByRole('dialog', { name: 'New shared folder' }));
+    fireEvent.change(box.getByLabelText('Folder name'), { target: { value: 'Budget' } });
+    fireEvent.click(await box.findByRole('checkbox', { name: 'Add Ben' }));
+    fireEvent.click(await box.findByRole('checkbox', { name: 'Add Cleo' }));
+    fake.keys.set('cleo', keyOf('mallory'));
+    fireEvent.click(box.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText('Not in this folder yet: Cleo.')).toBeTruthy();
+    expect(await screen.findByText('The key of Cleo is not the one you saw. Check the key number and try again.')).toBeTruthy();
+    const [id] = [...fake.folders.keys()], records = posts(`/vaults/${id}/records`).length, other = await fingerprint(keyOf('mallory'));
+    await click('Add people');
+    expect(await screen.findByText(notChosen('Cleo'))).toBeTruthy();
+    expect([screen.queryByRole('button', { name: 'Add Cleo' }), screen.queryByRole('checkbox', { name: 'Cleo can also manage people' })]).toEqual([null, null]);
+    // Not by another way either.
+    await expect(s.letIn({ ...invite('cleo', 'Cleo'), fingerprint: other })).rejects.toThrow(notChosen('Cleo'));
+    expect([posts(`/vaults/${id}/records`).length, who(id)]).toEqual([records, ['ben:manager', 'u1:manager']]);
+    // After a yes it is an ordinary add, and what was chosen beside the old key is not carried over.
+    await click('Use the new key of Cleo');
+    expect((await screen.findByRole('checkbox', { name: 'Cleo can also manage people' }) as HTMLInputElement).checked).toBe(false);
+    expect([screen.queryByText(notChosen('Cleo')), who(id)]).toEqual([null, ['ben:manager', 'u1:manager']]);
+    fireEvent.click(await button('Add Cleo'));
+    await waitFor(() => expect(who(id)).toEqual(['ben:manager', 'cleo:editor', 'u1:manager']));
   });
 
   it('is not offered where the server has it off, but folders are still listed', async () => {

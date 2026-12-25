@@ -128,7 +128,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   const current = workspaces.find(w => w.id === selected);
   // The folders people share are listed once this browser's key is unlocked: every request is signed.
   const [vault, setVault] = useState<VaultSession | null>(null);
-  const joined = useRef<{ id: string; names: string[] } | null>(null); // who came in as a folder was made, said once
+  const joined = useRef<{ id: string; names: string[]; missing: string } | null>(null); // who came in as a folder was made, said once
   const [farewell, setFarewell] = useState('');
   const shared = people?.folders.find(f => f.id === selected);
   const mounted = useRef(true);
@@ -440,12 +440,12 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       {shared?.deleted && wiped ? <section className="page drive-page"><Alert>{new DeviceWiped().message}</Alert></section>
         : shared?.deleted && vault ? <DeletedFolder session={vault} folder={shared} onRestored={() => { setFarewell(''); void loadShared().catch(() => {}); }} />
         : <EncryptedDrive workspace={shownWorkspace} workspaces={[...workspaces, ...(people?.folders ?? []).filter(f => !f.deleted).map(asWorkspace)]} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === shownWorkspace.id} folderList={folderList} onUnlocked={unlocked}
-          shared={shared && { folder: shared, joined: () => { const at = joined.current; joined.current = null; return at?.id === shared.id ? at.names : []; }, reload: loadShared, onNewFolder: make ? () => onMakingFolder?.(true) : undefined,
+          shared={shared && { folder: shared, joined: () => { const at = joined.current; joined.current = null; return at?.id === shared.id ? at : null; }, reload: loadShared, onNewFolder: make ? () => onMakingFolder?.(true) : undefined,
             onOut: note => { opened.current = null; setFarewell(note); onSelectWorkspace(''); void loadShared().catch(() => {}); } }}
           onBound={reload}
           onPlaintext={() => { setPlaintext(p => new Set(p).add(shownWorkspace.id)); void reload().catch(() => {}); }} />}
       {makingFolder && vault && <NewFolder session={vault} onClose={() => onMakingFolder?.(false)}
-        onMade={(id, names) => { joined.current = { id, names }; onMakingFolder?.(false); setFarewell(''); void loadShared().catch(() => {}).then(() => onSelectWorkspace(id)); }} />}
+        onMade={(id, names, missing) => { joined.current = { id, names, missing }; onMakingFolder?.(false); setFarewell(''); void loadShared().catch(() => {}).then(() => onSelectWorkspace(id)); }} />}
     </>;
   }
   const vaultNote = vaultConfig && current?.role && !current.vault ? 'This workspace already holds files that are not end-to-end encrypted, so it stays as it is.' : '';
