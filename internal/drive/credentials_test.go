@@ -241,36 +241,22 @@ func TestPasswordChangeRevokesCredentials(t *testing.T) {
 			if _, _, err = d.ServiceToken(ctx, "service-secret"); !errors.Is(err, drive.ErrDenied) {
 				t.Fatalf("service token survived: %v", err)
 			}
-			var wipe drive.ErrDeviceRevoked
-			if _, err = d.DeviceUser(ctx, token, anyKey); !errors.As(err, &wipe) || wipe.Wipe {
-				t.Fatalf("device survived or was wiped: %v", err)
+			// As expired: it keeps its files, and still hears of a later end of the account
+			// (TestSignInAgainKeepsLinks).
+			var revoked drive.ErrDeviceRevoked
+			if _, err = d.DeviceUser(ctx, token, anyKey); !errors.Is(err, drive.ErrDenied) || errors.As(err, &revoked) {
+				t.Fatalf("device survived or was unlinked: %v", err)
 			}
 		})
 	}
 }
 
-// Q3: guest links are session-outliving credentials. A password replacement, operator reset or
-// directory deactivation revokes the account's guest links, and reactivation does not bring them
-// back.
+// Q3: guest links are session-outliving credentials. A directory deactivation revokes the account's
+// guest links, and reactivation does not bring them back.
 func TestAccountSecurityRevokesGuestLinks(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	local := func(st store.Store) error {
-		return drive.ExecSQL(ctx, st.Drive(), `UPDATE users SET sso_provider='local',password_hash='old',must_change_password=true WHERE id='worker'`)
-	}
 	for name, change := range map[string]func(store.Store) error{
-		"forced replacement": func(st store.Store) error {
-			if err := local(st); err != nil {
-				return err
-			}
-			return st.Users().CompletePasswordChange(ctx, "worker", "old", "new", "")
-		},
-		"operator reset": func(st store.Store) error {
-			if err := local(st); err != nil {
-				return err
-			}
-			return st.Users().ResetAdminPassword(ctx, "worker", "reset")
-		},
 		"deactivation and reactivation": func(st store.Store) error {
 			for _, active := range []bool{false, true} {
 				if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: "worker", Username: "worker", Active: active}); err != nil {

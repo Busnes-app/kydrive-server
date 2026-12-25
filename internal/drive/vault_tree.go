@@ -99,28 +99,34 @@ func insertVaultFeedRow(ctx context.Context, tx *sql.Tx, org, id, kind, body str
 	return err
 }
 
-// purgeVaultSubtree purges item and everything under it, and returns the blobs to remove
-// after commit.
+// purgeVaultSubtree purges item and everything under it, in a fixed number of statements, and
+// returns the blobs to remove after commit: the versions, and checkpoints, which are blobs of
+// their own.
 func purgeVaultSubtree(ctx context.Context, tx *sql.Tx, org, id, item string) ([]string, error) {
-	ids, err := column(ctx, tx, `WITH RECURSIVE sub(id) AS (
+	const sub = `(WITH RECURSIVE sub(id) AS (
  SELECT file_id FROM drive_vault_file_states WHERE org_id=?1 AND vault_id=?2 AND file_id=?3
  UNION SELECT s.file_id FROM drive_vault_file_states s JOIN sub ON s.parent=sub.id WHERE s.org_id=?1 AND s.vault_id=?2)
-SELECT id FROM sub`, org, id, item)
+SELECT id FROM sub)`
+	blobs, err := column(ctx, tx, `SELECT blob FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id IN `+sub+` UNION ALL
+SELECT x.checkpoint_object FROM drive_vault_editor_blobs x JOIN drive_vault_bindings b USING(binding_id)
+WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id IN `+sub+` AND x.checkpoint_object IS NOT NULL`, org, id, item)
 	if err != nil {
 		return nil, err
 	}
-	var blobs []string
-	for _, x := range ids {
-		b, err := purgeVaultFile(ctx, tx, org, id, x)
-		if err != nil {
-			return nil, err
-		}
-		blobs = append(blobs, b...)
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET state='purged',at=? WHERE org_id=? AND vault_id=? AND file_id=?`, time.Now().Unix(), org, id, x); err != nil {
+	for _, q := range []string{
+		// CryptPad keeps a purged room's history, so its ID may never be reserved again.
+		retireRooms + ` WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id IN ` + sub + ` ON CONFLICT DO NOTHING`,
+		`DELETE FROM drive_vault_versions WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub,
+		`DELETE FROM drive_vault_bindings WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub,
+		`DELETE FROM drive_vault_upload_segments WHERE session IN (SELECT id FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub + `)`,
+		`DELETE FROM drive_vault_uploads WHERE org_id=?1 AND vault_id=?2 AND file_id IN ` + sub,
+	} {
+		if _, err := tx.ExecContext(ctx, q, org, id, item); err != nil {
 			return nil, err
 		}
 	}
-	return blobs, nil
+	_, err = tx.ExecContext(ctx, `UPDATE drive_vault_file_states SET state='purged',at=?4 WHERE org_id=?1 AND vault_id=?2 AND file_id IN `+sub, org, id, item, time.Now().Unix())
+	return blobs, err
 }
 
 // ApplyVaultOp applies one member-signed tree statement: create or move an item, or trash,

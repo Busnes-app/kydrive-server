@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -982,10 +983,14 @@ func TestVaultTransitionsAreMetered(t *testing.T) {
 	v.commit(next)
 }
 
-// A new org's first encrypted upload waits for the answer to its first storage report. While that
-// doesn't come, it is told to try again, not that the storage is full.
-func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
-	t.Parallel()
+// poolVault is a vault in an organization with a storage pool, whose only member is usr_ann (mgrA).
+type poolVault struct {
+	*uploadVault
+	db *sql.DB
+}
+
+func newPoolVault(t *testing.T) *poolVault {
+	t.Helper()
 	const org = "10000000-0000-4000-8000-00000000000a"
 	m := setupEmptyMultiServer(t)
 	recordOrgs(t, m.st.Drive(), m.db, org)
@@ -997,7 +1002,7 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	v := &uploadVault{t: t, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
+	v := &uploadVault{t: t, org: org, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
 	var err error
 	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), v.witnessKey, v.publisher.Public()); err != nil {
 		t.Fatal(err)
@@ -1020,26 +1025,69 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 	v.commit(vault.Record{Org: org, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_ann",
 		State: vault.State{Generation: 1, Recipient: v.gen.Recipient().String(), NameIndex: v.wrap(v.gen, "index"),
 			Members: []vault.Member{{User: "usr_ann", Fingerprint: key.Fingerprint(), Role: vault.Manager, Wrap: v.wrap(v.mgrAge, v.gen.String())}}}})
-	rev, err := (vault.Revision{Document: vault.Document{Org: org, Vault: v.head.Vault, File: uuid.NewString(),
+	return &poolVault{v, m.db}
+}
+
+func (v *poolVault) exec(q string, args ...any) {
+	v.t.Helper()
+	if _, err := v.db.Exec(q, args...); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
+// set changes the organization's row.
+func (v *poolVault) set(q string, args ...any) {
+	v.t.Helper()
+	if _, err := v.db.Exec(`UPDATE drive_orgs SET `+q+` WHERE id=?`, append(args, v.org)...); err != nil {
+		v.t.Fatal(err)
+	}
+}
+
+// freeze sends a storage report without an answer. It says n bytes less than are stored.
+func (v *poolVault) freeze(n int64) {
+	v.t.Helper()
+	v.set("report_due=1")
+	if _, _, err := v.st.Drive().BeginReports(v.t.Context(), false, ""); err != nil {
+		v.t.Fatal(err)
+	}
+	v.set("report_used=report_used-?", n)
+}
+
+// answer answers the report under way, with room bytes more than it said.
+func (v *poolVault) answer(room int64) {
+	v.t.Helper()
+	reports, _, err := v.st.Drive().BeginReports(v.t.Context(), false, "")
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	for _, r := range reports {
+		if r.OrgID == v.org {
+			if _, err := v.st.Drive().ApplyReports(v.t.Context(), []suitedir.StorageResult{{OrgID: r.OrgID, Result: "ok", Seq: r.Seq, CeilingBytes: r.UsedBytes + room, TTLSeconds: drive.GrantTTL}}); err != nil {
+				v.t.Fatal(err)
+			}
+		}
+	}
+}
+
+// A new org's first encrypted upload waits for the answer to its first storage report. While that
+// doesn't come, it is told to try again, not that the storage is full.
+func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
+	t.Parallel()
+	v := newPoolVault(t)
+	rev, err := (vault.Revision{Document: vault.Document{Org: v.org, Vault: v.head.Vault, File: uuid.NewString(),
 		Generation: 1, Head: v.cp.Head, Signer: "usr_ann"}, Number: 1, Digest: strings.Repeat("a", 64), Size: 100}).Sign(v.mgrKey)
 	if err != nil {
 		t.Fatal(err)
-	}
-	set := func(q string) {
-		t.Helper()
-		if _, err := m.db.Exec(`UPDATE drive_orgs SET ` + q + ` WHERE id='` + org + `'`); err != nil {
-			t.Fatal(err)
-		}
 	}
 	start := func(ctx context.Context) *httptest.ResponseRecorder {
 		r := v.mgrA.request("POST", "/api/vaults/"+rev.Vault+"/files/"+rev.File+"/uploads", nil, "KyDrive-Vault-Revision", header(rev), "KyDrive-Vault-Checkpoint", header(v.cp))
 		return serve(v.srv, r.WithContext(ctx))
 	}
-	set("grant_ceiling=0,grant_expires=0,report_inflight=0") // answered unknown_org
+	v.set("grant_ceiling=0,grant_expires=0,report_inflight=0") // answered unknown_org
 	if w := start(t.Context()); w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("no grant for this org: %d %s", w.Code, w.Body)
 	}
-	set("grant_ceiling=NULL,report_due=1") // as a new org is recorded
+	v.set("grant_ceiling=NULL,report_due=1") // as a new org is recorded
 	started := make(chan *httptest.ResponseRecorder, 1)
 	go func() { started <- start(t.Context()) }()
 	select {
@@ -1047,17 +1095,7 @@ func TestFirstVaultUploadWaitsForTheFirstGrant(t *testing.T) {
 		t.Fatalf("it did not wait: %d %s", w.Code, w.Body)
 	case <-time.After(500 * time.Millisecond):
 	}
-	reports, _, err := m.st.Drive().BeginReports(t.Context(), false, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, r := range reports {
-		if r.OrgID == org {
-			if _, err := m.st.Drive().ApplyReports(t.Context(), []suitedir.StorageResult{{OrgID: r.OrgID, Result: "ok", Seq: r.Seq, CeilingBytes: r.UsedBytes + 1000, TTLSeconds: drive.GrantTTL}}); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	v.answer(1000)
 	if w := <-started; w.Code != http.StatusCreated {
 		t.Fatalf("after the first answer: %d %s", w.Code, w.Body)
 	}
