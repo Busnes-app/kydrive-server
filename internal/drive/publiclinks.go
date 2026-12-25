@@ -179,6 +179,13 @@ func (s *Store) sharingOff(ctx context.Context, q queryer, user, org string, now
 	return "", 0, nil
 }
 
+// OrgDates is what KyIdentity's org list says beside suitedir.Org: the first payments, and when an org
+// that waits for its deletion is deleted (Unix seconds; only while its members may still export).
+type OrgDates struct {
+	Paid    FirstPayments
+	Deleted map[string]int64
+}
+
 // FirstPayments is the Unix second of each org's first completed payment, 0 for an org that has
 // none. An org KyIdentity told nothing about is missing.
 type FirstPayments map[string]int64

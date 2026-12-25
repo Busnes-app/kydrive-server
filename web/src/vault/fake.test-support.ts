@@ -609,10 +609,13 @@ export class FakeVault {
 // time, in the order asked, and is free again once a callback settles (a closed tab's too).
 export class FakeLocks {
   private tails = new Map<string, Promise<unknown>>();
+  private held = new Map<string, number>();
   asked: string[] = [];
-  request<T>(name: string, _options: unknown, callback: () => Promise<T>): Promise<T> {
+  request<T>(name: string, options: unknown, callback: (lock: object | null) => Promise<T>): Promise<T> {
     this.asked.push(name);
-    const run = (this.tails.get(name) ?? Promise.resolve()).then(() => callback());
+    if ((options as LockOptions).ifAvailable && this.held.get(name)) return Promise.resolve().then(() => callback(null));
+    this.held.set(name, (this.held.get(name) ?? 0) + 1);
+    const run = (this.tails.get(name) ?? Promise.resolve()).then(() => callback({ name })).finally(() => { this.held.set(name, this.held.get(name)! - 1); });
     this.tails.set(name, run.catch(() => {}));
     return run;
   }

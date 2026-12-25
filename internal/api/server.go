@@ -46,6 +46,7 @@ type Server struct {
 	revokeMu    sync.Mutex
 	orgsTurn    chan struct{} // one org poll at a time: each starts from the last one's revision
 	orgsOK      time.Time     // the last successful org poll, in a turn
+	orgsBegan   time.Time     // when it began, in a turn
 	orgsAsked   atomic.Int64  // when askForOrgs last polled, in Unix nanoseconds
 	personReads chan struct{} // at most maxPersonReads at once
 	config      *config.Config
