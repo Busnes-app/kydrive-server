@@ -121,7 +121,7 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
 		}
-		if err := s.deviceSlot(ctx, tx, user); err != nil {
+		if err := s.deviceSlot(ctx, tx, user, approver(platform, login.TokenHash)); err != nil {
 			return err
 		}
 		now := s.nowTime().UTC()
@@ -169,7 +169,7 @@ func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 		if err := s.liveLogin(ctx, tx); err != nil {
 			return err
 		}
-		if err := s.deviceSlot(ctx, tx, user); err != nil {
+		if err := s.deviceSlot(ctx, tx, user, ""); err != nil {
 			return err
 		}
 		now := s.nowTime().UTC()
@@ -314,7 +314,7 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 			denied = true
 			return nil
 		}
-		if err := s.deviceSlot(ctx, tx, user); err != nil {
+		if err := s.deviceSlot(ctx, tx, user, approver(platform, sessionHash)); err != nil {
 			return err
 		}
 		var hardExp int64
@@ -351,8 +351,10 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		bindSID, bindHash := ssoSID, sessionHash
 		if platform != VaultBrowserPlatform {
 			bindSID, bindHash = "", ""
+		} else if _, err := tx.ExecContext(ctx, `DELETE FROM drive_devices WHERE session_hash=? AND export_only=1`, bindHash); err != nil {
+			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), created.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, loginAt, bindHash, hardExp, user); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,session_hash,hard_expires_at,export_only,org_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN `+exportSessionSQL("?")+` THEN 1 ELSE 0 END,`+userOrg("?")+`)`, deviceID, user, name, platform, tokenHash(token), created.Format(time.RFC3339Nano), nowT.Unix(), base64.StdEncoding.EncodeToString(key), bindSID, loginAt, bindHash, hardExp, bindHash, user); err != nil {
 			return err
 		}
 		return event(ctx, tx, user, "device.linked", deviceID)
@@ -456,20 +458,33 @@ func parseDeviceCreated(raw string) (time.Time, error) {
 	return t.UTC(), err
 }
 
-// deviceSlot requires an active principal with fewer than 20 live devices.
-func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user string) error {
-	var active bool
+// approver is session for a vault browser, the one platform an export-only sign-in may link.
+func approver(platform, session string) string {
+	if platform == VaultBrowserPlatform {
+		return session
+	}
+	return ""
+}
+
+// deviceSlot requires an active principal with fewer than 20 live devices, or an export principal
+// when session (approver) is an export-only one. The browser of such a session takes no slot: it has one
+// (redeem), which ends with it, and nobody could unlink another device to make room.
+func (s *Store) deviceSlot(ctx context.Context, tx *sql.Tx, user, session string) error {
+	var active, export bool
 	var bar Bar
 	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?1")+`,`+userBar("?1"), user).Scan(&active, &bar); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN `+exportSessionSQL("?2")+` THEN `+exportPrincipal("?1")+` ELSE `+activePrincipal("?1")+` END,`+exportSessionSQL("?2")+`,`+userBar("?1"), user, session).Scan(&active, &export, &bar); err != nil {
 		return err
 	}
 	if !active {
 		return bar.Or(ErrDenied)
 	}
+	if export {
+		return nil
+	}
 	clause, args := s.deviceLiveClause(s.nowTime().UTC())
 	qArgs := append([]any{user}, args...)
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_devices WHERE user_id=? AND `+clause, qArgs...).Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM drive_devices WHERE user_id=? AND export_only=0 AND `+clause, qArgs...).Scan(&count); err != nil {
 		return err
 	}
 	if count >= devicesPerUser {
@@ -491,6 +506,8 @@ type DevicePrincipal struct {
 	UserID   string
 	DeviceID string
 	OrgID    string
+	// ExportOnly: it was linked from an export-only sign-in and may only read (WithExportReads).
+	ExportOnly bool
 }
 
 func (s *Store) cachedDeviceKey(id, pubkey string) (*DeviceKey, error) {
@@ -530,11 +547,11 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
 	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced, ended, accountUnread bool
+	var active, fenced, ended, accountUnread, exportOnly, signedIn bool
 	var bar Bar
 	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
 	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,`+activePrincipal("d.user_id")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &active, &fenced, &bar, &ended, &accountUnread)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,d.export_only,CASE WHEN d.export_only=1 THEN `+liveExportSQL("d.session_hash")+` AND `+exportPrincipal("d.user_id")+` ELSE `+activePrincipal("d.user_id")+` END,d.export_only=0 OR `+liveExportSQL("d.session_hash")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &exportOnly, &active, &signedIn, &fenced, &bar, &ended, &accountUnread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
 	}
@@ -572,7 +589,8 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		return DevicePrincipal{}, ErrDeviceRevoked{Wipe: wipe == wipeNow || atEnd && ended, WipePending: wipe == wipeQueued || wipe == wipeQueuedKept || wipe == wipeQueuedEnded && !ended}
 	}
 	idleLimit, hardLimit := s.deviceLimits(platform)
-	if fenced {
+	// An export-only sign-in that is gone is the person's own end, whatever stopped the org.
+	if fenced || !signedIn {
 		return DevicePrincipal{}, ErrDenied
 	}
 	// A bar is not the person's: the device is refused with it below, once its use is recorded.
@@ -609,7 +627,10 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	if !active {
 		return DevicePrincipal{}, bar.Or(ErrDenied)
 	}
-	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org}, nil
+	if exportOnly && ctx.Value(exportReadsKey{}) == nil {
+		return DevicePrincipal{}, ErrExportOnly
+	}
+	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org, ExportOnly: exportOnly}, nil
 }
 
 // Devices lists the user's live (unrevoked and unexpired) devices.

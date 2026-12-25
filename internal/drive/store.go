@@ -452,7 +452,7 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 				return err
 			}
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,`+workspaceUsed+`,COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankSQL("q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+activePrincipal("q.u")+` ORDER BY w.name`, user, org)
+		rows, err := tx.QueryContext(ctx, `SELECT w.id,w.name,w.quota,w.trash_days,w.keep_versions,w.editors_share,CASE WHEN p.workspace IS NULL THEN 'shared' ELSE 'personal' END,`+workspaceUsed+`,COALESCE((SELECT MAX(seq) FROM drive_changes c WHERE c.workspace=w.id),0),(SELECT COUNT(*) FROM drive_files f WHERE f.workspace=w.id)+(SELECT COUNT(*) FROM drive_folders d WHERE d.workspace=w.id),COALESCE((SELECT wv.vault_id FROM drive_workspace_vaults wv WHERE wv.workspace=w.id AND wv.org_id=w.org_id),''),`+rankAs(memberSQL(ctx, "q.u"), "q.u", "w.id")+` FROM (SELECT CAST(? AS TEXT) AS u) q, drive_workspaces w LEFT JOIN drive_personal_workspaces p ON p.workspace=w.id WHERE (p.workspace IS NULL OR p.owner=q.u) AND w.deleted_at='' AND w.org_id=? AND `+memberSQL(ctx, "q.u")+` ORDER BY w.name`, user, org)
 		if err != nil {
 			return err
 		}
@@ -476,7 +476,13 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 		}
 		if len(out) == 0 {
 			// A barred account lists nothing, and a linked computer drops what a list leaves out.
-			return barredOr(ctx, tx, user, nil)
+			// An export-only caller may have nothing, though their org is always stopped.
+			var member bool
+			var bar Bar
+			if err := tx.QueryRowContext(ctx, `SELECT `+memberSQL(ctx, "q.u")+`,`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&member, &bar); err != nil || member {
+				return err
+			}
+			return bar.Or(nil)
 		}
 		return nil
 	})

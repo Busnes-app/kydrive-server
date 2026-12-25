@@ -55,7 +55,7 @@ func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey
 	var key VaultKey
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		key = VaultKey{}
-		org, err := vaultPrincipal(ctx, tx, user)
+		org, err := vaultViewer(ctx, tx, user)
 		if err != nil {
 			return err
 		}
@@ -65,13 +65,22 @@ func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey
 	return key, err
 }
 
-// vaultPrincipal takes the org from the active account; URL and payload selectors never set it.
+// vaultPrincipal is vaultViewer for a write: an export-only caller (WithExport) is refused, whatever
+// route it came by.
+func vaultPrincipal(ctx context.Context, q queryer, user string) (string, error) {
+	if Exporting(ctx) {
+		return "", vault.ErrDenied
+	}
+	return vaultViewer(ctx, q, user)
+}
+
+// vaultViewer takes the org from the active account; URL and payload selectors never set it.
 // The bar is read in the same statement: some callers run READ COMMITTED or on the pool, where
 // a second statement could see a bar that ended and answer a refusal.
-func vaultPrincipal(ctx context.Context, q queryer, user string) (string, error) {
+func vaultViewer(ctx context.Context, q queryer, user string) (string, error) {
 	var org sql.NullString
 	var bar Bar
-	err := q.QueryRowContext(ctx, `SELECT (SELECT u.org_id FROM users u WHERE u.id=q.u AND `+activePrincipal("u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&org, &bar)
+	err := q.QueryRowContext(ctx, `SELECT (SELECT u.org_id FROM users u WHERE u.id=q.u AND `+memberSQL(ctx, "u.id")+`),`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&org, &bar)
 	switch {
 	case err != nil:
 		return "", err
@@ -247,7 +256,7 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 	var history VaultHistory
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		history = VaultHistory{Records: []vault.Record{}}
-		org, err := vaultPrincipal(ctx, tx, user)
+		org, err := vaultViewer(ctx, tx, user)
 		if err != nil {
 			return err
 		}
@@ -266,7 +275,8 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		// A restored list of members may still name someone removed since: only those with access to
 		// the workspace now get what it takes to repair it.
 		err = s.vaultReadable(ctx, tx, org, id)
-		if errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
+		// An export-only caller can repair nothing, so it hears at once that the vault is closed.
+		if !Exporting(ctx) && (errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored)) {
 			_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		}
 		if err != nil {
@@ -312,6 +322,9 @@ func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.
 		}
 		if vault.VerifyCheckpoint(key, cp, head, clock()) != nil {
 			return vault.ErrConflict
+		}
+		if Exporting(ctx) { // it writes nothing
+			return nil
 		}
 		return noteWitnessRestore(ctx, tx, record.Org, id, cp)
 	})

@@ -28,6 +28,7 @@ const uploadLimit int64 = 128 << 20
 func (s *Server) driveRoutes() {
 	if s.multi() {
 		s.mux.HandleFunc("GET /api/export", s.requireAuthenticated(s.driveExport))
+		s.mux.HandleFunc("GET /api/export/workspaces", s.requireAuthenticated(s.exportWorkspaces))
 	}
 	s.mux.HandleFunc("GET /api/drive/status", s.platformAdmin(s.driveStatus))
 	if s.multi() {

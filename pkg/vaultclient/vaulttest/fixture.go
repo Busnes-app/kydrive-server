@@ -163,6 +163,9 @@ type Config struct {
 	// Deployment and NoticeKeys (base64) are the restore-notice trust (vault.NoticeTrust).
 	Deployment string   `json:"deployment"`
 	NoticeKeys []string `json:"notice_keys"`
+	// ReadOnly is a device that may not write (KyDrive's export-only sign-in): every check of an
+	// open runs, but nothing is sent, so the head it shows is not recorded and never pinned.
+	ReadOnly bool `json:"read_only,omitempty"`
 }
 
 // Trust parses the restore-notice trust.

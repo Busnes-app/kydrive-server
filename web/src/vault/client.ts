@@ -18,7 +18,9 @@ import type { SeenPin, SeenToken } from './seen';
 // The rollback trust (rollback protection spec §4.2, §5.1) comes from the page's own server too:
 // the restore notice trust, KyIdentity's origin (the record, through KyDrive's relay) and the
 // optional seen-heads witness key.
-export type VaultConfig = { enabled: boolean; witness_key: string; origin: string; deployment?: string; notice_keys?: string[]; seen_witness_key?: string; identity_origin?: string };
+export type VaultConfig = { enabled: boolean; witness_key: string; origin: string; deployment?: string; notice_keys?: string[]; seen_witness_key?: string; identity_origin?: string; read_only?: boolean };
+// read_only is set by the page of an export-only sign-in (ExportOnly): the session checks as always and
+// sends nothing that changes the account, its record or a workspace.
 // vaultConfigFrom reads GET /api/vault/config: null unless the web vault is on; each rollback trust
 // field is kept only when well formed.
 export function vaultConfigFrom(v: unknown): VaultConfig | null {
@@ -146,6 +148,8 @@ const sameCheckpoint = (a: Checkpoint | null, b: Checkpoint | null) => a?.head.h
 const invalid = () => new Error('Invalid vault response');
 const digest = async (data: string | ArrayBuffer) => toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', typeof data === 'string' ? new TextEncoder().encode(data) : data)));
 
+// OtherKey: the account has another key by now than this browser.
+class OtherKey extends Error { constructor() { super('The enrolled encryption key does not match this browser.'); } }
 // Stale is an upload sealed against a head or generation the server no longer holds.
 class Stale extends Error { constructor() { super('The encrypted workspace changed while this was prepared. Try again.'); } }
 
@@ -190,10 +194,14 @@ const NOT_LISTED = 'This workspace does not open for you. If you should have acc
 // NOT_MADE: the server names another vault for a workspace than the one this page created for it.
 const NOT_MADE = 'The server shows another encrypted workspace than the one this browser has just created here. Do not add files; tell your administrator.';
 const ELSEWHERE = 'This browser knows this encrypted folder in another workspace. The server may have been changed. Do not add files; tell your administrator.';
+// NO_KEY: an export-only sign-in found no encryption key for the account, so it can't open anything.
+const NO_KEY = 'Your account has no encryption key on the server, so its encrypted files can\'t be opened here. Write to support.';
 const MEMBERS_OLDER = 'This workspace\'s list of members is older than this browser has seen. The server may have been changed. Do not add files; tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
 // RESTORE_CLOSED: a hosted server gives out nothing of a restored vault before that (409).
 export const RESTORE_CLOSED = 'This workspace was restored from a backup. It stays closed until a manager of the workspace opens it. Then it opens here too.';
+// EXPORT_CLOSED is the same to an export-only sign-in: nobody can open it again while the organization is stopped.
+export const EXPORT_CLOSED = 'This folder is closed after a restore. Write to us; your files are still there.';
 const ROLLED_BACK_MESSAGE = 'This workspace\'s files are older than this device or the witness has seen. The server may have been restored from a backup or changed. Do not add files; tell your administrator.';
 
 // TOO_MANY: the cancelled list or the record's evidence for this vault is full (rollback spec
@@ -314,16 +322,24 @@ export class FeedRolledBack extends Error { constructor(message: string, readonl
 export const SIGN_IN_AGAIN = 'Your sign-in ended, so this workspace can\'t be checked against your other devices. Sign in again to open it and make changes.';
 export class SignInAgain extends Error { constructor() { super(SIGN_IN_AGAIN); } }
 
+// NO_VAULT stands where a note names its workspace.
+const NO_VAULT = '00000000-0000-4000-8000-000000000000';
+
 // DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
 // held for the account (wipeLocal) and refuses every request after it on this page.
 // wipedAccounts are the accounts wiped on this page: terminal until the page reloads, whatever
 // session, sign-out or remount comes after, so nothing links or signs for them again.
 const wipedAccounts = new Set<string>();
 
-export class DeviceWiped extends Error { constructor() { super('This browser was removed from your account, so it cannot open encrypted files.'); } }
+export const REMOVED = 'This browser was removed from your account, so it cannot open encrypted files.';
+export class DeviceWiped extends Error { constructor() { super(REMOVED); } }
+// removedDevice is a browser that was removed with a wipe, done or still to be confirmed: it is never
+// linked again.
+export const removedDevice = (e: unknown): boolean => e instanceof DeviceWiped || e instanceof HttpError && e.status === 401
+  && (e.message === 'device_wipe_pending' || e.message === 'device_revoked' && e.wipe !== false);
 
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
-export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
+export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string, readonly fingerprint = '') { super(message); } }
 
 // refuses is an answer of the device that names something wrong other than this device's clock, and
 // refusal the same of an error that ended its run: every one but an answer that did not come, or a
@@ -425,11 +441,15 @@ export class VaultSession {
   // stops counts the answers of a stopped org (org_not_active): a paused upload tells by it that
   // its step failed for that reason, also where a check turned the answer into another refusal.
   private stops = 0;
+  // busy counts the answers of a KyDrive or KyIdentity that is away or has too much to do, and those
+  // that never came, whatever a check made of them: the download of all files (export.ts) waits and goes on after one.
+  busy = 0;
 
   // request signs method, path and body with the device key and sends them without cookies.
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
-    const r = await this.requestOnce(method, path, body, extra, stop);
+    const r = await this.requestOnce(method, path, body, extra, stop).catch(e => { if (e instanceof TypeError) this.busy++; throw e; });
     if (await orgStopped(r)) this.stops++;
+    if (r.status === 429 || r.status >= 500) this.busy++;
     return r;
   }
   // stop ends the request unless it has answered 401, which may be a wipe and is always read.
@@ -575,7 +595,7 @@ export class VaultSession {
 
   private async checkEnrolled(key: Key) {
     const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
-    if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new Error('The enrolled encryption key does not match this browser.');
+    if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new OtherKey();
   }
 
   // unlock opens the sealed key for this page; it returns a recovery key to show when registering one
@@ -592,12 +612,38 @@ export class VaultSession {
   }
   // isUnfinished: the key is open here, but its setup was cut short, or the person has not confirmed
   // the recovery key yet.
-  isUnfinished(): boolean { return this.unlocked && localStorage.getItem(pendingName(this.user)) !== null; }
+  isUnfinished(): boolean { return !this.config.read_only && this.unlocked && localStorage.getItem(pendingName(this.user)) !== null; }
   // finish enrols this browser's key, unless the server has it, and its recovery key, which it returns
   // to show without a keyring (registerRecovery). Asked twice at once, it runs once.
   private finishing?: Promise<string | null>;
   finish(): Promise<string | null> {
     return this.finishing ??= this.enroll().then(() => this.registerRecovery()).finally(() => { this.finishing = undefined; });
+  }
+
+  // unlockReading opens the account's key for an export-only sign-in. This browser's link belongs to
+  // an earlier sign-in unless the page was reloaded, so it is linked again when the server refuses it,
+  // but never once it was removed (removedDevice).
+  // The key saved here is tried before the server's copy: it may be the only one.
+  async unlockReading(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
+    if (this.hasKey() && !this.needsPassphrase()) try {
+      await this.unlockHosted();
+      await this.checkEnrolled(this.b.call<Key>('publicKey'));
+      return;
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) throw new VaultRefused(NO_KEY);
+      if (removedDevice(e)) throw e instanceof DeviceWiped ? e : new VaultRefused(REMOVED);
+      if (e instanceof ClockWrong || e instanceof HttpError && e.status !== 401 && e.status !== 403) throw e;
+    }
+    this.lock();
+    if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
+    const kept = await this.keptHosted();
+    if (kept) try { await this.keep('existing', kept); return; } catch (e) {
+      if (!(e instanceof OtherKey)) throw e;
+      // The key was replaced since. The WebAssembly holds the old one now and takes another only on a new link.
+      this.lock();
+      if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
+    }
+    await this.restoreHosted();
   }
 
   // restore opens the account's key on a newly linked browser with the recovery key.
@@ -778,7 +824,7 @@ export class VaultSession {
   private savePins(p: Pins) { localStorage.setItem(pinName(this.user), JSON.stringify(p)); }
   private pinKey(user: string, fp: string) {
     const p = this.pins();
-    if (p.keys[user] && p.keys[user] !== fp) throw new PinChanged(`The encryption key of account ${user} is not the one this browser saw before. Someone may be trying to read these files. Continue only if that person told you they reset their key.`, 'key', user);
+    if (p.keys[user] && p.keys[user] !== fp) throw new PinChanged(`The encryption key of account ${user} is not the one this browser saw before. Someone may be trying to read these files. Continue only if that person told you they reset their key.`, 'key', user, fp);
     p.keys[user] = fp;
     this.savePins(p);
   }
@@ -807,8 +853,9 @@ export class VaultSession {
     localStorage.setItem(verifiedName(this.user), JSON.stringify({ ...this.verifiedKeys(), [m.user]: m.fingerprint }));
   }
 
-  // forgetPin drops a changed pin after the user confirmed the change out of band.
-  forgetPin(kind: 'vault' | 'key', id: string) { const p = this.pins(); if (kind === 'vault') delete p.vaults[id]; else delete p.keys[id]; this.savePins(p); }
+  // acceptKey pins the one key of an account that the user confirmed out of band (PinChanged): any
+  // other key is asked about again, also when the next opening fails.
+  acceptKey(id: string, fingerprint: string) { const p = this.pins(); p.keys[id] = fingerprint; this.savePins(p); }
 
   private witnessPath(log: string) { return `/api/vault-witness/${encodeURIComponent(log)}`; }
   private async checkpoint(log: string, stop?: AbortSignal): Promise<Checkpoint> { const v = await this.api('GET', this.witnessPath(log), undefined, undefined, stop); if (!isCheckpoint(v)) throw invalid(); return v; }
@@ -946,7 +993,7 @@ export class VaultSession {
     let head: Head;
     do {
       const page = await this.api('GET', `/api/vaults/${vault}/records${records.length ? `?after=${records.length}` : ''}`)
-        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : e; });
+        .catch(e => { throw e instanceof HttpError && e.status === 404 ? new VaultRefused(NOT_LISTED) : this.config.read_only && e instanceof HttpError && e.status === 409 ? this.closedByRestore() : e; });
       if (!record(page) || !Array.isArray(page.records) || !page.records.length || !Array.isArray(page.receipts) || page.receipts.length !== page.records.length || !record(page.head) || records.length > 4096) throw new Error('Invalid vault history page');
       records.push(...page.records as VaultRecord[]);
       receipts.push(...page.receipts as Receipt[]);
@@ -999,6 +1046,7 @@ export class VaultSession {
     if ((this.headPin(vault)?.sequence ?? 0) <= verified.sequence) localStorage.setItem(headName(this.user, vault), JSON.stringify(verified));
     this.active = { vault, checkpoint, state, records, keys, recovery, owner };
     if (lost) {
+      if (this.config.read_only) return state;
       // A vault whose replay failed is not left open.
       if (await this.giveBack(vault, head).catch(e => { this.close(); throw e; })) { this.pending.membership = false; return state; }
       if (!retried) return this.openHistory(vault, true);
@@ -1243,7 +1291,7 @@ export class VaultSession {
   private deviceConfig(vault: string) {
     const a = this.need(vault);
     return { device: this.deviceId(), invite: { vault, owner: a.owner }, keys: a.keys, recovery: a.recovery, witness_key: this.config.witness_key,
-      seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [] };
+      seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [], ...(this.config.read_only && { read_only: true }) };
   }
 
   // transport is the device's request layer (cmd/vault-browser jsTransport). A request error is
@@ -1386,10 +1434,12 @@ export class VaultSession {
     }
   }
 
+  private closedByRestore() { return new VaultRefused(this.config.read_only ? EXPORT_CLOSED : RESTORE_CLOSED); }
+
   // feedPage reads one page; next is where the following one starts, null after the last.
   private async feedPage(vault: string, after: number, stop?: AbortSignal): Promise<{ entries: unknown[]; next: number | null; pending: Pending }> {
     const page = await this.api('GET', `/api/vaults/${vault}/feed?after=${after}`, undefined, undefined, stop)
-      .catch(e => { throw e instanceof HttpError && e.status === 409 ? new VaultRefused(RESTORE_CLOSED) : e; });
+      .catch(e => { throw e instanceof HttpError && e.status === 409 ? this.closedByRestore() : e; });
     if (!record(page) || !Array.isArray(page.entries)) throw invalid();
     const pending = { feed: page.restored === true, membership: page.membership_restored === true };
     if (!page.entries.length || page.more !== true) return { entries: page.entries, next: null, pending };
@@ -1457,7 +1507,7 @@ export class VaultSession {
       try {
         r = await this.recordLocked(async () => {
           const r = await this.b.wait<Outcome>('rollbackOpen', { Config: this.deviceConfig(vault), Acknowledge: this.acked?.vault === vault ? this.acked.hashes : [], Whole: ordered }, this.transport(vault, seen, { asked, stop: unused.signal, early: !ordered }));
-          if (SHOWN.has(r.code) && r.shown) this.reportPin(seen);
+          if (SHOWN.has(r.code) && r.shown && !this.config.read_only) this.reportPin(seen);
           return r;
         });
       } catch (e) {
@@ -1662,7 +1712,7 @@ export class VaultSession {
   private async finishRestore(feedCheckpoint: Checkpoint) {
     this.notice = '';
     if (!this.pending.feed && !this.pending.membership) return;
-    if (this.role() !== 'manager') { this.notice = RESTORE_PENDING; return; }
+    if (this.role() !== 'manager' || this.config.read_only) { this.notice = RESTORE_PENDING; return; }
     const { vault } = this.need();
     if (this.pending.membership) await this.replayUnchanged(await this.fresh());
     if (this.pending.feed) await this.api('POST', `/api/vaults/${vault}/feed/confirm`, { checkpoint: feedCheckpoint });
@@ -1964,9 +2014,18 @@ export class VaultSession {
   // it only if its manifest is the one the tree verified, and returns the plaintext only once
   // the whole ciphertext matched that manifest; anything opened before is dropped.
   async download(target: string, item: Item): Promise<Blob> {
+    const parts: Blob[] = [];
+    await this.read(target, item, async piece => { parts.push(new Blob([piece as Uint8Array<ArrayBuffer>])); });
+    return new Blob(parts);
+  }
+
+  // read hands the file's plaintext to write piece by piece. Nothing written counts until read
+  // resolves: only then has the whole content passed its check.
+  async read(target: string, item: Item, write: (piece: Uint8Array) => Promise<void>): Promise<void> {
     const { vault } = this.need(target);
     if (!Number.isSafeInteger(item.latest) || item.latest < 1) throw new Error('This file has no version yet.');
     const r = await this.request('GET', `/api/vaults/${vault}/files/${item.id}/versions/${item.latest}`);
+    if (r.status === 409) throw this.closedByRestore();
     if (!r.ok) await response(r);
     const header = r.headers.get('KyDrive-Vault-Revision');
     if (!header) throw invalid();
@@ -1974,15 +2033,26 @@ export class VaultSession {
     if (!record(manifest) || manifest.number !== item.latest) throw new Error('The server sent another version of this file than the verified one.');
     let handle: number;
     try { handle = this.b.call<number>('openBegin', { File: item.id, Number: item.latest, Manifest: manifest }); } catch (e) { if (e instanceof ClockWrong) this.uncheck(vault); throw e; }
-    const parts: Blob[] = [];
     const reader = r.body?.getReader();
     try {
-      if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(new Blob([this.b.bytes('openWrite', handle, value) as Uint8Array<ArrayBuffer>])); }
-    } catch (e) { this.b.call('streamClose', { Handle: handle }); throw e; }
+      if (reader) for (;;) { const { done, value } = await reader.read(); if (done) break; await write(this.b.bytes('openWrite', handle, value)); }
+    } catch (e) { void reader?.cancel().catch(() => {}); this.b.call('streamClose', { Handle: handle }); throw e; }
     const last = this.b.call<string | null>('openEnd', { Handle: handle });
-    parts.push(new Blob([fromBase64(last ?? '')]));
-    return new Blob(parts);
+    if (last) await write(fromBase64(last));
   }
+
+  // reachable asks for the open vault's records past its end: an answer means that the server and
+  // this browser's link to it still work.
+  async reachable(target: string): Promise<void> {
+    const { vault, records } = this.need(target);
+    await this.api('GET', `/api/vaults/${vault}/records?after=${records.length}`);
+  }
+  // kept is where this browser keeps what it saw of its vaults and saved of their files.
+  get kept(): Histories { return this.held; }
+  // sealNote and openNote keep something of the account's that belongs to no one workspace (export.ts)
+  // in this browser: only the account's key opens it, and only here.
+  sealNote(note: string): string { return this.b.call<string>('localSeal', { Vault: NO_VAULT, Device: this.deviceId(), Note: note }); }
+  openNote(sealed: string): string { return this.b.call<string>('localOpen', { Vault: NO_VAULT, Device: this.deviceId(), Sealed: sealed }); }
 }
 
 let shared: { user: string; session: Promise<VaultSession> } | undefined;

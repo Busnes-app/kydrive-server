@@ -9,6 +9,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
+	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
 // maxExport bounds a personal export's file bytes (413 above it).
@@ -45,6 +46,22 @@ func (s *Server) driveExport(w http.ResponseWriter, r *http.Request) {
 	if err = z.Close(); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// exportWorkspaces lists an export-only session's workspaces as GET /api/drive/workspaces does for
+// an ordinary one, for the page that downloads the encrypted ones.
+func (s *Server) exportWorkspaces(w http.ResponseWriter, r *http.Request) {
+	sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
+	if sess == nil || !sess.ExportOnly {
+		s.driveError(w, drive.ErrDenied)
+		return
+	}
+	out, err := s.store.Drive().Workspaces(drive.WithExport(r.Context()), s.driveUser(r).ID, false)
+	if err != nil {
+		s.driveError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) zipEntry(z *zip.Writer, e drive.ZipEntry) error {

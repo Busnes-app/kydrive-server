@@ -816,6 +816,108 @@ func TestAcknowledgementIsForTheRestartShown(t *testing.T) {
 	}
 }
 
+// A read-only device refuses whatever an ordinary one refuses for what the servers serve, shows
+// the same head otherwise, and sends and pins nothing. It plays every open of every scenario
+// beside the ordinary device, from the state that device had.
+func TestReadOnlyDevice(t *testing.T) {
+	// What an ordinary open answers only because it cannot write its record or settle a write.
+	writing := []string{Unrecorded, RecordFull, TooManyVaults, TooManyCancelled, AccountTooManyCancelled}
+	shown, refusals, unrecorded := 0, map[string]bool{}, 0
+	for _, sc := range exported(t) {
+		configs, stored := []Config{sc.Config}, []State{sc.Stored}
+		if sc.Second != nil {
+			configs, stored = append(configs, sc.Second.Config), append(stored, sc.Second.Stored)
+		}
+		var ordinary []*Reference
+		for i, cfg := range configs {
+			d := NewReference(cfg, NewMemoryStorage())
+			if err := d.Seed(stored[i]); err != nil {
+				t.Fatal(err)
+			}
+			ordinary = append(ordinary, d)
+		}
+		var last *ServedTransport // the last step that served a record
+		for i, step := range sc.Steps {
+			serve := func() *ServedTransport {
+				tr, err := NewServedTransport(step.Served)
+				if err == nil && step.Served.Seen != nil && step.Served.Seen.FromPrevious {
+					err = tr.continueFrom(last)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				return tr
+			}
+			before, err := ordinary[step.Device].Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr, rt := serve(), serve()
+			want, err := Do(ordinary[step.Device], step, tr)
+			if err != nil {
+				t.Fatalf("%s step %d: %v", sc.Name, i+1, err)
+			}
+			if step.Served.Seen != nil {
+				last = tr
+			}
+			// An entry another device adds during the open is seen only by a device that writes.
+			if step.Action != ActionOpen || step.Served.Seen != nil && len(step.Served.Seen.Concurrent) > 0 {
+				continue
+			}
+			cfg := configs[step.Device]
+			cfg.ReadOnly = true
+			reader := NewReference(cfg, NewMemoryStorage())
+			if err := reader.Seed(before); err != nil {
+				t.Fatal(err)
+			}
+			got, err := reader.Open(rt, step.Acknowledge)
+			if err != nil {
+				t.Fatalf("%s step %d: %v", sc.Name, i+1, err)
+			}
+			after, err := reader.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rt.Appended != 0 || len(rt.Reserved) != 0 || len(rt.Cancels) != 0 {
+				t.Errorf("%s step %d: a read-only device sent %d appends, claims %v and cancels %v", sc.Name, i+1, rt.Appended, rt.Reserved, rt.Cancels)
+			}
+			before.SeenGeneration, before.Acks = after.SeenGeneration, after.Acks
+			if err := sameState(before, after); err != nil {
+				t.Errorf("%s step %d: a read-only device stored something: %v", sc.Name, i+1, err)
+			}
+			switch {
+			case want.Shown != nil:
+				shown++
+				if !sameHead(got.Shown, want.Shown) || got.Reduced != want.Reduced || !got.Held {
+					t.Errorf("%s step %d: shows %+v (%s), an ordinary device %+v (%s)", sc.Name, i+1, got.Shown, got.Code, want.Shown, want.Code)
+				}
+				if got.NotRecorded {
+					unrecorded++
+				}
+			case want.Code == CancelledSaved && got.Shown != nil && len(before.Intents) > 0:
+				// Learned only by asking the server to cancel, which a read-only device does not.
+			case slices.Contains(writing, want.Code):
+			default:
+				refusals[want.Code] = true
+				if got.Code != want.Code || got.Shown != nil || got.Ack != want.Ack {
+					t.Errorf("%s step %d: %q showing %+v, an ordinary device answers %q", sc.Name, i+1, got.Code, got.Shown, want.Code)
+				}
+			}
+			if _, err := reader.Restore(rt); err == nil {
+				t.Fatal("a read-only device signed a restart")
+			}
+		}
+	}
+	for _, code := range []string{Forked, RolledBack, Behind, CancelledSaved, PastHold, SeenRefused, SeenBehind, ReserveMissing, AckRequired, CancelledDamaged} {
+		if !refusals[code] {
+			t.Errorf("no scenario checked a read-only device's %q", code)
+		}
+	}
+	if shown == 0 || unrecorded == 0 {
+		t.Errorf("%d opens shown, %d of them not recorded", shown, unrecorded)
+	}
+}
+
 // Usage is the check a client makes before it creates a vault: a record holding MaxSeenVaults
 // other vaults refuses (the new vault could never open), one under it or holding the vault does
 // not, and a record that cannot be read refuses as an open would. It stores nothing.

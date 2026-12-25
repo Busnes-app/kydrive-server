@@ -317,7 +317,18 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	if exportOnly {
 		need = store.Exporter
 	}
-	if err := store.Standing(r.Context(), s.store, user, need); err != nil {
+	asked := time.Now()
+	err = store.Standing(r.Context(), s.store, user, need)
+	if exportOnly && (errors.Is(err, store.ErrOrgNotActive) || errors.Is(err, drive.ErrDenied)) {
+		// KyIdentity says that this person may export, and the org list here can be a poll behind it.
+		ctx, cancel := context.WithTimeout(r.Context(), exportPollWait)
+		if pollErr := s.pollOrgsAfter(ctx, asked); pollErr != nil {
+			log.Printf("export sign-in: suite orgs: %s", qmark.LogText(pollErr))
+		}
+		cancel()
+		err = store.Standing(r.Context(), s.store, user, need)
+	}
+	if err != nil {
 		refused(err)
 		return
 	}
@@ -337,14 +348,13 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if exportOnly {
-		back = "/api/export"
-	} else {
-		s.keepSeenTokens(r.Context(), issued.TokenHash, claims.Tokens)
+		back = "/"
 	}
+	s.keepSeenTokens(r.Context(), issued.TokenHash, claims.Tokens)
 	if keyringPK != "" {
 		// A fragment on Location would be replaced by the handoff's #kh=; the SPA keeps it aside.
 		back, _, _ = strings.Cut(back, "#")
-		s.recordKeyringBinding(r, issued, user, claims, keyringPK, code, nonceCookie.Value, redirectURI, exportOnly)
+		s.recordKeyringBinding(r, issued, user, claims, keyringPK, code, nonceCookie.Value, redirectURI)
 	}
 	if browser {
 		writeSSOLoopCookie(w, "", -1)
@@ -355,6 +365,9 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 	}
 	http.Redirect(w, r, back, http.StatusFound)
 }
+
+// exportPollWait bounds the org poll that an export-only sign-in waits for.
+const exportPollWait = 15 * time.Second
 
 // adminRole is the KyIdentity app role that makes a person of the staff org an administrator here.
 const adminRole = "kydrive.admin"
@@ -564,6 +577,10 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	}
 	served := false // a stopped org's token names an account that KyDrive cannot refuse itself
 	if claims.Reason == sso.ReasonOrgNotActive {
+		if err := s.endExports(r.Context(), claims); err != nil {
+			s.logoutWaits(w, err)
+			return
+		}
 		var done bool
 		if served, done = s.keepForOrg(w, r, claims); done {
 			return
@@ -630,6 +647,25 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 		s.audit(r.Context(), rec)
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// endExports ends the export-only sign-ins that a stopped org's logout names, whatever the org list here
+// says: it can be a poll behind KyIdentity, which no longer lets them export. The person signs in again if
+// they still may. Everything ordinary is keepForOrg's.
+func (s *Server) endExports(ctx context.Context, claims *sso.LogoutClaims) error {
+	if !s.multi() {
+		return nil
+	}
+	cutoff := claims.IssuedAt
+	if !claims.DevicesBefore.IsZero() {
+		cutoff = claims.DevicesBefore
+	}
+	// Whole seconds: round up, so that a sign-in from that same second ends too.
+	ended, err := s.store.Sessions().EndExportSignIns(context.WithoutCancel(ctx), claims.SessionID, claims.Subject, claims.OrgID, cutoff.Add(time.Second), s.now().Add(store.SSOLogoutFence))
+	if err == nil && ended > 0 {
+		s.audit(ctx, &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session", Details: "reason=" + orgNotActive + " export ended"})
+	}
+	return err
 }
 
 // noteStop records that a stopped org's logout was carried out, for stopPerson.

@@ -573,3 +573,69 @@ for (const [what, fail] of [['never arrives', route => route.abort('connectionfa
     await expect(later.getByRole('button', { name, exact: true })).toHaveCount(1, { timeout: 20000 });
     await context.close();
   });
+
+// The download saves every file with its name and folder: into a folder where the browser can
+// write into one (here a folder of the browser's own storage), else as a zip file. The server
+// refuses the first requests for content as it does at its limit of requests.
+for (const way of ['a folder', 'a zip file']) test(`download all files into ${way}`, async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394', acceptDownloads: true });
+  await withRecord(context);
+  await context.addInitScript(zip => {
+    globalThis.showDirectoryPicker = zip ? undefined : async () => (await navigator.storage.getDirectory()).getDirectoryHandle('chosen', { create: true });
+  }, way === 'a zip file');
+  const tab = await unlockedTab(context);
+  const content = randomBytes(5000), run = randomBytes(3).toString('hex'), folder = `trip-${run}`, name = `what?-${run}.txt`;
+  await newFolder(tab, folder);
+  await tab.getByRole('button', { name: folder, exact: true }).click();
+  await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'text/plain', buffer: content });
+  await expect(tab.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  let refused = 0;
+  await tab.route(/\/files\/[^/]+\/versions\/\d+$/, route => refused++ < 2 ? route.fulfill({ status: 429, headers: { 'Retry-After': '1' }, json: { error: 'rate_limit_exceeded' } }) : route.fallback());
+  await tab.getByRole('button', { name: 'Download all my files' }).click();
+  const dialog = tab.getByRole('dialog');
+  await expect(dialog.getByText('The files are saved without encryption. Anyone who can use this computer or phone can read them.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+  const path = `My files/${folder}/what_-${run}.txt`;
+  await expect(dialog.getByText(`My files/${folder}/${name} → ${path}`)).toBeVisible({ timeout: 20000 });
+  if (way === 'a folder') {
+    await dialog.getByRole('button', { name: 'Choose a folder and download' }).click();
+    await expect(tab.getByRole('dialog', { name: 'Download finished', exact: true })).toBeVisible({ timeout: 30000 });
+    const saved = await tab.evaluate(async parts => {
+      let at = await (await navigator.storage.getDirectory()).getDirectoryHandle('chosen');
+      for (const p of parts.slice(0, -1)) at = await at.getDirectoryHandle(p);
+      return [...new Uint8Array(await (await (await at.getFileHandle(parts.at(-1))).getFile()).arrayBuffer())];
+    }, path.split('/'));
+    expect(Buffer.compare(Buffer.from(saved), content)).toBe(0);
+    // What was saved is remembered under the account's key: the next download knows it, and its name is nowhere in clear text.
+    const record = await tab.evaluate(() => new Promise((resolve, reject) => {
+      const open = indexedDB.open('kydrive-vault-history');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const store = open.result.transaction('history').objectStore('history'), keys = store.getAllKeys(), values = store.getAll();
+        values.onsuccess = () => { open.result.close(); resolve(values.result[keys.result.findIndex(k => String(k).endsWith(':export-folder'))]); };
+      };
+    }));
+    expect(typeof record).toBe('string');
+    expect(Buffer.from(record, 'base64').toString('latin1')).not.toContain(run);
+    await tab.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+    await tab.getByRole('button', { name: 'Download all my files' }).click();
+    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await expect(dialog.getByText(/^This browser saved .* before\. Choose the same folder to go on/)).toBeVisible({ timeout: 20000 });
+  } else {
+    await dialog.getByRole('button', { name: 'Start download' }).click();
+    const give = dialog.getByRole('button', { name: /^Save .* 1\.zip$/ });
+    await expect(give).toBeVisible({ timeout: 30000 });
+    const [download] = await Promise.all([tab.waitForEvent('download'), give.click()]);
+    await expect(tab.getByRole('dialog', { name: 'Download finished', exact: true })).toBeVisible();
+    // The zip is not compressed: the file's bytes follow its name.
+    const zip = await readFile(await download.path());
+    expect(zip.includes(Buffer.concat([Buffer.from(path), content]))).toBe(true);
+  }
+  expect(refused).toBeGreaterThan(2);
+  await tab.getByRole('dialog').getByRole('button', { name: way === 'a folder' ? 'Cancel' : 'Close' }).click();
+  await expect(tab.getByRole('button', { name, exact: true }).or(tab.getByRole('button', { name: folder, exact: true }))).toBeVisible({ timeout: 20000 });
+  await context.close();
+});

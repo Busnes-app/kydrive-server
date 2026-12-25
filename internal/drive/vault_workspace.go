@@ -44,7 +44,7 @@ func plaintextOK(ctx context.Context, q queryer, workspace string) error {
 // workspace the vault is bound to (0 without access), or manager for an unbound vault.
 func vaultCeiling(ctx context.Context, q queryer, org, id, user string) (int, error) {
 	var rank int
-	err := q.QueryRowContext(ctx, `SELECT `+rankSQL("q.u", "wv.workspace")+` FROM drive_workspace_vaults wv,(SELECT CAST(? AS TEXT) AS u) q WHERE wv.org_id=? AND wv.vault_id=?`, user, org, id).Scan(&rank)
+	err := q.QueryRowContext(ctx, `SELECT `+rankAs(memberSQL(ctx, "q.u"), "q.u", "wv.workspace")+` FROM drive_workspace_vaults wv,(SELECT CAST(? AS TEXT) AS u) q WHERE wv.org_id=? AND wv.vault_id=?`, user, org, id).Scan(&rank)
 	if errors.Is(err, sql.ErrNoRows) {
 		return roleRank[vault.Manager], nil
 	}

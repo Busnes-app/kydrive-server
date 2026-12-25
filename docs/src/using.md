@@ -4,6 +4,30 @@
 
 Choose My files or a shared workspace in the main navigation. Create folders, upload files or download a copy. New file creates a blank whiteboard in the selected workspace and opens it. Other files download.
 
+## Download all your files
+
+**Download all my files**, above the list of files, saves the newest version of every file in the
+encrypted workspaces you tick, with its real name and folders. Files in the trash and older
+versions are not included. The files are saved without encryption: anyone who can use the computer
+or phone can read them.
+
+- Chrome and Edge on a computer save into a folder that you choose, whatever the size. Files that
+  are already there are never changed.
+- Other browsers make zip files of about 1 GiB. Save each one when the page asks; the next is
+  made after that. Single files over 3.5 GiB (500 MiB on a phone) can't be saved this way, and
+  the page names them before it starts.
+- Keep the page open until it finishes. When you stop it, or the connection stays away for more
+  than about five minutes, start it again in the same browser and choose the same folder: it goes
+  on with what is missing.
+- At the end the page lists every file that could not be saved, and why. Save this list and send
+  it to support if a file is damaged or missing.
+- Some names can't be used on every computer. A forbidden character becomes `_`, a reserved name
+  gets a `_`, a name over 240 bytes is cut, and of two names in one folder that differ only in
+  upper and lower case the second gets a number, such as `photo (2).jpg`. The list shows them.
+- The saved files carry the date of the download, because encrypted files keep no other.
+- For a workspace this browser has never opened before, or one that was restored without some
+  changes, the page says so and includes it only when you choose **Include it**.
+
 ## Permissions
 
 Shared workspaces belong to the workspace, so files survive employee offboarding. Reader, editor and manager group grants control access. An application administrator does not gain document content access merely by administering the service. Manage people and groups in KyIdentity and grants in KyDrive.
@@ -20,17 +44,21 @@ A service token, which a workspace manager makes for a script, also ends when a 
 
 Recovery needs the sealed metadata capsule and its exact bound Restic bulk snapshot. Retain snapshots named by retained capsules. A NAS-local copy is not independent of NAS failure.
 
-## Export during hosted account deletion
+## Download your files after your organization stops
 
-The shared-service tenancy work includes a restricted KyIdentity export sign-in. When
-KyIdentity admits you during scheduled deletion, sign in to KyDrive normally: it downloads
-`My-files.zip` instead of opening the drive. The export contains your My files, including
-trash and every retained version. `manifest.json` records the folder hierarchy and current
-revision; `files/<file ID>/<revision>/<name>` contains each version. Shared workspaces and
-files that other people shared with you are outside this personal export.
+On the shared service, your organization can stop: its plan ended or was refunded, a payment is
+late, or its deletion is scheduled. For a limited time (30 days after a plan ends) you can still take
+your files out. Sign in to KyDrive as always. Instead of the drive you see **Download your files**:
 
-The session lasts at most one hour and permits only export, checking your own sign-in and
-signing out. Editing, sharing and linking new devices remain unavailable. Deletion, account
-erasure or expiry ends export access. An archive over 10 GiB is refused.
-This is tenancy groundwork; the shared-service startup and acceptance gates remain pending.
+- **Download all my files** saves the encrypted files of My files and of each shared workspace you
+  can open, as described above. If the page asks, unlock with your account first: the server can't
+  open these files.
+- **Download My files as a zip** appears when your My files is not encrypted. `My-files.zip` holds
+  every version and the trash. `manifest.json` records the folders and the current revision;
+  `files/<file ID>/<revision>/<name>` contains each version. An archive over 10 GiB is refused.
+
+You can't change, share or link anything there. The sign-in ends after one hour; sign in again and
+start the download again, and it goes on where it stopped. When your organization is deleted, or the
+time is over, this ends too. If you were signed in when your organization stopped, sign out first.
+
 Self-hosted single-tenant installs keep their existing download and sign-in behavior.

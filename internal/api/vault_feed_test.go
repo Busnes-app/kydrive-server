@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
@@ -156,7 +155,7 @@ func TestVaultFeedRollbackAndRestart(t *testing.T) {
 		if user != "usr_upmgr" {
 			key = v.edKey
 		}
-		r, err := vault.FeedRestart{Document: vault.Document{Org: drive.DefaultOrg, Vault: v.head.Vault, File: v.head.Vault,
+		r, err := vault.FeedRestart{Document: vault.Document{Org: v.org, Vault: v.head.Vault, File: v.head.Vault,
 			Generation: v.head.State.Generation, Head: v.cp.Head, Signer: user}, From: from, Lost: lostHead, Epoch: epoch, Notice: vault.NoNotice}.Sign(key)
 		if err != nil {
 			t.Fatal(err)

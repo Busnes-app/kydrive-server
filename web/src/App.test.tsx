@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { brandLine, names } from './brand';
 import * as keyring from './vault/keyring';
+import { histories } from './vault/history';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 const admin = { id: 'admin-test', username: 'admin', display_name: 'Administrator', role: 'admin' };
@@ -71,12 +72,18 @@ it('keeps the session on a failed sign-out and resets the shell on success', asy
   expect((await screen.findByText(/Sign out failed, so you are still signed in/)).closest('[role="alert"]')).toBeTruthy();
   expect(screen.getAllByRole('button', { name: 'Sign out' })[0]).toBeTruthy();
 
+  // The settings here name no keyring; whoever signs out by hand still leaves no key and no list of saved files.
+  const forgot = vi.spyOn(histories, 'drop').mockResolvedValue(), cleared = vi.spyOn(keyring, 'clearKeyring').mockResolvedValue();
+  keyring.setKeyringScope(['https://id.example', 'org-a', 'sub-1', 'client-1']);
   const settingsReads = fetcher.mock.calls.filter(([u]) => String(u) === '/api/settings').length;
   fireEvent.click(screen.getAllByRole('button', { name: 'Sign out' })[0]);
   fireEvent.click(await screen.findByRole('button', { name: 'Fake sign in' }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'Server settings' }).getAttribute('aria-current')).toBeNull());
   expect(screen.queryByText(/Sign out failed/)).toBeNull();
   expect(fetcher.mock.calls.filter(([u]) => String(u) === '/api/settings').length).toBeGreaterThan(settingsReads);
+  expect(forgot).toHaveBeenCalledWith(admin.id, ['export-folder', 'export-zip']);
+  expect(cleared).toHaveBeenCalled();
+  keyring.setKeyringScope(null);
 });
 
 it('keeps the session when sign-out cannot reach the server', async () => {
@@ -227,6 +234,33 @@ it('shows unavailable, not the signed-in page, when the session cannot be read r
   expect(await screen.findByText(/temporarily unavailable/)).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Server settings' })).toBeNull();
+});
+
+it('shows an export-only sign-in the page to download its files, whatever the address, and loads nothing else', async () => {
+  const { App } = await import('./App');
+  let ended = false;
+  const other: string[] = [];
+  for (const address of ['/', '/#/settings/devices', '/#/s/abc']) {
+    ended = false;
+    history.replaceState(null, '', address);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/auth/me') return Response.json(ended ? { authenticated: false } : { authenticated: true, user: { ...admin, role: 'user' }, export_only: true });
+      if (url === '/api/export/workspaces') return Response.json([]);
+      if (url === '/api/auth/logout') { ended = true; return Response.json({}); }
+      if (url.startsWith('/api/settings')) return Response.json({ sso_required: true, sso_enabled: true, keyring_issuer: 'https://id.example' });
+      other.push(url);
+      return Response.json([]);
+    }));
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Download your files' }), address).toBeTruthy();
+    expect(await screen.findByText('There are no files to download.')).toBeTruthy();
+    expect(screen.queryByRole('navigation')).toBeNull();
+    expect(other).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(await screen.findByRole('heading', { name: 'Signed out' })).toBeTruthy();
+    cleanup();
+  }
 });
 
 it('says the organization is not active, keeps the browser key, and signs out only when asked', async () => {
