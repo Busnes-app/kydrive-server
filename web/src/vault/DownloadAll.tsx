@@ -4,7 +4,7 @@ import { Alert } from '../components/Alert';
 import { bytes } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
 import { askForHelp, names } from '../brand';
-import { knownVault } from './client';
+import { knownVault } from './known';
 import type { VaultSession } from './client';
 import { COMPUTER, PHONE, Stopped, doneStore, intoFolder, intoZips, listText, missing, plan, save, saved, stillThere } from './export';
 import type { Done, Plan, Problem, Progress, Report } from './export';
