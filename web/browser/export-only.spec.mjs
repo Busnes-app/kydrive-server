@@ -26,6 +26,29 @@ test.beforeAll(async ({}, info) => {
 });
 test.afterAll(() => { server?.kill('SIGKILL'); });
 
+// Signing out in one tab ends the other, which is hidden then, and it stays signed out though the account's
+// own sign-in lives on. heard: the hidden tab gets the browser's event at once, or was asleep and missed it.
+async function signsOutElsewhere(context, hidden, heard) {
+  const starts = [];
+  hidden.on('request', r => { if (/\/api\/sso\/|\/api\/auth\/logout/.test(r.url())) starts.push(r.url()); });
+  await expect(hidden.getByRole('heading', { name: 'Download your files' })).toBeVisible();
+  await hidden.evaluate(() => { Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }); });
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.getByRole('button', { name: 'Sign out' }).click({ timeout: 30000 });
+  await expect(other.getByRole('heading', { name: 'Signed out' })).toBeVisible();
+  if (!heard) {
+    await expect(hidden.getByRole('heading', { name: 'Download your files' })).toBeVisible();
+    await hidden.evaluate(() => { delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); });
+  }
+  await expect(hidden.getByRole('heading', { name: 'Signed out' })).toBeVisible();
+  expect(starts).toEqual([]);
+  // Whoever asks for it signs in again, which the other tab may do by itself from then on.
+  await other.getByRole('button', { name: 'Sign in again' }).click();
+  await expect(other.getByRole('heading', { name: 'Download your files' })).toBeVisible({ timeout: 30000 });
+  expect(await other.evaluate(() => localStorage.getItem('kydrive-signed-out'))).toBeNull();
+}
+
 test('files encrypted before an organization stopped are downloaded after it, whole', async ({ page, browser }, info) => {
   test.skip(info.project.name !== 'light-1280', 'one run is enough');
   test.setTimeout(180000);
@@ -52,6 +75,8 @@ test('files encrypted before an organization stopped are downloaded after it, wh
     const context = await browser.newContext({ baseURL: APP, ignoreHTTPSErrors: true, acceptDownloads: true });
     // The page's own storage stands in for the folder somebody chooses in the system's window.
     await context.addInitScript(way => { window.showDirectoryPicker = way === 'folder' ? () => navigator.storage.getDirectory() : undefined; }, way);
+    // For signsOutElsewhere: tabs that never get the event of another tab's sign-out.
+    if (way === 'zip') await context.addInitScript(() => { const add = window.addEventListener.bind(window); window.addEventListener = (type, ...rest) => type === 'storage' ? undefined : add(type, ...rest); });
     const p = await context.newPage(), writes = new Set();
     p.on('request', r => { if (r.url().startsWith(`${APP}/api/`) && r.method() !== 'GET') writes.add(`${r.method()} ${new URL(r.url()).pathname.replace(/[0-9a-f]{64}$/, '{log}')}`); });
     await p.goto('/');
@@ -84,6 +109,8 @@ test('files encrypted before an organization stopped are downloaded after it, wh
     expect(got['My files/Trips/large.bin'].equals(files['large.bin'])).toBe(true);
     // The page asked for nothing but the sign-in, the link of this browser and checkpoints.
     expect([...writes].sort()).toEqual(['POST /api/auth/sso/keyring-binding', 'POST /api/devices/approve', 'POST /api/sso/kysignon/start', 'POST /api/vault-browser/token']);
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await signsOutElsewhere(context, p, way === 'folder');
     await context.close();
   }
   const ended = once(server, 'exit');

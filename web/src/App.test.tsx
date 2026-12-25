@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { brandLine, names } from './brand';
 import * as keyring from './vault/keyring';
 import { histories } from './vault/history';
+import { markSignedOut, signedOut } from './signedOut';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 
 const admin = { id: 'admin-test', username: 'admin', display_name: 'Administrator', role: 'admin' };
@@ -261,6 +262,58 @@ it('shows an export-only sign-in the page to download its files, whatever the ad
     expect(await screen.findByRole('heading', { name: 'Signed out' })).toBeTruthy();
     cleanup();
   }
+});
+
+it('shows a sign-out of another tab, signs in only when asked, and forgets it with the next sign-in', async () => {
+  vi.spyOn(keyring, 'clearKeyring').mockResolvedValue(undefined);
+  const start = vi.spyOn(keyring, 'startSignIn').mockResolvedValue(undefined);
+  const { App } = await import('./App');
+  let ended = false, exporting = true;
+  const asked: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    asked.push(url);
+    if (url === '/api/auth/me') return Response.json(ended ? { authenticated: false } : { authenticated: true, user: { ...admin, role: 'user' }, export_only: exporting });
+    if (url === '/api/export/workspaces') return Response.json([]);
+    if (url.startsWith('/api/settings')) return Response.json({ sso_required: true, sso_enabled: true, keyring_issuer: 'https://id.example' });
+    return Response.json([]);
+  }));
+  render(<App />);
+  await screen.findByText('There are no files to download.');
+  ended = true;
+  markSignedOut();
+  document.dispatchEvent(new Event('visibilitychange'));
+  expect(await screen.findByRole('heading', { name: 'Signed out' })).toBeTruthy();
+  expect(asked).not.toContain('/api/auth/logout');
+  expect(start).not.toHaveBeenCalled();
+  expect(signedOut()).not.toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+  expect(start).toHaveBeenCalledTimes(1);
+  cleanup();
+  ended = false;
+  render(<App />);
+  await screen.findByText('There are no files to download.');
+  expect(signedOut()).toBeNull();
+});
+
+it('leaves the mark of a sign-out before the server ends the sign-in, and a new one after it', async () => {
+  vi.spyOn(keyring, 'clearKeyring').mockResolvedValue(undefined);
+  const { App } = await import('./App');
+  let before: string | null = null;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === '/api/auth/me') return Response.json({ authenticated: true, user: { ...admin, role: 'user' }, export_only: true });
+    if (url === '/api/auth/logout') { before = signedOut(); return Response.json({}); }
+    if (url.startsWith('/api/settings')) return Response.json({ sso_required: true, sso_enabled: true });
+    return Response.json([]);
+  }));
+  render(<App />);
+  await screen.findByText('There are no files to download.');
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  await screen.findByRole('heading', { name: 'Signed out' });
+  expect(before).not.toBeNull();
+  expect(signedOut()).not.toBeNull();
+  expect(signedOut()).not.toBe(before);
 });
 
 it('says the organization is not active, keeps the browser key, and signs out only when asked', async () => {

@@ -573,3 +573,33 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 		t.Fatalf("an export-only sign-in reaches\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// TestExportOnlySignInEndsWhenTheOrgWorksAgain: from the reading on that says so, the export-only sign-in and
+// its browser are over, with no word of a wipe, and the ordinary sign-ins work, old and new.
+func TestExportOnlySignInEndsWhenTheOrgWorksAgain(t *testing.T) {
+	v := newExportVault(t)
+	ordinary := v.session("upmgr")
+	v.stop("suspended", true)
+	cookie := v.exporter("upmgr", 900)
+	b := v.browser(cookie)
+	v.call(b, "GET", v.version(), nil, 200, "Origin", b.origin)
+
+	v.stop("active", false)
+	w := v.call(b, "GET", v.version(), nil, 401, "Origin", b.origin)
+	if s := w.Body.String(); strings.Contains(s, "revoked") || strings.Contains(s, "wipe") {
+		t.Fatalf("its browser was told more than that the sign-in is over: %s", s)
+	}
+	for range 2 {
+		if w := do(t, v.srv, "GET", "/api/auth/me", cookie); w.Code != 200 || !strings.Contains(w.Body.String(), `"authenticated":false`) {
+			t.Fatalf("the export-only sign-in: %d %s", w.Code, w.Body)
+		}
+	}
+	if n := v.count(`SELECT COUNT(*) FROM drive_devices WHERE export_only=1 AND wipe<>0`); n != 0 {
+		t.Fatal("its browser was told to erase")
+	}
+	for _, c := range []*http.Cookie{ordinary, v.session("upmgr")} {
+		if w := do(t, v.srv, "GET", "/api/drive/workspaces", c); w.Code != 200 {
+			t.Fatalf("an ordinary sign-in: %d %s", w.Code, w.Body)
+		}
+	}
+}
