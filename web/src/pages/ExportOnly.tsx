@@ -4,12 +4,13 @@ import { names } from '../brand';
 import { change, list, response, workspace } from './drive/client';
 import type { Workspace } from './drive/client';
 import { SignInNotice } from './HostedSignIn';
-import { vaultConfigFrom, vaultSession } from '../vault/client';
+import { removedDevice, vaultConfigFrom, vaultSession } from '../vault/client';
+import { ClockWrong } from '../vault/bridge';
 import { knownVault } from '../vault/known';
-import type { VaultSession } from '../vault/client';
+import type { PeopleFolder, VaultSession } from '../vault/client';
 import { DownloadAll, lostNote } from '../vault/DownloadAll';
 import { saveAs } from '../vault/EncryptedDrive';
-import { loadFolders, titleOf } from '../vault/people';
+import { FOLDER, loadFolders, titleOf } from '../vault/people';
 import { currentKek, keyringScope, startSignIn, wrapFor } from '../vault/keyring';
 import { signInAfresh } from '../vault/signin';
 
@@ -24,6 +25,8 @@ export function ExportOnly({ user, until, onLogout }: { user: string; until?: st
   const [locked, setLocked] = useState(false);
   const [message, setMessage] = useState('');
   const [open, setOpen] = useState(false);
+  // unnamed: the names of the shared folders could not be read.
+  const [unnamed, setUnnamed] = useState(false);
   const fail = (e: unknown) => setMessage(e instanceof Error ? e.message : 'Your files could not be opened.');
   const lost = places?.filter(w => w.role && !w.vault && knownVault(user, w.id) !== null) ?? [], readable = places?.filter(w => !w.vault && !lost.includes(w) && (w.items ?? 0) > 0) ?? [];
   const other = readable.filter(w => w.role && w.kind === 'shared'), encrypted = places?.filter(w => w.role && w.vault) ?? [], plain = readable.some(w => w.kind === 'personal');
@@ -44,7 +47,12 @@ export function ExportOnly({ user, until, onLogout }: { user: string; until?: st
       s.useKeyring(wrapFor(kek));
       if (!s.isUnlocked()) await s.unlockReading(body => change('/api/devices/approve', 'POST', body));
       // The server knows the folders people share only without their names. One whose name can't be read is listed too.
-      if (found.some(w => w.id === w.vault)) await loadFolders(s, folders => { if (live) setPlaces(found.map(w => { const f = folders.find(f => f.id === w.id); return f ? { ...w, name: titleOf(f) } : w; })); });
+      const named = (folders: PeopleFolder[]) => { if (live) setPlaces(found.map(w => { if (w.id !== w.vault) return w; const f = folders.find(f => f.id === w.id); return { ...w, name: f ? titleOf(f) : FOLDER }; })); };
+      if (found.some(w => w.id === w.vault)) {
+        named([]);
+        // Without them everything can still be downloaded.
+        await loadFolders(s, named).catch(e => { if (removedDevice(e) || e instanceof ClockWrong) throw e; if (live) setUnnamed(true); });
+      }
       if (live) setSession(s);
     })().catch(e => { if (live) fail(e); });
     return () => { live = false; };
@@ -61,6 +69,7 @@ export function ExportOnly({ user, until, onLogout }: { user: string; until?: st
       ? <><p>Encrypted files open with the key {names.account} holds for you.</p><button type="button" onClick={unlock}>Unlock with {names.account}</button></>
       : <><button type="button" disabled={!session} onClick={() => setOpen(true)}>Download all my files</button>
         {!session && !message && <p role="status">Opening your encrypted files…</p>}</>)}
+    {unnamed && <Alert>{`The names of your shared folders can’t be read right now, so each is listed as “${FOLDER}”. All of them are included in the download. For the names, reload this page.`}</Alert>}
     {plain && <><p>{encrypted.length > 0 ? 'Files in My files that are not end-to-end encrypted, with their older versions and the trash, are in a separate zip file.' : 'You get one zip file, with older versions and the trash.'}</p>
       <a className="btn-secondary" href="/api/export">Download My files as a zip</a></>}
     {lost.length > 0 && <Alert>{lostNote(lost)}</Alert>}

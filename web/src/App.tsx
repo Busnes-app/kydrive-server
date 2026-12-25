@@ -24,7 +24,7 @@ import './ky-ui/appearance.css';
 import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
-import { dropUploads, lockVaultSession } from './vault/client';
+import { dropUploads, lockVaultSession, onDeviceWiped } from './vault/client';
 import { finishForgetting } from './vault/stored';
 import { clearKeyring, keyringScope, setKeyringScope } from './vault/keyring';
 import { forgetDone } from './vault/export';
@@ -119,6 +119,9 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => { void finishForgetting(); void loadSession(); }, []);
+
+  // A wiped browser keeps no folder's name in the sidebar either, also while the drive is not shown.
+  useEffect(() => onDeviceWiped(() => { setMakingFolder(false); setPeople(p => p && { make: false, folders: p.folders.map(f => ({ ...f, name: '' })) }); }), []);
 
   // The app rail: once per signed-in account. Any failure leaves it hidden.
   useEffect(() => {

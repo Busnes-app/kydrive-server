@@ -49,13 +49,17 @@ export type TreeChange = { Action: 'create' | 'move' | 'trash' | 'restore' | 'pu
 type Key = { recipient: string; signing: string };
 type Pin = { user: string; fingerprint: string };
 type Member = { user: string; fingerprint: string; role: string };
+// VaultKind is what the page opens a vault as. A vault of the other kind is refused before anything is
+// kept of it, so a folder that people share never opens in a workspace's place.
+export type VaultKind = 'workspace' | 'people';
 // Checked is a member with the shared safety number for their key and whether this user verified it.
 export type Checked = Member & { safety: string; verified: boolean };
 // PeopleFolder is a folder that people of one organization share, as the server lists it; name is null
 // until it was read and '' when it can't be. managers counts those who can manage it today, and
 // key_change says that somebody is gone and nobody can write until a manager made a new key.
 export type PeopleFolder = { id: string; name: string | null; sealed: unknown; role: string; members: number; managers: number; key_change: boolean; deleted: boolean };
-// FolderMember is a member in the folder's newest record; the names come from the server.
+// FolderMember is a member of the folder's signed list. The server only adds the name ('' when it gives
+// none), the address and the state.
 export type FolderMember = { user_id: string; name: string; address: string; role: string; state: string };
 export const isGone = (m: FolderMember) => m.state === 'left' || m.state === 'gone';
 // Candidate is somebody a manager can let in, with the key the page shows beside them. other: this
@@ -228,6 +232,7 @@ const unanswered = (e: unknown) => e instanceof TypeError || e instanceof NotRec
 // KeyChange refuses a write to a folder that somebody left until a manager's browser made a new key,
 // or an upload that was sealed for the old one.
 export const KEY_CHANGE = 'Changes wait until a manager opens this folder.';
+export const UNMANAGED = 'Nobody manages this folder any more, so nothing can be added.';
 export class KeyChange extends Error { constructor() { super(KEY_CHANGE); } }
 const KEY_PAUSE = 15_000;
 const isKeyChange = async (r: Response) => { if (r.status !== 409) return false; const v: unknown = await r.clone().json().catch(() => null); return record(v) && v.code === 'key_change'; };
@@ -239,6 +244,7 @@ export const otherKey = (name: string) => `This browser has seen another key for
 const CHANGING = 'Other people are changing this folder right now. Try again in a moment.';
 export const FOLDER_LIMIT = (max: number) => `You can be in at most ${max} encrypted folders.`;
 const RESTORE_READING = 'This folder was restored from a backup. You can read it; changes wait until somebody who manages it has checked who is in it.';
+const CHECK_FIRST = 'This folder was restored from a backup. Check first who is in it.';
 const LIST_CHANGED = 'The people in this folder have changed. Check the list again.';
 
 // VaultChanged is work begun for one workspace's vault after another one was opened.
@@ -392,6 +398,11 @@ const wipedAccounts = new Set<string>();
 
 export const REMOVED = 'This browser was removed from your account, so it cannot open encrypted files.';
 export class DeviceWiped extends Error { constructor() { super(REMOVED); } }
+// onDeviceWiped tells every page that shows something of the account, whichever request heard of the
+// wipe, so that no name stays on the screen. It returns the way to stop.
+const wipeHeard = new Set<() => void>();
+export function onDeviceWiped(hear: () => void): () => void { wipeHeard.add(hear); return () => { wipeHeard.delete(hear); }; }
+const wiped = () => { for (const hear of [...wipeHeard]) hear(); return new DeviceWiped(); };
 // removedDevice is a browser that was removed with a wipe, done or still to be confirmed: it is never
 // linked again.
 export const removedDevice = (e: unknown): boolean => e instanceof DeviceWiped || e instanceof HttpError && e.status === 401
@@ -417,10 +428,12 @@ export async function fingerprint(k: Key): Promise<string> {
 
 export class VaultSession {
   private unlocked = false;
-  private active?: { vault: string; checkpoint: Checkpoint; state: State; records: VaultRecord[]; keys: Record<string, Key>; recovery: Record<string, unknown[]>; owner: Pin };
+  private active?: { vault: string; kind: VaultKind; checkpoint: Checkpoint; state: State; records: VaultRecord[]; keys: Record<string, Key>; recovery: Record<string, unknown[]>; owner: Pin };
   // restore: what the server still holds back after a restore from a backup (GET .../feed): the
   // feed fence (confirmed or restarted) and the membership mark (an empty replay when unchanged).
+  // It is about pendingOf.
   private pending: Pending = { feed: false, membership: false };
+  private pendingOf = '';
   private notice = '';
   // fed is the witness checkpoint of the feed that the last passed check used.
   private fed?: Checkpoint;
@@ -433,7 +446,7 @@ export class VaultSession {
   private mine = new Set<string>();
   // place is the workspace the open vault was asked for in; given is the vault ('' for none, until it
   // is made) a manager accepted in place of the known one, per workspace, until its check passed.
-  private place: { workspace: string; vault: string } | null = null;
+  private place: { workspace: string; vault: string; kind: VaultKind } | null = null;
   private given = new Map<string, string>();
   // making are the workspaces a vault is being created for: none is what the server still shows there.
   private making = new Set<string>();
@@ -521,7 +534,7 @@ export class VaultSession {
   }
   // stop ends the request unless it has answered 401, which may be a wipe and is always read.
   private async requestOnce(method: string, path: string, body: unknown, extra: Record<string, string>, stop?: AbortSignal): Promise<Response> {
-    if (this.isWiped()) throw new DeviceWiped();
+    if (this.isWiped()) throw wiped();
     stop?.throwIfAborted();
     const binary = ArrayBuffer.isView(body);
     const bytes = body === undefined ? new Uint8Array() : binary ? body as Uint8Array : new TextEncoder().encode(JSON.stringify(body));
@@ -548,7 +561,7 @@ export class VaultSession {
       if (record(v) && (v.error === 'device_revoked' || v.error === 'device_wipe_pending')) {
         void forgetAll();
         dropUploads(this.user);
-        if (this.keys && v.error === 'device_revoked' && v.wipe === true) { this.wipeLocal(); throw new DeviceWiped(); }
+        if (this.keys && v.error === 'device_revoked' && v.wipe === true) { this.wipeLocal(); throw wiped(); }
       }
     }
     return r;
@@ -581,7 +594,7 @@ export class VaultSession {
   // reports whether a key is enrolled.
   async link(approve: (request: Record<string, string>) => Promise<unknown>): Promise<'new' | 'existing'> {
     // A wiped account never links again on this page: no approval, no device key in the WebAssembly.
-    if (this.isWiped()) throw new DeviceWiped();
+    if (this.isWiped()) throw wiped();
     if (!this.linking) await this.linkDevice(approve);
     const existing = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
     if (existing.status === 404) return 'new';
@@ -970,7 +983,7 @@ export class VaultSession {
       this.close();
       const rec = this.b.call<VaultRecord>('createVault', { Kind: 'workspace' });
       const owner = this.b.call<Pin>('identity');
-      await this.roomForVault(rec.vault, owner);
+      await this.roomForVault(rec.vault, owner, 'workspace');
       await this.commit(rec.vault, rec);
       const p = this.pins();
       p.vaults[rec.vault] = owner;
@@ -985,11 +998,12 @@ export class VaultSession {
 
   // expectVault refuses another vault than the one this page has just created for the workspace or
   // this browser knows there, and that one in another workspace. The vault opened next is kept as
-  // the workspace's once its files are shown (keepPlace).
-  expectVault(workspace: string, vault: string) {
+  // the workspace's once its files are shown (keepPlace). kind is what the page shows it as; for a
+  // folder that people share, workspace is its vault's ID too.
+  expectVault(workspace: string, vault: string, kind: VaultKind = 'workspace') {
     for (const [w, v] of this.made) if ((w === workspace) !== (v === vault)) throw new VaultRefused(NOT_MADE);
     this.expectKnown(workspace, vault);
-    this.place = { workspace, vault };
+    this.place = { workspace, vault, kind };
   }
   // expectKnown is the part of it that outlives the page; vault is '' for none.
   expectKnown(workspace: string, vault: string) {
@@ -1011,7 +1025,7 @@ export class VaultSession {
   private keepPlace(vault: string) {
     // Another tab was told to forget everything: this page does too, for good. With an archived key it
     // is another tab replacing the key (relinkHosted), and what that one keeps must stay.
-    if (!this.hasKey()) { if (this.hasArchive()) this.lock(); else this.wipeLocal(); throw new DeviceWiped(); }
+    if (!this.hasKey()) { if (this.hasArchive()) this.lock(); else this.wipeLocal(); throw wiped(); }
     if (this.place?.vault !== vault) return;
     const { workspace } = this.place;
     this.expectKnown(workspace, vault);
@@ -1041,15 +1055,19 @@ export class VaultSession {
   // the folder opens.
   async folderName(f: PeopleFolder): Promise<string> {
     const pin = this.headPin(f.id), pinned = this.pins().vaults[f.id];
-    const read = (h: History<VaultRecord, Key>) => this.b.call<string>('folderName', { Invite: { vault: f.id, owner: pinned ?? founderOf(h.records[0]) },
+    const read = (h: History<VaultRecord, Key>) => this.b.call<string>('folderName', { Kind: 'people', Invite: { vault: f.id, owner: pinned ?? founderOf(h.records[0]) },
       Records: h.records, Keys: h.keys, Recovery: h.recovery, Pin: pin, FirstOpen: pin === null, Name: f.sealed });
     let name = '';
     const held = await this.held.get(this.user, f.id).catch(() => null) as History<VaultRecord, Key> | null | undefined;
     try { if (held) name = read(held); } catch { /* it lacks the newest records */ }
     if (!name) try {
       const { records } = await this.readRecords(f.id);
-      name = read({ records, ...await this.readKeys(records) });
-    } catch (e) { if (e instanceof DeviceWiped || e instanceof HttpError && e.status === 401) throw e; }
+      name = read({ records, ...await this.readKeys(records, held) });
+    } catch (e) {
+      if (e instanceof DeviceWiped || e instanceof HttpError && e.status === 401) throw e;
+      // That passes, and says nothing about the name: it is read again with the next list.
+      if (unanswered(e) || e instanceof HttpError || e instanceof ClockWrong) return '';
+    }
     this.names.set(f.id, { sealed: JSON.stringify(f.sealed), name });
     return name;
   }
@@ -1060,7 +1078,7 @@ export class VaultSession {
     const owner = this.b.call<Pin>('identity');
     const made = kept.made ??= this.b.call<Made>('createPeopleFolder', { Name: name }), vault = made.record.vault;
     try {
-      await this.roomForVault(vault, owner, true);
+      await this.roomForVault(vault, owner, 'people');
       const receipt = await this.api('POST', PEOPLE, made);
       if (!record(receipt) || typeof receipt.log !== 'string') throw invalid();
       await this.forward(vault, receipt.log, [receipt as Receipt]).catch(() => {}); // opening it does that again
@@ -1075,10 +1093,14 @@ export class VaultSession {
     return vault;
   }
 
+  // sure refuses a change of the open folder while nobody has said, after a restore, who is in it.
+  private sure() { if (this.unconfirmed()) throw new Error(CHECK_FIRST); }
+
   // renamePeopleFolder signs a new name for the open folder.
   async renamePeopleFolder(name: string): Promise<void> {
     const { vault } = this.need();
     for (let tries = 0; ; tries++) {
+      this.sure();
       const r = await this.request('PUT', `${PEOPLE}/${vault}/name`, this.b.call('renamePeopleFolder', { Name: name }));
       if (await isKeyChange(r)) throw new KeyChange();
       if (r.status !== 409 || tries === 2) { await response(r); return; }
@@ -1097,11 +1119,16 @@ export class VaultSession {
   async deletePeopleFolder(vault: string): Promise<void> { await this.api('DELETE', `${PEOPLE}/${vault}`); if (this.active?.vault === vault) this.close(); }
   async restorePeopleFolder(vault: string): Promise<void> { await this.api('POST', `${PEOPLE}/${vault}/restore`); }
 
-  // folderMembers are the open folder's members and whether each still has a place in it.
+  // folderMembers are the people on the open folder's signed list, with what the server says of each:
+  // one it leaves out is listed without a name, and one it adds is not listed.
   async folderMembers(): Promise<FolderMember[]> {
     const { vault } = this.need(), v = await this.api('GET', `${PEOPLE}/${vault}/members`);
     if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && ['user_id', 'name', 'address', 'role', 'state'].every(k => typeof m[k] === 'string'))) throw invalid();
-    return v.members as FolderMember[];
+    const said = v.members as FolderMember[];
+    return this.need(vault).state.members.map(({ user, role }) => {
+      const { name = '', address = '', state = 'active' } = said.find(m => m.user_id === user) ?? {};
+      return { user_id: user, name, address, role, state };
+    });
   }
 
   // candidates adds to each person with a key what a manager compares before the click.
@@ -1126,6 +1153,7 @@ export class VaultSession {
   async letIn(who: Invite, settled = true): Promise<void> {
     const changed = () => new Error(`The key of ${who.name} is not the one you saw. Check the key number and try again.`);
     await this.changePeople(async members => {
+      this.sure();
       const already = members.find(m => m.user === who.user);
       if (already) { if (already.fingerprint !== who.fingerprint) throw changed(); return null; }
       const now = await this.enrolled(who.user);
@@ -1139,6 +1167,7 @@ export class VaultSession {
   // setFolderRole changes what a member may do; shown is the member with the key the manager saw.
   async setFolderRole(shown: Member, role: string): Promise<void> {
     await this.changePeople(async members => {
+      this.sure();
       const now = members.find(m => m.user === shown.user);
       if (!now) throw new Error('This person is no longer in the folder.');
       if (now.role === role) return null;
@@ -1147,20 +1176,34 @@ export class VaultSession {
     }, true);
   }
 
-  // removePerson takes somebody out: the server stores the new key they don't get with it.
-  async removePerson(user: string, settled = true): Promise<void> {
-    await this.changePeople(async members => {
+  // removePerson takes somebody out: the server stores the new key they don't get with it. It says
+  // whether this page did it, and not somebody else before it.
+  async removePerson(user: string, settled = true): Promise<boolean> {
+    return this.changePeople(async members => {
       const now = members.find(m => m.user === user);
       return now ? { Action: 'remove', Target: { user, fingerprint: now.fingerprint } } : null;
     }, settled);
   }
 
   // removeGone, run by a manager without a question, takes out everyone who left the folder or whose
-  // account was erased, one record each. Writing goes on after the last one.
-  async removeGone(): Promise<void> {
-    if (!this.people() || this.role() !== 'manager') return;
-    const { vault } = this.need(), gone = (await this.folderMembers()).filter(isGone);
-    try { for (const m of gone) await this.removePerson(m.user_id, false); } finally { await this.openAgain(vault); }
+  // account was erased, one record each, but never this account. Writing goes on after the last one.
+  // It returns exactly whom it took out; takeRemoved tells the page also of those before a failure.
+  async removeGone(): Promise<FolderMember[]> {
+    if (!this.people() || this.role() !== 'manager') return [];
+    const { vault } = this.need(), gone = (await this.folderMembers()).filter(m => isGone(m) && m.user_id !== this.user), out: FolderMember[] = [];
+    const taken = (m: FolderMember) => { out.push(m); this.removed.push({ vault, member: m }); };
+    try {
+      for (const m of gone) if (await this.removePerson(m.user_id, false).catch(e => { if (e instanceof Unconfirmed) taken(m); throw e; })) taken(m);
+    } finally { await this.openAgain(vault); }
+    return out;
+  }
+  // removed are those whom removeGone took out of a folder and the page has not named yet.
+  private removed: { vault: string; member: FolderMember }[] = [];
+  // takeRemoved returns those of the open folder, once.
+  takeRemoved(): FolderMember[] {
+    const vault = this.active?.vault, mine = this.removed.filter(r => r.vault === vault);
+    if (mine.length) this.removed = this.removed.filter(r => r.vault !== vault);
+    return mine.map(r => r.member);
   }
 
   // openAgain opens the folder again after changes of its members, with its files checked.
@@ -1172,41 +1215,49 @@ export class VaultSession {
   // changePeople signs one change of the open folder's members, which next makes from the members
   // it holds now, or null when there is nothing left to do. When somebody else's change came first the
   // history is read again and next decides anew; what was signed before is never sent again.
-  // It returns once the witness has signed the new list, with the files checked again.
-  private async changePeople(next: (members: Member[]) => Promise<Record<string, unknown> | null>, settled: boolean): Promise<void> {
+  // It returns once the witness has signed the new list, with the files checked again, and says whether
+  // the change is this page's.
+  private async changePeople(next: (members: Member[]) => Promise<Record<string, unknown> | null>, settled: boolean): Promise<boolean> {
     const { vault } = this.need();
     const signed = async () => {
-      for (let tries = 0; ; tries++) {
+      // sent: one without an answer, which may be what the list holds afterwards.
+      for (let tries = 0, sent = false; ; tries++) {
         if (!this.people()) throw new VaultRefused(REFUSED);
         if (this.role() !== 'manager') throw new Error(NOT_MANAGER);
-        const change = await next(this.need(vault).state.members);
-        if (!change) return;
-        // A restored server takes no change of the members before it knows that it has the newest list.
+        // A restored server takes no change of the members before it knows that it has the newest list,
+        // and what is changed is decided from that one.
         if (this.pending.membership) await this.replayUnchanged(await this.fresh());
+        const change = await next(this.need(vault).state.members);
+        if (!change) return sent;
         let stored = false;
         try { await this.api('POST', `/api/vaults/${vault}/records`, this.b.call('changeMembership', change)); stored = true; } catch (e) {
           if (!unanswered(e) && !(e instanceof HttpError && e.status === 409)) throw e;
           if (tries === 2) throw unanswered(e) ? e : new Error(CHANGING);
+          sent ||= unanswered(e);
         }
         // Opening it gives the witness the new record and asks for its signature.
         try { await this.open(vault); } catch (e) { throw stored && unanswered(e) ? new Unconfirmed() : e; }
-        if (stored) return;
+        if (stored) return true;
       }
     };
     return this.saved(async () => {
-      try { await signed(); } catch (e) {
+      let mine: boolean;
+      try { mine = await signed(); } catch (e) {
         // A refused change leaves the page the folder as it is, unless that can't be shown either.
         try { if (settled) await this.openAgain(vault); } catch (at) { if (!unanswered(at)) throw at; }
         throw e;
       }
       if (settled) await this.openAgain(vault);
+      return mine;
     });
   }
 
-  // invite keeps who was chosen for the open folder and isn't in it yet, sealed; invited reads it.
-  invite(list: Invite[]) {
-    const { vault } = this.need(), name = invitedName(this.user, vault);
+  // invite keeps who was chosen for a folder and isn't in it yet, sealed; invited reads it. After a
+  // sign-out, in any tab, nothing is kept.
+  invite(list: Invite[], vault = this.need().vault) {
+    const name = invitedName(this.user, vault);
     if (!list.length) { localStorage.removeItem(name); return; }
+    if (!isMark(this.mark)) return;
     try { localStorage.setItem(name, this.b.call<string>('localSeal', { Vault: vault, Device: this.deviceId(), Note: JSON.stringify(list) })); } catch { /* no room */ }
   }
   invited(): Invite[] {
@@ -1224,10 +1275,10 @@ export class VaultSession {
   // roomForVault refuses a new vault when the account's record cannot take another (rollback spec
   // §4.2, MaxSeenVaults) or cannot be read; it stores nothing. Two tabs creating at once can both
   // pass, and the device then refuses to open the one past the limit (too_many_vaults).
-  private async roomForVault(vault: string, owner: Pin, people = false) {
+  private async roomForVault(vault: string, owner: Pin, kind: VaultKind) {
     this.identityOrigin();
     const seen = this.seenRecord();
-    const config = { device: this.deviceId(), invite: { vault, owner }, keys: {}, recovery: {}, witness_key: this.config.witness_key,
+    const config = { device: this.deviceId(), kind, invite: { vault, owner }, keys: {}, recovery: {}, witness_key: this.config.witness_key,
       seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [] };
     this.failure = this.clock = null;
     let u: { code: string; vaults: number; limits: Limits };
@@ -1238,7 +1289,7 @@ export class VaultSession {
     }
     this.stopped(refuses(u));
     if (u.code === 'clock') throw clockError(new VaultRefused(REFUSED));
-    if (u.code === 'too_many_vaults') throw new VaultRefused((people ? FOLDER_LIMIT : tooManyVaults)(u.limits.max_vaults));
+    if (u.code === 'too_many_vaults') throw new VaultRefused((kind === 'people' ? FOLDER_LIMIT : tooManyVaults)(u.limits.max_vaults));
     if (u.code === 'seen_refused') throw new SeenRefused(REFUSALS.seen_refused);
     if (u.code !== 'ok') throw new VaultRefused(REFUSALS[u.code] ?? REFUSED);
   }
@@ -1258,6 +1309,9 @@ export class VaultSession {
   // history was read a second time, because another device may have changed it since the first.
   private async openHistory(vault: string, retried = false, keep = false): Promise<State> {
     this.close(keep ? vault : '');
+    const kind = this.place?.vault === vault ? this.place.kind : 'workspace';
+    // What the last check said of another vault's restore says nothing about this one.
+    if (this.pendingOf !== vault) { this.pendingOf = vault; this.pending.feed = false; }
     const read = await this.readRecords(vault), { receipts, head } = read;
     let records = read.records;
     this.pending.membership = read.restored;
@@ -1271,9 +1325,8 @@ export class VaultSession {
     // Pin: the WebAssembly refuses a history without the head this browser saw last, whatever
     // a restored or dishonest witness signs (docs/superpowers/specs/2026-12-06-vault-witness-rollback.md).
     const pinned = () => { const pin = this.headPin(vault); return { Pin: pin, FirstOpen: pin === null }; };
-    // Kind: this page opens workspaces. A folder that people share, served in a workspace's place, is
-    // refused before anything is kept of it, whoever opens it.
-    const input = { Kind: 'workspace', Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
+    // Kind: one served in the place of the other kind is refused before anything is kept of it.
+    const input = { Kind: kind, Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
     const verified = this.b.call<Head>('verifyHistory', { ...input, ...pinned() });
     if (verified.log !== head.log || !lost && (verified.hash !== head.hash || verified.sequence !== head.sequence)) throw new Error('The vault head does not match its verified history.');
     await this.forward(vault, head.log, receipts);
@@ -1293,7 +1346,7 @@ export class VaultSession {
     saved.vaults[vault] = owner;
     this.savePins(saved);
     if ((this.headPin(vault)?.sequence ?? 0) <= verified.sequence) localStorage.setItem(headName(this.user, vault), JSON.stringify(verified));
-    this.active = { vault, checkpoint, state, records, keys, recovery, owner };
+    this.active = { vault, kind, checkpoint, state, records, keys, recovery, owner };
     if (lost) {
       if (this.config.read_only) return state;
       // A vault whose replay failed is not left open.
@@ -1379,7 +1432,7 @@ export class VaultSession {
   }
 
   // lock forgets the account, its keys and the open vault on this page (sign-out).
-  lock() { this.linking = false; this.made.clear(); this.mine.clear(); this.given.clear(); this.place = null; this.mark = ''; this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; this.b.call('lock'); }
+  lock() { this.linking = false; this.names.clear(); this.removed = []; this.made.clear(); this.mine.clear(); this.given.clear(); this.place = null; this.mark = ''; this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; this.b.call('lock'); }
 
   private enter() { this.unlocked = true; this.linking = false; this.mark = mark(); }
 
@@ -1462,7 +1515,7 @@ export class VaultSession {
         this.need(vault); // the person left the workspace: nothing is saved, and others go on
       }
       if (shown) { shown = false; this.tell(0); }
-      if (this.isWiped()) throw new DeviceWiped();
+      if (this.isWiped()) throw wiped();
       this.need(vault);
       if (given) renew = setInterval(() => { asking = ask(); }, LINE_RENEW);
       return await work();
@@ -1508,8 +1561,8 @@ export class VaultSession {
 
   // renew does the same after a check that did not pass, also one that left no vault open. The
   // caller names the workspace on the screen and its vault: another one that is open gives way to it.
-  async renew(workspace: string, vault: string) {
-    this.expectVault(workspace, vault);
+  async renew(workspace: string, vault: string, kind: VaultKind = 'workspace') {
+    this.expectVault(workspace, vault, kind);
     return this.active?.vault === vault ? this.refresh() : this.reopen(vault);
   }
 
@@ -1628,7 +1681,7 @@ export class VaultSession {
   // WebAssembly adds the account and its keys.
   private deviceConfig(vault: string) {
     const a = this.need(vault);
-    return { device: this.deviceId(), kind: 'workspace', invite: { vault, owner: a.owner }, keys: a.keys, recovery: a.recovery, witness_key: this.config.witness_key,
+    return { device: this.deviceId(), kind: a.kind, invite: { vault, owner: a.owner }, keys: a.keys, recovery: a.recovery, witness_key: this.config.witness_key,
       seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [], ...(this.config.read_only && { read_only: true }) };
   }
 
@@ -1843,7 +1896,7 @@ export class VaultSession {
       const seen = this.seenRecord(), asked: Promise<unknown>[] = [], unused = new AbortController();
       // The device has its answer: what it did not use is stopped, however long it would take. A
       // wipe one of those requests was answered with counts like any other.
-      const settled = async () => { unused.abort(); await Promise.allSettled(asked); if (this.isWiped()) throw new DeviceWiped(); };
+      const settled = async () => { unused.abort(); await Promise.allSettled(asked); if (this.isWiped()) throw wiped(); };
       let r: Outcome;
       try {
         r = await this.recordLocked(async () => {
@@ -1896,7 +1949,7 @@ export class VaultSession {
   // stopped ends a run of the device that a wipe cut short, whatever it answered, or this device's
   // clock, unless the run found something else wrong (refused): the clock never hides that.
   private stopped(refused = false) {
-    if (this.isWiped()) throw new DeviceWiped();
+    if (this.isWiped()) throw wiped();
     if (this.clock && !refused) throw this.clock;
   }
   // ended is why a run threw: the error of the request that ended it, else its own, unless a wipe or
@@ -2305,7 +2358,8 @@ export class VaultSession {
             this.saidSaved(sending.intents);
             kept.sending = undefined;
           });
-        } catch (e) {
+        } catch (caught) {
+          let e: unknown = caught;
           const s = kept.sending, maybe = !!s && (s.asked || s.saved);
           // Sealed for a key that is going: once there is a new one the file is sealed again, from the
           // original. A version that was saved before stays, and only its place is still to come; one that
@@ -2314,9 +2368,12 @@ export class VaultSession {
             if (!maybe) await drop();
             reopen = waiting = true;
             paused(true, KEY_CHANGE);
-            await turn(async () => { if (this.active) { this.need(target); await this.removeGone(); } });
-            await this.keyChanged(target);
-            continue;
+            // What goes wrong meanwhile ends it like anything else.
+            try {
+              await turn(async () => { if (this.active) { this.need(target); await this.removeGone(); } });
+              await this.keyChanged(target, turn);
+              continue;
+            } catch (why) { e = why; }
           }
           // Sealed again once by itself for each key: people taken out one after another are as many new keys.
           // Opening it again tells the witness of a new list of members that nobody told it of yet: without
@@ -2355,9 +2412,16 @@ export class VaultSession {
     })).finally(() => { this.asking.delete(asking!); went(); });
   }
 
-  // keyChanged waits until a manager's browser made the folder's new key.
-  private async keyChanged(vault: string) {
-    while ((await this.peopleFolders()).some(f => f.id === vault && f.key_change)) await pause(KEY_PAUSE);
+  // keyChanged waits until a manager's browser made the folder's new key: not for a folder that is gone
+  // or that the person left on the page (turn refuses), nor where nobody can make one.
+  private async keyChanged(vault: string, turn: (work: () => Promise<void>) => Promise<void>) {
+    for (;;) {
+      const folder = (await this.peopleFolders()).find(f => f.id === vault);
+      if (!folder?.key_change || folder.deleted) return;
+      if (!folder.managers) throw new Error(UNMANAGED);
+      await pause(KEY_PAUSE);
+      await turn(async () => { if (this.active) this.need(vault); });
+    }
   }
 
   // noted holds a lock while a file is uploaded, so another tab doesn't take the note of it (remind) for

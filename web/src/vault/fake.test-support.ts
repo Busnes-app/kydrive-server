@@ -123,6 +123,7 @@ export class FakeVault {
   sealName = (name: string, by = this.user) => ({ generation: 1, sealed: seal(name), signer: by });
   // addFolder makes a folder with these members, the first of them its maker.
   addFolder(id: string, name: string, members: Member[]) {
+    this.kinds.set(id, 'people');
     this.records.set(id, [{ vault: id, sequence: 1, signer: members[0].user, state: { members } }]);
     this.checkpoints.set('log-' + id, { head: { log: 'log-' + id, sequence: 1, hash: 'h1' }, issued_ms: Date.now(), signature: 'c2ln' });
     this.checkpoints.set('feed-' + id, { head: { log: 'feed-' + id, sequence: 1, hash: 'f1' }, issued_ms: Date.now(), signature: 'c2ln' });
@@ -443,7 +444,7 @@ export class FakeVault {
       case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
       case 'vaultKind': return this.active ? this.kinds.get(this.active.vault) ?? 'workspace' : '';
-      case 'createPeopleFolder': return { record: { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } }, name: this.sealName(String(input.Name)) };
+      case 'createPeopleFolder': { const vault = crypto.randomUUID(); this.kinds.set(vault, 'people'); return { record: { vault, sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } }, name: this.sealName(String(input.Name)) }; }
       case 'renamePeopleFolder': return this.sealName(String(input.Name));
       case 'folderName': this.pinned(action, input); return open((input.Name as { sealed: string }).sealed);
       case 'createVault': { const vault = crypto.randomUUID(); this.isKind(vault, input?.Kind); this.kinds.set(vault, String(input!.Kind)); return { vault, sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } }; }

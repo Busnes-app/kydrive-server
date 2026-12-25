@@ -422,12 +422,14 @@ it, all encrypted before anything leaves the browser.
   Drive has no key yet and must open it once first.
 - **Removing somebody** makes a new key in the same step. They keep what they already had. **Removed** is
   said only when the witness has signed the new list.
-- **Leaving:** whoever leaves can open nothing more, also in an editor that is open. They still know the
-  key, so from then on the others only read, until a manager's page has made a new key without
-  them, which it does by itself as soon as one opens the folder. The same holds when an account is erased.
-  An upload that was under way is encrypted again with the new key. If its page was closed meanwhile, the
-  folder says which file to choose again. A paused or disabled account keeps its place. The only manager must choose another one before
-  leaving. When the last person leaves, the folder is deleted.
+- **Leaving:** whoever leaves can open nothing more, also in an editor that is open. They still know
+  the key, so from then on the others only read, until a manager's page has made a new key without
+  them, which it does by itself as soon as one opens the folder; it says whom it took out. The same
+  holds when an account is erased. An upload that was under way waits for the new key and is encrypted
+  again with it; it ends if its page leaves the folder or if nobody manages the folder any more. If its
+  page was closed meanwhile, the folder says which file to choose again. A paused or disabled account
+  keeps its place. The only manager must choose another one before leaving. When the last person
+  leaves, the folder is deleted.
 - **Without a manager** (the account was erased): the folder stays open for reading. Somebody has to copy
   the files into a new folder. Name a second manager in time.
 - **Deleting:** a manager deletes a folder and can take it back until the server's trash age is over.
@@ -440,8 +442,9 @@ it, all encrypted before anything leaves the browser.
   a manager has confirmed who is in it: whoever left or was removed after the backup may be in it
   again, and the server can't know. The confirmation names the list by the hash of its signed head
   (`feed/confirm` with `members`) and is refused if that list has changed meanwhile. A manager's page
-  shows the list, with **Remove** beside each person, and **These people are right**. Accepting lost
-  files doesn't replace it. Without a manager the folder stays readable, and nobody can save in it.
+  shows the list, with **Remove** beside each person, and **These people are right**; until then nobody
+  can be added, get another role or rename the folder. Accepting lost files doesn't replace it. Without
+  a manager the folder stays readable, and nobody can save in it.
 
 ### Record caps
 
