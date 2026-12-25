@@ -50,6 +50,9 @@ async function drive() {
   fireEvent.click(await screen.findByRole('button', { name: 'Download all my files' }));
   return { s, vaults, dialog: screen.getByRole('dialog') };
 }
+const text = (b: Blob) => new Promise<string>((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(r.result as string); r.onerror = () => reject(r.error); r.readAsText(b); });
+// dirs are the folders in a zip's directory.
+const dirs = (zip: string) => [...new Set([...zip.matchAll(/([\w ]+\/)(?=PK)/g)].map(m => m[1]))];
 const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole('button', { name }));
 const picks = (root: FakeFolder) => Object.assign(window, { showDirectoryPicker: async () => root.handle });
 const mine = { 'My files/a.txt': 'content of a.txt', 'My files/Trip/b.txt': 'content of b.txt' };
@@ -121,11 +124,87 @@ describe('Download all my files', () => {
     await click('Continue');
     await click('Start download');
     await screen.findByRole('button', { name: /^Save .* 1\.zip$/ });
-    await click('Stop');
+    await click('Stop without saving it');
     expect(await screen.findByText(/0 of 3 files saved\. You stopped it\./)).toBeTruthy();
     expect(downloads).toEqual([]);
     await click('Go on');
     expect(await screen.findByText(/^3 files, /)).toBeTruthy();
+  });
+
+  it('offers what is ready when the person stops, and what the server refused is there for the next time', async () => {
+    const { vaults } = await drive(), server = fake.fetch;
+    await click('Continue');
+    await screen.findByText(/^3 files, /);
+    let go = () => {};
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes(`/vaults/${vaults[1]}/files/`)) await new Promise<void>(r => { go = r; });
+      return server(input, init);
+    });
+    await click('Start download');
+    expect(await screen.findByText('Team/c.txt')).toBeTruthy();
+    await click('Stop');
+    go();
+    expect(await screen.findByText(/ is ready\. Save it to keep what was downloaded so far\./)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Don’t save it' })).toBeTruthy();
+    await click(/^Save .* 1\.zip$/);
+    expect(await screen.findByText('2 of 3 files saved. You stopped it.')).toBeTruthy();
+    expect(downloads).toHaveLength(1);
+  });
+
+  it('downloads in one tab at a time', async () => {
+    const root = new FakeFolder(); picks(root);
+    await drive();
+    let free = () => {};
+    void navigator.locks.request('kydrive-download:u1', {}, () => new Promise<void>(r => { free = r; }));
+    await click('Continue');
+    expect(await screen.findByText(/^Another tab of this browser is already downloading your files\./)).toBeTruthy();
+    free();
+    await click('Continue');
+    await screen.findByText(/^3 files, /);
+    void navigator.locks.request('kydrive-download:u1', {}, () => new Promise<void>(r => { free = r; }));
+    await click('Choose a folder and download');
+    expect(await screen.findByText(/^Another tab of this browser is already downloading your files\./)).toBeTruthy();
+    expect(root.files()).toEqual({});
+    free();
+    await click('Choose a folder and download');
+    expect(await screen.findByText('3 of 3 files saved.')).toBeTruthy();
+  });
+
+  it('offers a new sign-in when this one ended, while it lists and while it saves', async () => {
+    const root = new FakeFolder(); picks(root);
+    const { vaults } = await drive(), server = fake.fetch;
+    const ended = (path: string) => vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes(path) ? Response.json({ error: 'Invalid device credential' }, { status: 401 }) : server(input, init));
+    ended(`/vaults/${vaults[0]}/records`);
+    await click('Continue');
+    expect(await screen.findByText(/^Your sign-in ended\./)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Sign in again' })).toBeTruthy();
+    vi.stubGlobal('fetch', server);
+    await click('Continue');
+    await screen.findByText(/^3 files, /);
+    expect(screen.queryByRole('button', { name: 'Sign in again' })).toBeNull();
+    ended(`/vaults/${vaults[1]}/`);
+    await click('Choose a folder and download');
+    expect(await screen.findByText(/^2 of 3 files saved\. Your sign-in ended\./)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Go on' })).toBeNull();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/auth/logout' ? new Response('{}', { status: 503 }) : server(input, init));
+    await click('Sign in again');
+    expect(await screen.findByText('Sign out failed. Try again.')).toBeTruthy();
+  });
+
+  it('asks about a colleague\'s new key and a refused device record in the words of the files view', async () => {
+    await drive();
+    const pins = JSON.parse(localStorage.getItem('kydrive-vault-pins:u1')!) as { keys: Record<string, string> };
+    localStorage.setItem('kydrive-vault-pins:u1', JSON.stringify({ ...pins, keys: { ...pins.keys, u1: 'another' } }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Team' }));
+    await click('Continue');
+    expect(await screen.findByText('Not included, because an encryption key changed:')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Include it' })).toBeNull();
+    fake.outcomes.push({ code: 'seen_refused' });
+    await click('Trust the new key');
+    expect(await screen.findByText('Not included, because your device record refuses this browser:')).toBeTruthy();
+    fake.outcomes.push({ code: 'seen_refused' });
+    await click('Check this browser again');
+    expect(await screen.findByText(/^2 files, /)).toBeTruthy();
   });
 
   it('says before the start which files a phone can\'t save', async () => {
@@ -148,7 +227,7 @@ describe('Download all my files', () => {
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const m = String(input).match(/\/files\/([^/]+)\/versions\//);
       if (m && !first) first = m[1];
-      return m && m[1] === first ? Response.json({ error: 'Vault unavailable' }, { status: 503 }) : server(input, init);
+      return m && m[1] === first ? Response.json({ error: 'Vault unavailable', code: 'content_missing' }, { status: 503 }) : server(input, init);
     });
     await click('Choose a folder and download');
     expect(await screen.findByText('2 of 3 files saved.')).toBeTruthy();
@@ -202,6 +281,21 @@ describe('Download all my files', () => {
     await click(/^Save .* continued 1\.zip$/);
     expect(await screen.findByText('3 of 3 files saved.')).toBeTruthy();
     expect(downloads[1].blob.size).toBeLessThan(downloads[0].blob.size / 2);
+    // Going on, a workspace nothing was saved of before brings its folders, the empty ones too.
+    expect(dirs(await text(downloads[1].blob))).toEqual(['Team/']);
+  });
+
+  it('keeps the record of what was saved while files are missing', async () => {
+    const kept = new Map<string, unknown>();
+    vi.spyOn(VaultSession.prototype, 'sealNote').mockImplementation(n => n); vi.spyOn(VaultSession.prototype, 'openNote').mockImplementation(n => n);
+    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); }, forget: async () => {}, allow: async () => {} });
+    const { vaults } = await drive(), server = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes(`/vaults/${vaults[1]}/files/`) ? Response.json({ error: 'Vault unavailable', code: 'content_missing' }, { status: 503 }) : server(input, init));
+    await click('Continue');
+    await click('Start download');
+    await click(/^Save .* 1\.zip$/);
+    expect(await screen.findByText('2 of 3 files saved.')).toBeTruthy();
+    expect(Object.keys(JSON.parse(String(kept.get('export-zip'))) as object)).toHaveLength(2);
   });
 
   it('asks about a workspace restored without some changes, and includes it past that restart alone', async () => {

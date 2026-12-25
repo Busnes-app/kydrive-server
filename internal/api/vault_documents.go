@@ -7,13 +7,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
@@ -71,6 +75,12 @@ func (s *Server) readVaultVersion(w http.ResponseWriter, r *http.Request, user s
 		return
 	}
 	src, manifest, err := s.store.Drive().ReadVaultVersion(r.Context(), s.blobRoot(), user, id, file, number)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Waiting brings no lost content back, unlike storage that is away (web/src/vault/export.ts).
+		log.Printf("vault version: content missing: %s", qmark.LogText(err))
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Vault unavailable", "code": "content_missing"})
+		return
+	}
 	if err != nil {
 		s.vaultError(w, err)
 		return

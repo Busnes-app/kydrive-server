@@ -955,7 +955,7 @@ describe('hosted EncryptedDrive', () => {
   it.each([['leaves out', 200, ['new.txt']], ['still lists, without an answer,', 503, ['old.txt', 'new.txt']]] as const)('%s what the server deleted at the trash age', async (_what, status, left) => {
     const file = (file: string, name: string) => ['create', 'trash'].map(action => ({ file, kind: 'file', parent: '', name, action }));
     let asked = 0;
-    await openDrive([...file('f1', 'old.txt'), ...file('f2', 'new.txt')], url => url.endsWith('/purged') ? (asked++, Response.json({ items: ['f1'] }, { status })) : null);
+    await openDrive([...file('f1', 'old.txt'), ...file('f2', 'new.txt')], url => url.includes('/purged?after=') ? (asked++, Response.json({ items: ['f1'] }, { status })) : null);
     fireEvent.click(await screen.findByRole('button', { name: 'Trash' }));
     await waitFor(() => expect([asked, ['old.txt', 'new.txt'].filter(name => screen.queryByText(name))]).toEqual([1, left]));
     expect(title()).toBe('Trash');
@@ -963,7 +963,7 @@ describe('hosted EncryptedDrive', () => {
 
   it('drops everything when the trash is the first to learn of a wipe', async () => {
     let asked = 0;
-    await openDrive(['create', 'trash'].map(action => ({ file: 'f1', kind: 'file', parent: '', name: 'old.txt', action })), url => url.endsWith('/purged') ? (asked++, wiped()) : null);
+    await openDrive(['create', 'trash'].map(action => ({ file: 'f1', kind: 'file', parent: '', name: 'old.txt', action })), url => url.includes('/purged?after=') ? (asked++, wiped()) : null);
     const trash = await screen.findByRole('button', { name: 'Trash' });
     seedState();
     fireEvent.click(trash);

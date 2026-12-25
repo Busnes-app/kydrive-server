@@ -252,6 +252,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // again is somebody a manager lets in once more after a restore (reconcile).
   const open = useCallback(async (s: VaultSession, again?: Entitled) => {
     const { workspace: id, vault } = shown.current;
+    purged.current = new Set();
     if (!vault) {
       setPhase('opening');
       s.expectKnown(id, '');

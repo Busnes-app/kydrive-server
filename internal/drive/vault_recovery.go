@@ -187,7 +187,7 @@ func (s *Store) VaultRecoveryCopy(ctx context.Context, user string) (VaultRecove
 	var out VaultRecovery
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		out = VaultRecovery{}
-		org, err := vaultPrincipal(ctx, tx, user)
+		org, err := vaultViewer(ctx, tx, user)
 		if err != nil {
 			return err
 		}
@@ -217,7 +217,7 @@ func (s *Store) VaultRecoveryCopy(ctx context.Context, user string) (VaultRecove
 func (s *Store) VaultRecoveryHistory(ctx context.Context, user, target, key string, after int64) (records []vault.RecoveryRecord, more bool, err error) {
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		records = nil
-		org, err := vaultPrincipal(ctx, tx, user)
+		org, err := vaultViewer(ctx, tx, user)
 		if err != nil {
 			return err
 		}

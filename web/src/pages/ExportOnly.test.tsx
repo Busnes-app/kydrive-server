@@ -48,7 +48,7 @@ async function used(): Promise<string> {
   return vault;
 }
 const reload = () => { cleanup(); resetVaultSession(); fake.locked = true; fake.requests.length = 0; fake.runs.length = 0; };
-const page = () => render(<ExportOnly user="u1" onLogout={() => left.push('out')} />);
+const page = (until?: string) => render(<ExportOnly user="u1" until={until} onLogout={() => left.push('out')} />);
 const click = async (name: string | RegExp) => { const b = await screen.findByRole('button', { name }); await waitFor(() => expect((b as HTMLButtonElement).disabled).toBe(false)); fireEvent.click(b); };
 async function download(include = false): Promise<Record<string, string>> {
   const root = new FakeFolder();
@@ -111,6 +111,36 @@ describe('the page of an export-only sign-in', () => {
     fake.badRecoveryCopy = false;
     reload(); page();
     expect(await download()).toEqual({ 'My files/a.txt': 'content of a.txt' });
+  });
+
+  it.each([[404, /^Your account has no encryption key on the server/], [500, /^Drive request failed/]] as const)('links nothing when the server answers %i for the account\'s key', async (status, want) => {
+    await used();
+    const kept = localStorage.getItem(KEY);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('/api/vault-keys') ? new Response('', { status }) : server(input, init));
+    page();
+    expect(await screen.findByText(want)).toBeTruthy();
+    expect(sent()).toEqual([]);
+    expect(localStorage.getItem(KEY)).toBe(kept);
+  });
+
+  it('says that a folder is closed after a restore, before any of its files is asked for', async () => {
+    const vault = await used(), asked: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => { asked.push(String(input)); return String(input).includes(`/vaults/${vault}/feed`) ? Response.json({ error: 'Vault restored from a backup; replay its log' }, { status: 409 }) : server(input, init); });
+    page();
+    await click('Download all my files');
+    await click('Continue');
+    expect(await screen.findByText('My files: This folder is closed after a restore. Write to us; your files are still there.')).toBeTruthy();
+    expect(asked.filter(u => u.includes('/versions/'))).toEqual([]);
+    expect(sent()).toEqual([]);
+  });
+
+  it('shows the day on which everything is deleted, when there is one', async () => {
+    page();
+    await screen.findByText('There are no files to download.');
+    expect(screen.queryByText(/is deleted on/)).toBeNull();
+    cleanup();
+    page('2027-01-20T09:00:00Z');
+    expect(await screen.findByText(/^Everything your organization stored here is deleted on .*2027/)).toBeTruthy();
   });
 
   it('names a wrong clock, and links nothing because of it', async () => {
