@@ -9,7 +9,7 @@ import { documentKinds, extensions } from '../Drive';
 import type { DocumentKind } from '../Drive';
 import { ChevronRight, Download, ExternalLink, FolderOpen, FolderPlus, PenLine, Trash2, Upload, Users } from 'lucide-react';
 import { OtherVault } from '../../vault/OtherVault';
-import { knownVault } from '../../vault/client';
+import { knownVault } from '../../vault/known';
 import { Alert } from '../../components/Alert';
 import { Dialog, useConfirm } from '../../components/Dialog';
 import { Menu } from '../../components/Menu';
@@ -50,7 +50,7 @@ export function SharedView({ openInNewTab, user = '', hosted = false }: { openIn
   const shown = ready ? contents : { folders: [], files: [] };
   const canEdit = at?.role === 'editor' || at?.role === 'manager';
   const refresh = useCallback(() => setLoaded(n => n + 1), []);
-  const uploads = useUploads(refresh, useCallback(async (_: string, parent: string) => children(parent), []));
+  const uploads = useUploads(refresh, user, useCallback(async (_: string, parent: string) => children(parent), []));
 
   const listed = useCallback(async () => setItems(await list('/api/drive/shared-with-me', sharedItem)), []);
   useEffect(() => { void listed().catch(e => setError(e instanceof Error ? e.message : 'Shared items unavailable')); }, [listed]);
