@@ -4,100 +4,10 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
-- **An upload whose page was closed too early is finished the next time.** An upload saves the file
-  and then puts it into its folder. A page that closed in between left the file in no folder, where
-  nobody could find it. The browser now remembers, sealed, where the file belongs, and puts it there
-  when the workspace is opened again in the same browser. If the folder is gone or the person may not
-  write there any more, the page says so and offers another folder or to discard the file. After 30
-  days the server deletes a file that is in no folder, and the page says that too. Signing out
-  forgets the place.
-- **Several people saving in one encrypted workspace no longer get in each other's way.** Each save needs the
-  newest state of the workspace, so of two at the same moment one was refused and had to start again. The page
-  now waits for its turn first; when that takes more than five seconds, it says how many come before it. With an
-  older server, or when the server doesn't answer, it saves as before. Most of an upload is sent
-  before the turn, so a slow connection holds nobody up. Database schema 65.
-- **A save in an encrypted workspace that was refused or interrupted no longer leaves a mark for good.** Every
-  change and every file version now names the place in the workspace's history it was made for, and is worth
-  nothing anywhere else. Before, each refused save was noted for good, up to about 2,000 for a workspace and
-  2,800 for an account, after which it was read-only. Those notes stay valid and no new ones are added. When
-  several people save at once, only the signature is made again, not the encryption and the upload. If a
-  change that was reported as not saved is there after all, the page says so and the workspace stays open.
-  **Stop every old server before this update, and don't go back to an older one after it:** it can't read a
-  workspace in which somebody has saved since. A page that was open during the update asks to be reloaded.
-- **Version history for files in encrypted workspaces.** Replacing a file kept the version before it, which
-  counted as used storage and could be neither seen nor deleted. The file's menu now lists its versions
-  with their size. Everybody who can open the file can download an older one; a manager can delete it
-  for good. Encrypted versions carry no date.
-- **Large uploads no longer fill the server's disk with S3 storage.** A file larger than 64 MiB was
-  written to the local disk in full before it went to the bucket. It now goes there in 64 MiB parts
-  while it is being saved, and what a killed server left behind is removed. Every installation with a
-  bucket needs a lifecycle rule for incomplete multipart uploads, as before (`docs/DEPLOYMENT.md`).
-- **An encrypted file that never got its place is cleaned up.** If a browser is closed between the last
-  two steps of an upload, the file is stored, but no folder shows it, and it counted as used storage
-  for good. It is now deleted after 30 days in which it could have been placed. Files from before this
-  release stay. Database schema 64.
-- **The trash of an encrypted workspace no longer lists files that were deleted at the trash age.** They
-  stayed in the list and could be neither restored nor deleted.
-- **Erasing a person finishes while their organization is suspended or KyDrive is turned off for it.** It
-  waited until KyDrive was on again. It still waits while the organization's deletion is scheduled.
-- **The witness routes ask which encrypted workspace a log belongs to** and pass on only its own logs. A page
-  that was open during the update asks to be reloaded.
-- **On PostgreSQL a request ends a database statement that takes longer than one minute** and answers `503`, so
-  a stuck one gives its connection back. Personal exports, backups, background jobs, erasures, migrations and
-  commands have no such limit.
-- **A server that is shutting down waits for a public link's upload to be saved,** as for other uploads.
-- **Download all my files.** The files view has a button that saves the newest version of every
-  file, with its real name and folders, from every encrypted workspace that is ticked. Chrome and
-  Edge on a computer save straight into a chosen folder; other browsers make zip files of about
-  1 GiB, saved one at a time. A file that is too large for the browser (3.5 GiB without a folder,
-  500 MiB on a phone) is named before the download starts. Each file is checked before it counts
-  as saved; damaged or missing ones, and names that had to change for Windows, macOS or a zip,
-  are in a list at the end that can be saved. A stopped download goes on where it was, and one
-  that meets a limit of requests or an outage waits and goes on. The files are saved without
-  encryption, and with the date of the download: encrypted files carry no other.
-- **People can download their encrypted files after their organization stops.** On the shared
-  service, a sign-in while a deletion is scheduled opened a zip file of My files; encrypted files
-  could not be taken out. It now opens a page with **Download all my files**, which opens the
-  encrypted workspaces the person may open and saves their files as above; a My files that is not
-  encrypted keeps its zip file. The same page opens for a suspended organization while KyIdentity's
-  list says its people may export (`export` in `/api/suite/orgs`; 30 days after a plan ends or is
-  refunded, and while a payment is late). Nothing can be changed there: the browser is linked for
-  reading only, and only until the sign-in ends, after one hour. The page still checks the files
-  against the person's other devices. Database schema 63; needs KyIdentity's export sign-in for
-  suspended organizations.
-- **Download all my files asks about a workspace it can't vouch for.** One this browser has
-  nothing to compare with, or one restored without some changes, was left out with a note to open it
-  first; the dialog now asks, and includes it after a yes.
 - **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
   that it is empty and what to do if you expected files, and opens with **Start**. Every other first
   opening still asks, in plainer words.
 - **A page refuses another encrypted workspace** in place of the one it has just created.
-- **A browser remembers which encrypted folder belongs to a workspace** once it has shown its files. If the
-  server later shows another one, none, or a workspace that isn't encrypted, the page opens and creates nothing and
-  says so. The same holds for items of such a workspace in **Shared with me**, and it is no longer offered for
-  copying or moving a readable file. A manager can go on with another or a new one after typing the
-  workspace's name, for example when a restore lost the folder; not when the workspace is shown as not
-  encrypted.
-- **A two-step reset in KyIdentity, or a changed or reset local KyDrive password, only asks the person to sign in
-  again.** Their guest and public links and
-  the links' contents stay; before, all were revoked. Linked computers and phones get the plain refusal of an
-  expired link, keep their files and are linked again. Sessions, waiting link codes and service tokens end as
-  before. The same goes for an account that KyIdentity marks `sign_in_again` after its own restore: its links
-  serve nothing until it is active again. Disabling or deleting an account still ends all of them.
-- **`GET /api/drive/files/{id}` also answers `digest` and `modified`,** as the lists do, so an app can check a
-  file that was shared by itself.
-- **On a hosted (multi-tenant) KyDrive, being in a group gives no access.** Such a server doesn't follow
-  KyIdentity's groups, so it no longer counts memberships an older version left. Self-hosted servers don't
-  change.
-- **Deleting many files for good is much faster on PostgreSQL,** and holds nobody else up: a folder from
-  the trash, a deleted workspace, an encrypted folder, trashing and restoring a folder, and what a deleted
-  account or organization leaves. The number of questions to the database no longer grows with the files.
-- **Saving an encrypted file no longer fails for a moment while the organization's storage is being counted.**
-  The server waits for the answer, up to 11 seconds, as it already did for other files.
-- **A deleted account's files are handed on and deleted in steps.** Each shared item goes to its new
-  owner whole, in a step of its own, and an interrupted run is continued by the next. The activity log gets
-  a line for each item and for each 1,000 deleted files. If the new owner shares or moves the folder with
-  the first items meanwhile, the next ones go into a new folder that only they see.
 - **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
   a fraction of a second behind the witness's was refused, and the page said that the workspace did not
   verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
@@ -110,15 +20,15 @@ Interface and behaviour changes, newest first.
   the name of a later file of the same upload, which then failed. An upload also ends, and says so,
   when its workspace is left. Hosted accounts are no longer shown a recovery key to save after they
   entered an old passphrase: their account key holds it.
-- **An upload into an encrypted workspace that was interrupted while it was being saved is saved after all.** If the
+- **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
   server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
   the same one again. The workspace then stayed closed with "A change this device cancelled was saved
-  anyway". The page now saves the file again by itself.
+  anyway". The page now encrypts and uploads the file again, once by itself, and never sends a cancelled version.
   It says that the file may already be saved only while that isn't known, and an upload that was given up takes no
   storage any more.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
-  database ended, or a changed or reset local password. It gets
+  database ended; a changed local password ends a link as before. It gets
   the same plain refusal as before, is not listed and takes no place. If the account is then signed out
   everywhere, disabled or deleted, the device hears the same as one that was still linked. **Stop every older
   KyDrive server before the first one of this release starts, and don't go back to an older one:** it
@@ -343,13 +253,6 @@ Interface and behaviour changes, newest first.
   Drive schema 58 adds a table for these answers. During a rolling update, servers of the release
   before keep running and don't see it, but on PostgreSQL that release does not start again on the
   updated database. No configuration change.
-- **A shared folder stays open for its other members after one account is erased.** The others
-  check the folder's signed member history, so KyDrive keeps the erased account's ID and public
-  key while a folder names it, and deletes the key with the last such folder. The encrypted
-  recovery copy still goes at once. The audit entry says `vault_key=kept`. The next manager who
-  opens the folder takes the erased account out before anything else gets a new key. Hosted only; no
-  schema change. Stop every older replica before the first new one starts
-  (`docs/DEPLOYMENT.md`).
 - **`kydrive-server missing-files` finds files whose content is not in storage.** It only reads
   and can run beside the server. [Restore KyDrive](docs/RESTORE.md) says how to bring one back.
 - **The file list of an encrypted workspace shows file sizes.** It showed a dash for every file.

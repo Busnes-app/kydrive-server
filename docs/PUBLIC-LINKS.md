@@ -47,8 +47,9 @@ A link ends when it expires, reaches its download limit, is revoked, or its owne
 an active principal (deactivated, org suspended or disabled). A directory deactivation revokes
 every link the account made, as for guest links. A changed or reset password, in KyIdentity or a
 local one, and a two-step reset revoke none: the person only signs in again. If somebody else may
-have used the account, look through its links and revoke what it didn't make. After a restore of KyIdentity (`sign_in_again`) a link serves nothing until the
-account is active again. The hourly
+have used the account, look through its links and revoke what it didn't make. An upload that was under way
+is finished by the owner, signed in again. After a restore of KyIdentity (`sign_in_again`) a link serves
+nothing until the account is active again. The hourly
 retention pass (`SweepPublicLinks`, from `RunRetention` in `startJobs`) drops uploads that
 expired (24 hours) or were revoked before completing, and releases the blob of links that
 expired, were exhausted or were revoked other than by a strike. A strike-revoked link keeps its
