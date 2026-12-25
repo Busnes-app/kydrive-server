@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -331,6 +333,78 @@ func TestKySignOnWebhookMFAResetRepeats(t *testing.T) {
 	reset(at.Add(time.Minute), "evt-second")
 	if _, err = st.Sessions().GetSession(ctx, "new"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("after another reset: %v", err)
+	}
+}
+
+// With the time of the reset (ky_event_at) a delivery that comes late, or is sent again by hand under
+// another ID, ends what the reset was for and nothing newer. Any other value means the delivery's time.
+func TestKySignOnWebhookMFAResetTime(t *testing.T) {
+	t.Parallel()
+	client, st := webhookClient(t)
+	ctx := t.Context()
+	u, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{Provider: "kysignon", Subject: "sub-t", Username: "hana", Active: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := time.Now().Truncate(time.Second)
+	reset := func(id, eventAt string) {
+		t.Helper()
+		user := scimUser("sub-t", "hana", true, 1)
+		if eventAt != "" {
+			user["ky_event_at"] = json.RawMessage(eventAt)
+		}
+		body, err := json.Marshal(user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := syncauth.Sign([]byte(hmacSecret), sent, "user.mfa_reset", id, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.HandleSyncWebhook(ctx, h, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	login := func(hash string, issued time.Time) error {
+		return st.Sessions().CreateSession(ctx, &store.Session{TokenHash: hash, UserID: u.ID, CreatedAt: issued, ExpiresAt: time.Now().Add(time.Hour)}, "", false)
+	}
+	at := sent.Add(-10 * time.Minute)
+	unix := func(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
+	for _, l := range []struct {
+		hash   string
+		issued time.Time
+	}{{"before", at.Add(-time.Minute)}, {"same second", at}, {"after", at.Add(time.Second)}} {
+		if err := login(l.hash, l.issued); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func(when string, want ...string) {
+		t.Helper()
+		for _, hash := range []string{"before", "same second", "after"} {
+			_, err := st.Sessions().GetSession(ctx, hash)
+			if (err == nil) != slices.Contains(want, hash) {
+				t.Errorf("%s: %s: %v", when, hash, err)
+			}
+		}
+	}
+	reset("late", unix(at))
+	left("a late delivery", "after")
+	reset("by hand", unix(at))
+	left("sent again by hand", "after")
+	if err := login("before again", at); !errors.Is(err, store.ErrSSOSessionEnded) {
+		t.Errorf("a sign-in from the reset's own second: %v", err)
+	}
+	for i, value := range []string{"", "null", `"soon"`, "0", "-5", "1.5", unix(sent.Add(time.Hour))} {
+		hash := "value " + strconv.Itoa(i)
+		// Each of these resets counts from its delivery, so only a sign-in from after it gets in.
+		reset(hash, value)
+		left(value)
+		if err := login(hash, sent.Add(-time.Second)); !errors.Is(err, store.ErrSSOSessionEnded) {
+			t.Errorf("ky_event_at %s: signed in before the delivery: %v", value, err)
+		}
+	}
+	if err := login("new", sent.Add(time.Second)); err != nil {
+		t.Errorf("signed in after all of them: %v", err)
 	}
 }
 

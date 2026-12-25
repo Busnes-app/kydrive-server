@@ -87,9 +87,22 @@ type directoryUser struct {
 	OrgID string `json:"org_id"`
 	// Reason is why Active is false (ky_reason): only ReasonOrgNotActive changes anything.
 	Reason json.RawMessage `json:"ky_reason"`
-	Meta   *struct {
+	// EventAt is when the event happened, in whole Unix seconds of KyIdentity's clock (ky_event_at),
+	// the same at each delivery. An older KyIdentity doesn't send it.
+	EventAt json.RawMessage `json:"ky_event_at"`
+	Meta    *struct {
 		Version string `json:"version"`
 	} `json:"meta"`
+}
+
+// happened is when a two-step reset happened: EventAt, or signed, when this delivery was signed, if
+// there is none that can be read. An event is never later than its delivery.
+func (u *directoryUser) happened(signed time.Time) time.Time {
+	var at int64
+	if json.Unmarshal(u.EventAt, &at) != nil || at <= 0 || at > signed.Unix() {
+		return signed
+	}
+	return time.Unix(at, 0).UTC()
 }
 
 // revisionPattern is the weak ETag carrying KyIdentity's per-account revision. Zero would turn
@@ -209,8 +222,9 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		err = k.store.Users().EraseDirectoryUser(ctx, user.ID, org, revision)
 	case "user.mfa_reset":
 		// The person's second factor may have been lost or taken. Whatever was signed in or
-		// minted with it ends, whatever the revision, also a first login still in flight.
-		err = k.store.Users().RevokeDirectoryCredentials(ctx, user.ID, event.At, event.ID)
+		// minted with it ends, whatever the revision, also a first login still in flight. What was
+		// made since stays, also when the message comes late.
+		err = k.store.Users().RevokeDirectoryCredentials(ctx, user.ID, user.happened(event.At), event.ID)
 	default:
 		return nil // acknowledge events this version does not consume
 	}
