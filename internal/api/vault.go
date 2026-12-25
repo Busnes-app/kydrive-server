@@ -168,7 +168,7 @@ func (s *Server) vaultRequest(handle func(http.ResponseWriter, *http.Request, st
 			return
 		}
 		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)
-		ctx = context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID)
+		ctx = drive.WithVaultDevice(context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID), p.DeviceID)
 		if p.ExportOnly {
 			ctx = drive.WithExport(ctx)
 		}
