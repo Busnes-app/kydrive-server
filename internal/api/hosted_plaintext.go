@@ -3,7 +3,7 @@ package api
 import "net/http"
 
 // errE2EOnly answers every plaintext content route on a hosted (multi-tenant) drive.
-const errE2EOnly = "This service stores only end-to-end encrypted files. Use the KyDrive app."
+const errE2EOnly = "This service stores only end-to-end encrypted files. Use the Krotri Drive app."
 
 // plaintext wraps a route that stores or serves server-readable file bytes: workspace
 // uploads, upload sessions, the blank whiteboard, downloads and guest links. Hosted stores
