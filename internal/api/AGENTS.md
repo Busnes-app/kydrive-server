@@ -207,7 +207,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
 - Vault version bodies are streamed ciphertext. Device signing covers the body digest and the
   member signs the revision manifest. The relay uses a short-lived, MACed bearer scoped to a
   binding, device and role. It checks either a bound room or a signed blob reservation,
-  with the current head and device, before the gateway forwards traffic. The fixed relay
+  with the current head and device, before the gateway forwards traffic. A write to a room is
+  checked where its bytes are reserved (`ReserveVaultHistory`), not before. The fixed relay
   checkpoint route takes one `KyDrive-Checkpoint-Blob` header, reserves quota before reading,
   and requires edit access for publication.
 - `vault_uploads.go`: resumable vault versions up to `KYDRIVE_MAX_FILE_SIZE`, in 64 MiB

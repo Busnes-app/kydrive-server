@@ -140,7 +140,7 @@ func TestWhatARevokedDeviceIsTold(t *testing.T) {
 		}
 	}
 	reset := func(e *ended) {
-		if err := e.st.Users().RevokeDirectoryCredentials(context.Background(), e.user); err != nil {
+		if err := e.mfaReset(); err != nil {
 			e.t.Fatal(err)
 		}
 	}

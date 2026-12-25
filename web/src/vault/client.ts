@@ -191,7 +191,7 @@ export const NOT_SAVED = 'The connection was lost while this file was being save
 // NOT_THERE: the answer said saved, and the checked history does not have it, as when a proxy answers by itself.
 const NOT_THERE = 'The server said this was saved, but the workspace does not have it. Try again.';
 const CHECK_AGAIN = [2_000, 5_000, 15_000];
-// RACES is how often a version is sent before the person is asked, after a random wait of up to RACE_MS
+// RACES is how often a version or a change is sent before the person is asked, after a random wait of up to RACE_MS
 // more each time, so that two devices do not meet again.
 const RACES = 8, RACE_MS = 500;
 // A page waiting for its turn (inLine) asks again after LINE_MS, growing to LINE_MOST, tells the person after
@@ -394,6 +394,9 @@ export class VaultSession {
   // witness has none, as for the epoch after the newest). The device gets it instead of asking
   // again, until it publishes or cancels something (transport).
   private newest = new Map<string, Checkpoint | null>();
+  // forwarded is where the witness's log of a feed epoch stood when this page last gave it receipts: only a
+  // guess that saves a wait (forwardFeed).
+  private forwarded = new Map<string, number>();
   // feedLogs are the logs of the feed last read: every epoch's, and the one after the newest.
   private feedLogs: string[] = [];
   // membersAt is when the last check asked the witness for the members' checkpoint.
@@ -1731,12 +1734,16 @@ export class VaultSession {
   // this browser's floors and the time in the same way.
   private async forwardFeed(epoch: number, log: string, length: number, stop?: AbortSignal): Promise<void> {
     const { vault } = this.need();
+    const receipts = (after: number) => this.api('GET', `/api/vaults/${vault}/feed/receipts?epoch=${epoch}&after=${after}`, undefined, undefined, stop);
+    // Most often the witness stands where it last did: what follows that is asked for at the same time.
+    const last = this.forwarded.get(log) ?? length, early = last < length ? receipts(last) : undefined;
+    early?.catch(() => {}); // counts only if it is used
     let newest: unknown = await this.known(vault, log, stop);
     let after = isCheckpoint(newest) ? newest.head.sequence : 0;
     // Until the receipts run out, however long the feed (a first open after the upgrade forwards
     // all of it); every page must move past the last, so a server cannot keep this looping.
     while (after < length) {
-      const v = await this.api('GET', `/api/vaults/${vault}/feed/receipts?epoch=${epoch}&after=${after}`, undefined, undefined, stop);
+      const v = await (early && after === last ? early : receipts(after));
       if (!record(v) || !Array.isArray(v.receipts) || v.log !== log) throw invalid();
       if (!v.receipts.length) break;
       const next = (v.receipts[v.receipts.length - 1] as Receipt).link?.sequence;
@@ -1746,7 +1753,7 @@ export class VaultSession {
       newest = await response(r);
       after = next;
     }
-    if (isCheckpoint(newest)) this.newest.set(log, newest);
+    if (isCheckpoint(newest)) { this.newest.set(log, newest); this.forwarded.set(log, newest.head.sequence); }
   }
 
   // finishRestore lifts what a restore that lost nothing the witness saw still holds back, once
@@ -1875,7 +1882,7 @@ export class VaultSession {
   // (write); a stale head is re-read and the change signed again. No answer decides that it is saved,
   // and a lost one not that it isn't: the check that ends the write does, by the very statements
   // that were signed. One that is not there can be sent again: each fits only one place. After a
-  // refusal it is sent once more.
+  // refusal it is sent again as a version is (RACES).
   async change(input: TreeChange, expect?: string): Promise<void> {
     const { vault } = this.need(expect);
     return this.saved(() => this.inLine(vault, () => this.changeNow(vault, input)));
@@ -1903,7 +1910,11 @@ export class VaultSession {
           return r;
         }).catch(e => { if (e instanceof Already) return null; throw e; });
         if (!r) return;
-        if (r.status === 409 && attempt < 1) { await this.reopen(vault); continue; }
+        if (r.status === 409 && attempt + 1 < RACES) {
+          if (attempt) await pause(Math.random() * RACE_MS * attempt);
+          await this.reopen(vault);
+          continue;
+        }
         await response(r);
         return;
       }
