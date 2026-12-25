@@ -882,7 +882,7 @@ describe('people folders: the pages', () => {
     expect(await screen.findByText('Access stopped. Key change pending.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Mark Cleo as verified' })).toBeNull();
     expect(await button('Mark Ben as verified')).toBeTruthy();
-    expect(screen.queryByText(/^Removed:|There is a new key/)).toBeNull();
+    expect([screen.queryByText(/^Removed:/), screen.queryByText(/There is a new key/)]).toEqual([null, null]);
     expect(screen.queryByRole('button', { name: /Remove .* from folder/ })).toBeNull();
   });
 
