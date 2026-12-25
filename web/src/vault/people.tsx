@@ -5,7 +5,7 @@ import { Alert } from '../components/Alert';
 import { Dialog, useConfirm } from '../components/Dialog';
 import { HttpError, list, person } from '../pages/drive/client';
 import type { Person, Workspace } from '../pages/drive/client';
-import { DeviceWiped, isGone, otherKey } from './client';
+import { DeviceWiped, isGone, notChosen, otherKey } from './client';
 import type { Candidate, Checked, FolderMember, Invite, PeopleFolder, VaultSession } from './client';
 import { serial } from './serial';
 
@@ -56,7 +56,7 @@ type Found = { person: Person; who: Candidate | null };
 
 // Choose finds colleagues, the first of them without typing, and shows the key of each. onFound hears
 // of every key that was fetched, null for somebody without one.
-function Choose({ session, without, first = [], onFound, action }: { session: VaultSession; without: Set<string>; first?: Invite[]; onFound?: (found: Map<string, Candidate | null>) => void; action: (who: Candidate) => ReactNode }) {
+function Choose({ session, without, first = [], onFound, warn, action }: { session: VaultSession; without: Set<string>; first?: Invite[]; onFound?: (found: Map<string, Candidate | null>) => void; warn?: (who: Candidate) => string | false; action: (who: Candidate) => ReactNode }) {
   const [q, setQ] = useState('');
   const [found, setFound] = useState<Found[] | null>(null);
   const [error, setError] = useState('');
@@ -85,7 +85,7 @@ function Choose({ session, without, first = [], onFound, action }: { session: Va
     {!!shown?.length && <ul className="item-list" aria-label="People you can add">{shown.map(({ person: p, who }) =>
       <Line key={p.id} name={p.name} address={p.address ?? p.username} fingerprint={who?.fingerprint} safety={who?.safety} off={!who || who.other} actions={who && !who.other && action(who)}>
         {!who && <span className="item-meta">{p.name} needs to open Drive once first</span>}
-        {who?.other && <span className="item-meta">{otherKey(p.name)}</span>}
+        {who?.other ? <span className="item-meta">{otherKey(p.name)}</span> : who && warn?.(who) && <Alert>{warn(who)}</Alert>}
       </Line>)}</ul>}
     {(found?.length ?? 0) >= 20 && <p className="hint">Type a name to find more people.</p>}
   </>;
@@ -95,7 +95,7 @@ const Manages = ({ name, on, busy, set }: { name: string; on: boolean; busy: boo
   <label className="check"><input type="checkbox" aria-label={`${name} can also manage people`} disabled={busy} checked={on} onChange={e => set(e.target.checked)} /> Can also manage people</label>;
 
 // NewFolder makes a folder and lets in the people ticked, each for the key shown when it was ticked.
-export function NewFolder({ session, onClose, onMade }: { session: VaultSession; onClose: () => void; onMade: (id: string, joined: string[]) => void }) {
+export function NewFolder({ session, onClose, onMade }: { session: VaultSession; onClose: () => void; onMade: (id: string, joined: string[], missing: string) => void }) {
   const [name, setName] = useState('');
   const [chosen, setChosen] = useState<Map<string, { who: Candidate; manages: boolean }>>(new Map());
   // moved are those whose tick went away, because their key is not the one it was for any more.
@@ -124,7 +124,7 @@ export function NewFolder({ session, onClose, onMade }: { session: VaultSession;
       body: 'If you lose your account, nobody can add people and the folder may become read-only for good. Create anyway?' })) return;
     setError(''); setStep('Creating…');
     const joined: string[] = [];
-    let made = '';
+    let made = '', missing = '';
     try {
       await serial(async () => {
         made = await session.createPeopleFolder(name.trim(), kept.current);
@@ -138,10 +138,11 @@ export function NewFolder({ session, onClose, onMade }: { session: VaultSession;
       });
     } catch (e) {
       if (e instanceof DeviceWiped) return; // the page closes this dialog
-      // The folder is there; its page says who is missing.
+      // The folder is there; its page says who is missing, and why.
       if (!made) { setStep(''); setError(why(e, 'The folder could not be made.')); return; }
+      missing = why(e, 'Not everybody could be added.');
     }
-    onMade(made, joined);
+    onMade(made, joined, missing);
   };
 
   return <><Dialog wide title="New shared folder" description="Everyone in it can open, add and change files. They are encrypted before they leave this browser." onClose={() => { if (!step) onClose(); }} onSubmit={() => void create()}
@@ -211,7 +212,9 @@ export function People({ session, folder, members, checked, user, manager, uncon
   act: Act; onVerify: (p: Checked) => void; onClose: () => void;
 }) {
   const [manages, setManages] = useState<Record<string, boolean>>({});
-  // Somebody chosen with the new folder keeps the role chosen then.
+  // Somebody chosen with the new folder keeps the role chosen then, as long as the key is the same. With
+  // another one a manager says first that this is the person.
+  const otherThanChosen = (who: Candidate) => invited.some(i => i.user === who.user && i.fingerprint !== who.fingerprint);
   const managing = (id: string) => manages[id] ?? invited.find(i => i.user === id)?.role !== 'editor';
   const { busy, error, run, remove, confirmNode } = usePeopleChange(session, act);
   const at = (id: string) => members.find(m => m.user_id === id), me = at(user), changes = manager && !unconfirmed;
@@ -236,7 +239,9 @@ export function People({ session, folder, members, checked, user, manager, uncon
     {manager && unconfirmed && <p>This folder was restored from a backup. Until you have confirmed who is in it, you can only remove people.</p>}
     {changes && <section className="dialog-section" aria-labelledby="add-people-heading">
       <h3 id="add-people-heading">Add people</h3>
-      <Choose session={session} without={new Set([user, ...checked.map(c => c.user)])} first={invited} action={who => <>
+      <Choose session={session} without={new Set([user, ...checked.map(c => c.user)])} first={invited} warn={who => otherThanChosen(who) && notChosen(who.name)} action={who => otherThanChosen(who)
+        ? <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Use the new key of ${who.name}`} onClick={() => void run('Saving…', async () => session.chooseAgain(who))}>I compared them, use this key</button>
+        : <>
         <Manages name={who.name} on={managing(who.user)} busy={!!busy} set={on => setManages(m => ({ ...m, [who.user]: on }))} />
         <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Add ${who.name}`} onClick={() => void run(`Adding ${who.name}…`, () => session.letIn({ user: who.user, name: who.name, fingerprint: who.fingerprint, role: managing(who.user) ? 'manager' : 'editor' }), `${who.name} joined. Compare safety numbers.`)}><UserPlus size={16} aria-hidden="true" />Add</button>
       </>} />

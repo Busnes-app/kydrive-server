@@ -431,7 +431,9 @@ it, all encrypted before anything leaves the browser.
 
 - **Letting somebody in** always takes a manager's click beside that person's name, address and key
   number. The browser signs for exactly the key it showed. It never lets in a person for whom it has seen
-  another key, and it adds or raises nobody by itself, whatever the server lists. Name and address come
+  another key, and it adds or raises nobody by itself, whatever the server lists. Somebody who was chosen
+  with a new folder and couldn't be added is kept with the key they were chosen with; if another one is
+  shown later, a manager confirms it first, and gives the role again. Name and address come
   from the server, so only comparing safety numbers proves who somebody is. Someone who never opened
   Drive has no key yet and must open it once first.
 - **Removing somebody** makes a new key in the same step. They keep what they already had. **Removed** is

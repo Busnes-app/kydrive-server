@@ -241,6 +241,7 @@ export class Unconfirmed extends Error { constructor() { super('This change is s
 const NOT_MANAGER = 'You can no longer manage this folder.';
 // otherKey: a person whose key this browser knows differently is never let in, not even with a click.
 export const otherKey = (name: string) => `This browser has seen another key for ${name}. Someone may be trying to read these files, so ${name} can't be added. Ask them before you go on.`;
+export const notChosen = (name: string) => `This is not the key you chose ${name} with for this folder. Someone may be trying to read these files. Compare safety numbers with ${name} first.`;
 const CHANGING = 'Other people are changing this folder right now. Try again in a moment.';
 export const FOLDER_LIMIT = (max: number) => `You can be in at most ${max} encrypted folders.`;
 const RESTORE_READING = 'This folder was restored from a backup. You can read it; changes wait until somebody who manages it has checked who is in it.';
@@ -1156,7 +1157,8 @@ export class VaultSession {
     const changed = () => new Error(`The key of ${who.name} is not the one you saw. Check the key number and try again.`);
     await this.changePeople(async members => {
       this.sure();
-      const already = members.find(m => m.user === who.user);
+      const already = members.find(m => m.user === who.user), chosen = this.invited().find(i => i.user === who.user);
+      if (!already && chosen && chosen.fingerprint !== who.fingerprint) throw new Error(notChosen(who.name));
       if (already) { if (already.fingerprint !== who.fingerprint) throw changed(); return null; }
       const now = await this.enrolled(who.user);
       if (now?.fp !== who.fingerprint) throw changed();
@@ -1164,6 +1166,12 @@ export class VaultSession {
       return { Action: 'add', Target: { user: who.user, fingerprint: now.fp }, Key: now.key, Role: who.role, Clicked: who.fingerprint };
     }, settled);
     this.invite(this.invited().filter(i => i.user !== who.user));
+  }
+
+  // chooseAgain takes the key shown now for somebody who was chosen for this folder with another one. The
+  // role chosen beside the old key does not come along.
+  chooseAgain(who: Candidate): void {
+    this.invite(this.invited().map(i => i.user === who.user ? { ...i, fingerprint: who.fingerprint, role: 'editor' } : i));
   }
 
   // setFolderRole changes what a member may do; shown is the member with the key the manager saw.
