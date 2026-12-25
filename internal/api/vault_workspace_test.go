@@ -482,14 +482,19 @@ func TestErasedMemberComesOutFirst(t *testing.T) {
 }
 
 // TestDeletedMemberComesOutFirst: the same on a self-hosted server, where a deleted account has no row
-// left. Their removal is taken with no word of gone, so a client that doesn't know the field goes on too.
+// left. Another member's new role waits until they are out; their removal is taken.
 func TestDeletedMemberComesOutFirst(t *testing.T) {
 	t.Parallel()
 	w := newWorkspaceVault(t, "manager", "editor")
 	if w.cfg.Database.Tenancy == "multi" {
 		t.Fatal("not a self-hosted server")
 	}
+	thirdAge := mustAge(t)
+	key := drive.VaultKey{Recipient: thirdAge.Recipient().String(), Signing: mustHybrid(t).Public().Bytes()}
+	w.call(linkSigned(t, w.srv, loginAs(t, w.srv, w.st, "upthird", "user"), api.DeviceOriginForTest(w.srv)), "PUT", "/api/vault-keys", vaultJSON(key), 204)
+	w.group("team-third", "usr_upthird", "editor")
 	w.bind(w.mgrA, w.head.Vault, w.ws, 204)
+	w.try(w.adding("usr_upthird", key.Fingerprint(), vault.Reader, thirdAge), 200)
 	if err := w.st.Users().DeleteUser(t.Context(), "usr_upzed"); err != nil {
 		t.Fatal(err)
 	}
@@ -500,10 +505,16 @@ func TestDeletedMemberComesOutFirst(t *testing.T) {
 	if !slices.Equal(got.Gone, []string{"usr_upzed"}) {
 		t.Fatalf("gone: %v", got.Gone)
 	}
-	rotate, _ := w.reroling("usr_upzed", vault.Editor, map[string]*age.HybridIdentity{"usr_upmgr": w.mgrAge, "usr_upzed": w.edAge})
-	rotate.Change, rotate.Target = "rotate", ""
-	w.try(rotate, 409)
-	w.remove()
+	ids := map[string]*age.HybridIdentity{"usr_upmgr": w.mgrAge, "usr_upzed": w.edAge, "usr_upthird": thirdAge}
+	r, _ := w.reroling("usr_upthird", vault.Editor, ids)
+	w.try(r, 409)
+	r, next := w.reroling("usr_upzed", vault.Editor, ids)
+	r.Change = "remove"
+	r.State.Members = slices.DeleteFunc(r.State.Members, func(m vault.Member) bool { return m.User == "usr_upzed" })
+	w.try(r, 200)
+	w.gen = next
+	r, _ = w.reroling("usr_upthird", vault.Editor, ids)
+	w.try(r, 200)
 }
 
 // TestBoundWorkspaceRefusesPlaintext: every plaintext way into a bound workspace answers 409
