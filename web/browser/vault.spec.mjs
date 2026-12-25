@@ -630,6 +630,21 @@ for (const way of ['a folder', 'a zip file']) test(`download all files into ${wa
       return [...new Uint8Array(await (await (await at.getFileHandle(parts.at(-1))).getFile()).arrayBuffer())];
     }, path.split('/'));
     expect(Buffer.compare(Buffer.from(saved), content)).toBe(0);
+    // What was saved is remembered under the account's key: the next download knows it, and its name is nowhere in clear text.
+    const record = await tab.evaluate(() => new Promise((resolve, reject) => {
+      const open = indexedDB.open('kydrive-vault-history');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const store = open.result.transaction('history').objectStore('history'), keys = store.getAllKeys(), values = store.getAll();
+        values.onsuccess = () => { open.result.close(); resolve(values.result[keys.result.findIndex(k => String(k).endsWith(':export-folder'))]); };
+      };
+    }));
+    expect(typeof record).toBe('string');
+    expect(Buffer.from(record, 'base64').toString('latin1')).not.toContain(run);
+    await tab.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+    await tab.getByRole('button', { name: 'Download all my files' }).click();
+    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await expect(dialog.getByText(/^This browser saved .* before\. Choose the same folder to go on/)).toBeVisible({ timeout: 20000 });
   } else {
     await dialog.getByRole('button', { name: 'Start download' }).click();
     const give = dialog.getByRole('button', { name: /^Save .* 1\.zip$/ });
@@ -641,7 +656,7 @@ for (const way of ['a folder', 'a zip file']) test(`download all files into ${wa
     expect(zip.includes(Buffer.concat([Buffer.from(path), content]))).toBe(true);
   }
   expect(refused).toBeGreaterThan(2);
-  await tab.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+  await tab.getByRole('dialog').getByRole('button', { name: way === 'a folder' ? 'Cancel' : 'Close' }).click();
   await expect(tab.getByRole('button', { name, exact: true }).or(tab.getByRole('button', { name: folder, exact: true }))).toBeVisible({ timeout: 20000 });
   await context.close();
 });
