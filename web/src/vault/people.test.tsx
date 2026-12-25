@@ -628,13 +628,14 @@ describe('people folders: the pages', () => {
     expect(await button('Choose a second manager')).toBeTruthy();
   });
 
-  it('shows who is missing when somebody could not be added, and adds them later', async () => {
+  it.each(['manager', 'editor'])('shows who is missing when somebody could not be added, and adds them later as what they were chosen for: %s', async role => {
     await page();
     await click('New shared folder');
     const box = within(await screen.findByRole('dialog', { name: 'New shared folder' }));
     fireEvent.change(box.getByLabelText('Folder name'), { target: { value: 'Budget' } });
     fireEvent.click(await box.findByRole('checkbox', { name: 'Add Ben' }));
     fireEvent.click(await box.findByRole('checkbox', { name: 'Add Cleo' }));
+    if (role === 'editor') fireEvent.click(box.getByRole('checkbox', { name: 'Cleo can also manage people' }));
     fake.keys.set('cleo', keyOf('mallory')); // between the click and the signature
     fireEvent.click(box.getByRole('button', { name: 'Create' }));
     expect(await screen.findByText('Not in this folder yet: Cleo.')).toBeTruthy();
@@ -642,8 +643,9 @@ describe('people folders: the pages', () => {
     expect(who(id)).toEqual(['ben:manager', 'u1:manager']);
     fake.keys.set('cleo', keyOf('cleo'));
     await click('Add people');
+    expect((await screen.findByRole('checkbox', { name: 'Cleo can also manage people' }) as HTMLInputElement).checked).toBe(role === 'manager');
     fireEvent.click(await button('Add Cleo'));
-    await waitFor(() => expect(who(id)).toEqual(['ben:manager', 'cleo:manager', 'u1:manager']));
+    await waitFor(() => expect(who(id)).toEqual(['ben:manager', `cleo:${role}`, 'u1:manager']));
     await waitFor(() => expect(screen.queryByText('Not in this folder yet: Cleo.')).toBeNull());
   });
 

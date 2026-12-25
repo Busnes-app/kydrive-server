@@ -211,6 +211,8 @@ export function People({ session, folder, members, checked, user, manager, uncon
   act: Act; onVerify: (p: Checked) => void; onClose: () => void;
 }) {
   const [manages, setManages] = useState<Record<string, boolean>>({});
+  // Somebody chosen with the new folder keeps the role chosen then.
+  const managing = (id: string) => manages[id] ?? invited.find(i => i.user === id)?.role !== 'editor';
   const { busy, error, run, remove, confirmNode } = usePeopleChange(session, act);
   const at = (id: string) => members.find(m => m.user_id === id), me = at(user), changes = manager && !unconfirmed;
   return <><Dialog wide title={`People in ${folder}`} onClose={onClose} footer={<>{busy && <span role="status">{busy}</span>}<button type="button" className="btn-secondary" onClick={onClose}>Done</button></>}>
@@ -235,8 +237,8 @@ export function People({ session, folder, members, checked, user, manager, uncon
     {changes && <section className="dialog-section" aria-labelledby="add-people-heading">
       <h3 id="add-people-heading">Add people</h3>
       <Choose session={session} without={new Set([user, ...checked.map(c => c.user)])} first={invited} action={who => <>
-        <Manages name={who.name} on={manages[who.user] ?? true} busy={!!busy} set={on => setManages(m => ({ ...m, [who.user]: on }))} />
-        <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Add ${who.name}`} onClick={() => void run(`Adding ${who.name}…`, () => session.letIn({ user: who.user, name: who.name, fingerprint: who.fingerprint, role: manages[who.user] ?? true ? 'manager' : 'editor' }), `${who.name} joined. Compare safety numbers.`)}><UserPlus size={16} aria-hidden="true" />Add</button>
+        <Manages name={who.name} on={managing(who.user)} busy={!!busy} set={on => setManages(m => ({ ...m, [who.user]: on }))} />
+        <button type="button" className="btn-secondary btn-sm" disabled={!!busy} aria-label={`Add ${who.name}`} onClick={() => void run(`Adding ${who.name}…`, () => session.letIn({ user: who.user, name: who.name, fingerprint: who.fingerprint, role: managing(who.user) ? 'manager' : 'editor' }), `${who.name} joined. Compare safety numbers.`)}><UserPlus size={16} aria-hidden="true" />Add</button>
       </>} />
     </section>}
   </Dialog>{confirmNode}</>;
