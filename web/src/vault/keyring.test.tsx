@@ -937,6 +937,20 @@ describe('hosted EncryptedDrive', () => {
     expect(screen.getAllByText('report.pdf').length).toBeGreaterThan(0);
   });
 
+  it('says that the check did not finish, not that files are older, when versions are asked for after a lost connection', async () => {
+    let lost = false;
+    await openDrive([{ file: 'f1', kind: 'file', parent: '', name: 'report.pdf' }], url => { if (lost && url.includes('/vault-witness/feed-')) throw new TypeError('Failed to fetch'); return null; });
+    await screen.findByText('report.pdf');
+    lost = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText('Failed to fetch');
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for report.pdf' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Version history' }));
+    expect(await screen.findByText(/its last check did not finish/)).toBeTruthy();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText('report.pdf')).toBeTruthy();
+  });
+
   // Without an answer the trash lists too much, never too little.
   it.each([['leaves out', 200, ['new.txt']], ['still lists, without an answer,', 503, ['old.txt', 'new.txt']]] as const)('%s what the server deleted at the trash age', async (_what, status, left) => {
     const file = (file: string, name: string) => ['create', 'trash'].map(action => ({ file, kind: 'file', parent: '', name, action }));
@@ -945,6 +959,18 @@ describe('hosted EncryptedDrive', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Trash' }));
     await waitFor(() => expect([asked, ['old.txt', 'new.txt'].filter(name => screen.queryByText(name))]).toEqual([1, left]));
     expect(title()).toBe('Trash');
+  });
+
+  it('drops everything when the trash is the first to learn of a wipe', async () => {
+    let asked = 0;
+    await openDrive(['create', 'trash'].map(action => ({ file: 'f1', kind: 'file', parent: '', name: 'old.txt', action })), url => url.endsWith('/purged') ? (asked++, wiped()) : null);
+    const trash = await screen.findByRole('button', { name: 'Trash' });
+    seedState();
+    fireEvent.click(trash);
+    expect(await screen.findByText(removed)).toBeTruthy();
+    expect(asked).toBe(1);
+    expect(screen.queryByText('old.txt')).toBeNull();
+    expectWiped();
   });
 
   it('returns from workspace settings to the files view on a wipe during an upload', async () => {

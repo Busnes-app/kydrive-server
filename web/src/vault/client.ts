@@ -1,4 +1,5 @@
 import { HttpError, ORG_PAUSE, orgStopped, record, response } from '../pages/drive/client';
+import { knownVault, placeName } from './known';
 import { ClockWrong, clockError, fromBase64, heardDate, jsonHeader, loadBridge, toBase64 } from './bridge';
 import type { Bridge, Transport } from './bridge';
 import type { Wrap } from './keyring';
@@ -91,16 +92,8 @@ const feedName = (user: string, vault: string) => `kydrive-vault-feed:${user}:${
 // 'first' is set before a check of a vault with no floor (so a crash after the device's save
 // still asks), 'reduced' once a check reported it; only confirmReduced removes it.
 const reducedName = (user: string, vault: string) => `kydrive-vault-reduced:${user}:${vault}`;
-// placeName holds the vault this browser knows in a workspace, from its first shown check on. The
-// binding is only the server's word, so another vault, or none, is refused there (expectVault).
-// placeWasName keeps one that a manager gave up for another; nothing in the app reads it.
-const placeName = (user: string, workspace: string) => `kydrive-vault-workspace:${user}:${workspace}`;
+// placeWasName keeps a vault that a manager gave up for another (known.ts); nothing in the app reads it.
 const placeWasName = (user: string, workspace: string, at: number | '') => `kydrive-vault-workspace-was:${user}:${workspace}:${at}`;
-// knownVault is that vault, null when this browser knows none there.
-export function knownVault(user: string, workspace: string): string | null {
-  // Without storage no workspace opens encrypted here at all, so none is known.
-  try { return localStorage.getItem(placeName(user, workspace)); } catch { return null; }
-}
 const damaged = () => new Error('This browser\'s saved encryption state is damaged, so nothing it opens can be checked. Do not add files; tell your administrator.');
 const localName = (user: string) => `kydrive-vault-local:${user}`;
 const pendingName = (user: string) => `kydrive-vault-recovery-pending:${user}`;
@@ -122,7 +115,8 @@ const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:$
 const recordLock = (user: string) => `kydrive-vault-seen-lock:${user}`;
 // archiveName holds a sealed key replaced while the server held no key for the account (relinkHosted):
 // kept, never read by the app, in case it was the only copy.
-export const archiveName = (user: string, at: number) => `kydrive-vault-archive:${user}:${at}`;
+const archives = (user: string) => `kydrive-vault-archive:${user}:`;
+export const archiveName = (user: string, at: number) => archives(user) + at;
 // Run is one run of the device: asked collects the requests that may be going when it answers, so
 // check can stop them (stop) and wait for them. early asks for several things before it does.
 type Run = { asked: Promise<unknown>[]; stop: AbortSignal; early: boolean };
@@ -325,13 +319,21 @@ export class FeedRolledBack extends Error { constructor(message: string, readonl
 export const SIGN_IN_AGAIN = 'Your sign-in ended, so this workspace can\'t be checked against your other devices. Sign in again to open it and make changes.';
 export class SignInAgain extends Error { constructor() { super(SIGN_IN_AGAIN); } }
 
+// NO_VAULT stands where a note names its workspace.
+const NO_VAULT = '00000000-0000-4000-8000-000000000000';
+
 // DeviceWiped is a hosted browser the server revoked with a wipe: VaultSession forgot everything it
 // held for the account (wipeLocal) and refuses every request after it on this page.
 // wipedAccounts are the accounts wiped on this page: terminal until the page reloads, whatever
 // session, sign-out or remount comes after, so nothing links or signs for them again.
 const wipedAccounts = new Set<string>();
 
-export class DeviceWiped extends Error { constructor() { super('This browser was removed from your account, so it cannot open encrypted files.'); } }
+export const REMOVED = 'This browser was removed from your account, so it cannot open encrypted files.';
+export class DeviceWiped extends Error { constructor() { super(REMOVED); } }
+// removedDevice is a browser that was removed with a wipe, done or still to be confirmed: it is never
+// linked again.
+export const removedDevice = (e: unknown): boolean => e instanceof DeviceWiped || e instanceof HttpError && e.status === 401
+  && (e.message === 'device_wipe_pending' || e.message === 'device_revoked' && e.wipe !== false);
 
 // PinChanged is a key that differs from the one this browser saw first (trust on first use).
 export class PinChanged extends Error { constructor(message: string, readonly kind: 'vault' | 'key', readonly id: string) { super(message); } }
@@ -490,7 +492,7 @@ export class VaultSession {
     this.lock();
     void this.held.forget(this.user).catch(() => {});
     const exact = [keyName, localName, pendingName, pinName, verifiedName, deviceName, counterName, seenName, generationName].map(name => name(this.user));
-    const prefixes = [headName(this.user, ''), feedName(this.user, ''), reducedName(this.user, ''), placeName(this.user, ''), placeWasName(this.user, '', '').replace(/:$/, ''), archiveName(this.user, 0).replace(/0$/, ''), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
+    const prefixes = [headName(this.user, ''), feedName(this.user, ''), reducedName(this.user, ''), placeName(this.user, ''), placeWasName(this.user, '', '').replace(/:$/, ''), archives(this.user), ...ROLLBACK_PREFIXES.map(p => `${p}${this.user}:`)];
     for (let i = localStorage.length - 1; i >= 0; i--) {
       const k = localStorage.key(i);
       if (k !== null && (exact.includes(k) || prefixes.some(p => k.startsWith(p)))) localStorage.removeItem(k);
@@ -616,7 +618,8 @@ export class VaultSession {
   }
 
   // unlockReading opens the account's key for an export-only sign-in. This browser's link belongs to
-  // an earlier sign-in unless the page was reloaded, so it is linked again when the server refuses it.
+  // an earlier sign-in unless the page was reloaded, so it is linked again when the server refuses it,
+  // but never once it was removed (removedDevice).
   // The key saved here is tried before the server's copy: it may be the only one.
   async unlockReading(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
     if (this.hasKey() && !this.needsPassphrase()) try {
@@ -625,6 +628,7 @@ export class VaultSession {
       return;
     } catch (e) {
       if (e instanceof HttpError && e.status === 404) throw new VaultRefused(NO_KEY);
+      if (removedDevice(e)) throw e instanceof DeviceWiped ? e : new VaultRefused(REMOVED);
       if (e instanceof ClockWrong || e instanceof HttpError && e.status !== 401 && e.status !== 403) throw e;
     }
     this.lock();
@@ -777,6 +781,7 @@ export class VaultSession {
       return this.b.call<string>('keepKey', { Passphrase: secret, Sealed: sealed });
     } catch { return null; }
   }
+  private hasArchive(): boolean { return Object.keys(localStorage).some(k => k.startsWith(archives(this.user))); }
   private forgetDevice() { for (const name of [keyName, localName, pendingName]) localStorage.removeItem(name(this.user)); }
   // archiveDevice moves the sealed key, its envelope and any pending recovery to a timestamped
   // archive entry that nothing in the app reads, then forgets them. A failed write (storage full)
@@ -926,8 +931,9 @@ export class VaultSession {
   // keepPlace keeps the open vault as its workspace's. Another tab may have kept one since the
   // opening began, so it looks again. One given up goes to an entry of its own first.
   private keepPlace(vault: string) {
-    // Another tab was told to forget everything: this one keeps nothing anew and shows no files.
-    if (!this.hasKey()) { this.lock(); throw new DeviceWiped(); }
+    // Another tab was told to forget everything: this page does too, for good. With an archived key it
+    // is another tab replacing the key (relinkHosted), and what that one keeps must stay.
+    if (!this.hasKey()) { if (this.hasArchive()) this.lock(); else this.wipeLocal(); throw new DeviceWiped(); }
     if (this.place?.vault !== vault) return;
     const { workspace } = this.place;
     this.expectKnown(workspace, vault);
@@ -1795,7 +1801,12 @@ export class VaultSession {
   }
 
   // versions lists a file's versions that are still kept, newest first, as the signed history has them.
-  versions(file: string): Version[] { return this.b.call<Version[]>('treeVersions', { File: file }); }
+  versions(file: string): Version[] {
+    if (!this.checked) throw new Error(UNCHECKED);
+    const v = this.b.call<unknown>('treeVersions', { File: file });
+    if (!Array.isArray(v) || !v.every(x => record(x) && typeof x.number === 'number' && typeof x.size === 'number')) throw invalid();
+    return v as Version[];
+  }
 
   // change signs a tree statement on the verified head and posts it as a write with its intent
   // (write); a stale head is re-read. No answer decides that it is saved, and a lost one not that it
@@ -2041,9 +2052,18 @@ export class VaultSession {
   }
   // kept is where this browser keeps what it saw of its vaults and saved of their files.
   get kept(): Histories { return this.held; }
+  // sealNote and openNote keep something of the account's that belongs to no one workspace (export.ts)
+  // in this browser: only the account's key opens it, and only here.
+  sealNote(note: string): string { return this.b.call<string>('localSeal', { Vault: NO_VAULT, Device: this.deviceId(), Note: note }); }
+  openNote(sealed: string): string { return this.b.call<string>('localOpen', { Vault: NO_VAULT, Device: this.deviceId(), Sealed: sealed }); }
 }
 
 let shared: { user: string; session: Promise<VaultSession> } | undefined;
+
+// bindings are the new vaults this page is making, or made and has not seen the server show yet, by
+// account and workspace (bindingKey): one is made at most once, however often the page asks.
+export const bindings = new Map<string, Promise<string>>();
+export const bindingKey = (user: string, workspace: string) => `${user}/${workspace}`;
 
 // vaultSession is this page's one session: the WebAssembly holds one unlocked account.
 export function vaultSession(user: string, config: VaultConfig, load: () => Promise<Bridge> = loadBridge): Promise<VaultSession> {
@@ -2054,13 +2074,14 @@ export function vaultSession(user: string, config: VaultConfig, load: () => Prom
 }
 
 // resetVaultSession is a page reload for tests: it also forgets which accounts were wiped.
-export function resetVaultSession() { shared = undefined; wipedAccounts.clear(); }
+export function resetVaultSession() { shared = undefined; wipedAccounts.clear(); bindings.clear(); }
 
 // lockVaultSession locks this page's session at sign-out: the WebAssembly forgets the account,
 // device key and identity, so nothing signs or decrypts until the passphrase unlocks it again.
 export async function lockVaultSession(): Promise<void> {
   const current = shared;
   shared = undefined;
+  bindings.clear();
   if (current) await current.session.then(s => s.lock(), () => {});
   await forgetAll();
 }

@@ -56,6 +56,9 @@ and the WebAssembly adapter.
   mistake above all. `TestStoredRulesVersion` fails when their sources change and it does not: those of
   this package it names, `internal/vault` without the witness's, and what checking a signature and a
   digest takes from modules and Go, as built for the browser. So it fails after such an update too.
+- `local.go`: a note a device keeps for itself about a vault, such as where an unfinished upload
+  belongs (`SealLocal`, `OpenLocal`). Under the same key as `stored.go`, bound to the account, device
+  and vault. It proves nothing about the vault: check it against a confirmed tree.
 - `feed.go`: the feed log (rollback spec, "the feed log"). `VerifyFeed` links every entry into
   `vault.FeedLink`'s chain, one witness log per restart epoch, and unconfirms the tree.
   `CheckFeed` confirms it only when the feed holds the caller's `Pin` (or `FirstOpen`) and the
