@@ -615,6 +615,20 @@ describe('vault client', () => {
     expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
   });
 
+  // The browser that changed the members closed before it told the witness, and the server wants what is
+  // signed for the newest list.
+  it.each(['add', 'remove'])('saves a file after a change of the members that the witness has not heard of (%s)', async change => {
+    const { s, vault } = await readyVault(), recs = fake.records.get(vault)!, last = recs[recs.length - 1];
+    recs.push({ vault, sequence: last.sequence + 1, signer: 'u1', change, state: { members: last.state.members } });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const cp = new Headers(init?.headers).get('KyDrive-Vault-Checkpoint');
+      if (init?.method === 'POST' && String(input).endsWith('/complete') && JSON.parse(atob(cp!.replaceAll('-', '+').replaceAll('_', '/'))).head.sequence < recs.length) return Response.json({ error: 'Vault state changed' }, { status: 409 });
+      return fake.fetch(input, init);
+    });
+    await s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {});
+    expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+  });
+
   it('says so when somebody saved another version of the file meanwhile, and does not save over it', async () => {
     const { s, vault } = await readyVault();
     await s.upload(vault, '', new File(['one'], 'a.txt'), 'a.txt', () => {});
