@@ -31,14 +31,26 @@ const ConnectTimeout = 5 * time.Second
 type limitKey struct{}
 
 // WithStatementLimit has PostgreSQL end each statement run under ctx after limit (TimedOut): a request
-// nobody waits for any more must not keep a connection. 0 lifts it again. Without one there is no limit
+// nobody waits for any more must not keep a connection. Setting another limit than the connection's last
+// costs a round trip, so what shares the connections of requests takes theirs. 0 lifts it again. Without one there is no limit
 // of KyDrive's. It never ends a COMMIT, nor the time between two statements.
 func WithStatementLimit(ctx context.Context, limit time.Duration) context.Context {
 	return context.WithValue(ctx, limitKey{}, limit)
 }
 
 // TimedOut reports a statement that WithStatementLimit, or the server's own limit, ended: nothing of it was kept.
-func TimedOut(err error) bool { return strings.Contains(fmt.Sprint(err), "(SQLSTATE 57014)") }
+// PostgreSQL names a statement whose caller went away the same way (ended): that is no fault.
+func TimedOut(err error) bool {
+	return !errors.Is(err, context.Canceled) && strings.Contains(fmt.Sprint(err), "(SQLSTATE 57014)")
+}
+
+// ended adds to a cancelled statement's error that its caller had gone.
+func ended(ctx context.Context, err error) error {
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) && TimedOut(err) {
+		return fmt.Errorf("%w: %w", ctx.Err(), err)
+	}
+	return err
+}
 
 // Open opens dsn, rewriting each query's ? placeholders to $1, $2, ... before pgx sees it.
 func Open(dsn string) (*sql.DB, error) {
@@ -254,13 +266,41 @@ func (c *conn) started() {
 	}
 }
 
-func (c *conn) Prepare(q string) (driver.Stmt, error) { c.started(); return c.Conn.Prepare(Rebind(q)) }
+func (c *conn) Prepare(q string) (driver.Stmt, error) {
+	return c.PrepareContext(context.Background(), q)
+}
 func (c *conn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
 	c.started()
 	if err := c.limited(ctx); err != nil {
 		return nil, err
 	}
-	return c.Conn.PrepareContext(ctx, Rebind(q))
+	st, err := c.Conn.PrepareContext(ctx, Rebind(q))
+	if err != nil {
+		return nil, ended(ctx, err)
+	}
+	return &stmt{st.(*stdlib.Stmt), c}, nil
+}
+
+// stmt is a prepared statement. It outlives the context it was prepared under, so each run sets its own limit.
+type stmt struct {
+	*stdlib.Stmt
+	c *conn
+}
+
+func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if err := s.c.limited(ctx); err != nil {
+		return nil, err
+	}
+	res, err := s.Stmt.ExecContext(ctx, args)
+	return res, ended(ctx, err)
+}
+
+func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if err := s.c.limited(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.Stmt.QueryContext(ctx, args)
+	return rows, ended(ctx, err)
 }
 
 // ExecContext reruns a statement outside a transaction while it fails with a serialization
@@ -270,7 +310,8 @@ func (c *conn) ExecContext(ctx context.Context, q string, args []driver.NamedVal
 	q = Rebind(q)
 	c.started()
 	if c.inTx {
-		return c.Conn.ExecContext(ctx, q, args)
+		res, err := c.Conn.ExecContext(ctx, q, args)
+		return res, ended(ctx, err)
 	}
 	if err := c.limited(ctx); err != nil {
 		return nil, err
@@ -280,14 +321,15 @@ func (c *conn) ExecContext(ctx context.Context, q string, args []driver.NamedVal
 		res, err = c.Conn.ExecContext(ctx, q, args)
 		return err
 	})
-	return res, err
+	return res, ended(ctx, err)
 }
 func (c *conn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	c.started()
 	if err := c.limited(ctx); err != nil {
 		return nil, err
 	}
-	return c.Conn.QueryContext(ctx, Rebind(q), args)
+	rows, err := c.Conn.QueryContext(ctx, Rebind(q), args)
+	return rows, ended(ctx, err)
 }
 
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {

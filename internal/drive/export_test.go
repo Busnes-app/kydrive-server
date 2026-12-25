@@ -611,3 +611,15 @@ const (
 	CheckpointPoolWait = checkpointPoolWait
 	HistoryPoolWait    = historyPoolWait
 )
+
+// SetUnplacedPage makes PurgeUnplaced read its files n at a time, until the test ends.
+func SetUnplacedPage(t interface{ Cleanup(func()) }, n int) {
+	old := unplacedPage
+	unplacedPage = n
+	t.Cleanup(func() { unplacedPage = old })
+}
+
+// PurgeListedUnplaced deletes one file as PurgeUnplaced does once it has listed it.
+func PurgeListedUnplaced(ctx context.Context, s *Store, at time.Time, org, id, file string) ([]string, error) {
+	return s.purgeUnplaced(ctx, at, vault.Document{Org: org, Vault: id, File: file})
+}

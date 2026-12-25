@@ -738,7 +738,8 @@ the versions, editor bindings, checkpoints and open uploads of its files and rel
 quota.
 
 A file's first version may be stored before a `create` places it. If no member places it within 30
-days (days in which the organization was stopped or a restore was being checked don't count), the
+days (counted anew after a restore, and while the organization is stopped, the workspace is in the
+trash or a restore is being checked), the
 server deletes it: nobody can see it, and it counts against the quota. Its ID can't be used again,
 so a late `create` or first version gets 409.
 
@@ -749,8 +750,8 @@ commit order, with the tree head; it is never pruned. `GET /api/vaults/{id}/tree
 pages the placed items with the statements behind them. `pkg/vaultclient` (`Tree`,
 `VerifyFeed`, `CheckSnapshot`, `SignTreeChange`, `OpenName`) verifies both and refuses a
 dropped, reordered, replayed or forged entry. `GET /api/vaults/{id}/deletions` still lists
-trashed and purged items and purged versions with their statements. `GET /api/vaults/{id}/purged`
-names the purged items alone: the trash age adds nothing to the feed, so a client that reads only
+trashed and purged items and purged versions with their statements. `GET /api/vaults/{id}/purged?after={file}`
+names the purged items alone, up to 1,000 a page (`more` says that another follows): the trash age adds nothing to the feed, so a client that reads only
 the feed asks here what is really left in the trash. No vault route carries a
 plaintext digest; every digest is the ciphertext's.
 

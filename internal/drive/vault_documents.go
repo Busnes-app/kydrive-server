@@ -76,7 +76,7 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 // after the last can be asked for, as a device checks that no restart is hidden from it.
 func (s *Store) VaultWitnessLog(ctx context.Context, user, id, log string) error {
 	return s.readTransaction(ctx, func(tx *sql.Tx) error {
-		org, err := vaultPrincipal(ctx, tx, user)
+		org, err := vaultViewer(ctx, tx, user)
 		if err != nil {
 			return err
 		}

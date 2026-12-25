@@ -57,6 +57,28 @@ func (s *Server) driveTrashRetention(w http.ResponseWriter, r *http.Request) {
 // changeRetention is how long change rows are kept; an older cursor gets 410 and re-enumerates.
 const changeRetention = 90 * 24 * time.Hour
 
+// RunSpoolSweep removes what a crash left in this server's own spool, now and then hourly: every server
+// has one, so each runs it, elected or not.
+func (s *Server) RunSpoolSweep(ctx context.Context) {
+	if s.bucket == nil {
+		return
+	}
+	tick := time.NewTicker(time.Hour)
+	defer tick.Stop()
+	for {
+		if n, err := s.bucket.SweepSpool(time.Now().Add(-drive.WriteFence())); err != nil {
+			log.Printf("upload spool sweep: %s", qmark.LogText(err))
+		} else if n > 0 {
+			log.Printf("upload spool sweep: removed %d files", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 // RunRetention applies retention, releases spent public links, sweeps orphaned blobs, expires
 // upload sessions and prunes the change log now and then hourly. Blobs are
 // removed after their metadata commits; a failed removal leaves an unreferenced file, never a
@@ -121,13 +143,6 @@ func (s *Server) RunRetention(ctx context.Context) {
 			// Member erasures wait for this: it hides what an in-flight upload left (drive.WriteFence).
 			if err := s.store.Drive().RecordOrphanSweep(ctx, swept, drive.OrphanGrace()); err != nil && ctx.Err() == nil {
 				log.Printf("orphan sweep record: %s", qmark.LogText(err))
-			}
-		}
-		if s.bucket != nil {
-			if n, err := s.bucket.SweepSpool(time.Now().Add(-drive.WriteFence())); err != nil {
-				log.Printf("upload spool sweep: %s", qmark.LogText(err))
-			} else if n > 0 {
-				log.Printf("upload spool sweep: removed %d files", n)
 			}
 		}
 		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.

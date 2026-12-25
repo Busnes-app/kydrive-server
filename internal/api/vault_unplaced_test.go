@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
@@ -79,5 +80,31 @@ func TestUnplacedFilesAreCleanedUp(t *testing.T) {
 	v.create(vault.FileItem, before, "", "before", 204)
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_unplaced WHERE purged=0`); n != 0 {
 		t.Fatalf("%d marks left", n)
+	}
+}
+
+// The backup may be older than the moment a file was placed, so a restore gives each its days anew,
+// also when the database is restored more than 30 days later.
+func TestUnplacedFilesKeepTheirDaysAfterARestore(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	file := uuid.NewString()
+	v.put(v.mgrA, "usr_upmgr", v.mgrKey, file, 1, v.seal([]byte("lost")))
+	db := testdb.Open(t, v.cfg.Database)
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vault_unplaced SET since=since-31*86400`); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.st.(*store.SQLStore).ResetAfterRestore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Even once every folder was checked at once.
+	if _, err := db.ExecContext(t.Context(), `UPDATE drive_vaults SET restored=0,feed_restored=0`); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []struct{ days, want int }{{29, 0}, {31, 1}} {
+		blobs, err := v.st.Drive().PurgeUnplaced(t.Context(), time.Now().AddDate(0, 0, s.days))
+		if err != nil || len(blobs) != s.want {
+			t.Fatalf("%d days after the restore: %v, %v; want %d", s.days, blobs, err, s.want)
+		}
 	}
 }

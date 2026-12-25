@@ -214,19 +214,11 @@ startup leaves serving cells and directory freshness untouched. Dropping a
 cell at a validated restart immediately blocks its existing principals and exports; a regioned KyPost
 peer resolves only through that org's `home_region`.
 
-Configure this lifecycle rule on the bucket. It aborts the multipart uploads that a killed process
-left, which cost storage and appear in no list of objects. No write of KyDrive lasts longer than three
-hours, so never set less than one day. Setting a lifecycle configuration replaces the whole one: add
-the rule to those the bucket has. A rule with the same part for the whole bucket is enough.
-
-```xml
-<Rule>
-  <ID>abort-incomplete-uploads</ID>
-  <Filter><Prefix></Prefix></Filter>
-  <Status>Enabled</Status>
-  <AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload>
-</Rule>
-```
+The bucket needs an enabled lifecycle rule for the whole bucket that aborts incomplete multipart
+uploads after at most 3 days (`AbortIncompleteMultipartUpload`, `DaysAfterInitiation`). A killed
+process leaves such uploads; they cost storage and appear in no list of objects. No write of KyDrive
+lasts longer than three hours, so never set less than one day. Setting a lifecycle configuration
+replaces the whole one: add the rule to those the bucket has.
 
 A file larger than 64 MiB goes to the bucket in parts while it arrives, so an upload takes at most
 64 MiB in `<KY_DATA_DIR>/object-spool`. Drafts a killed process left there are removed hourly, once

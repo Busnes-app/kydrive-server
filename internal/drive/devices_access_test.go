@@ -23,7 +23,7 @@ var (
 		"PurgeFolder", "PurgeVersion", "RestoreVersion", "SetFolderTrash", "SetFolderTrashSince", "SetTrash", "SharedWithMe",
 		"Shares", "Snapshot", "StartUpload", "UnlinkDevice", "Upload", "Versions", "Workspaces",
 		// Device-only vault routes. Membership writes also verify the vault manager's signature.
-		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "ReplayVault",
+		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault",
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding",
 		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault",

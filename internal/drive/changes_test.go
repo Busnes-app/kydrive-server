@@ -392,6 +392,7 @@ var noChange = map[string]string{
 	"Versions":                   "read",
 	"Workspaces":                 "read",
 	"ExportUntil":                "read",
+	"VaultKeyPrints":             "read",
 	"CheckVaultAccess":           "read",
 	"CommitVaultRecord":          "the separate vault membership log",
 	"ReplayVault":                "the separate vault membership log",

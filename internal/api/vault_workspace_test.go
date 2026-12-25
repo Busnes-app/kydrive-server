@@ -932,6 +932,12 @@ func TestWitnessRelaysServeOnlyTheCallersLogs(t *testing.T) {
 	for _, index := range []int64{0, 7, 4095} {
 		ask(fmt.Sprintf("their own record, log %d", index), v.ed, own("usr_upzed", v.edPrint, index), 200)
 	}
+	// The page checks what came before a new account key against the record under the earlier one.
+	if _, err := testdb.Open(t, v.cfg.Database).ExecContext(t.Context(), `INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,key_fingerprint) VALUES(?,?,1,'{}','earlier')`, v.org, "usr_upzed"); err != nil {
+		t.Fatal(err)
+	}
+	ask("their record under an earlier key", v.ed, own("usr_upzed", "earlier", 3), 200)
+	ask("another person's earlier record", v.mgrA, own("usr_upzed", "earlier", 3), 404)
 	ask("no log of it", v.ed, own("usr_upzed", v.edPrint, 4096), 404)
 	ask("another person's record", v.ed, own("usr_upmgr", v.mgrPrint, 0), 404)
 	ask("no key yet", stranger, own("usr_upother", v.edPrint, 0), 404)
