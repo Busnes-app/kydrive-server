@@ -19,7 +19,7 @@ import (
 
 // A hosted server reaches its database only through PgBouncer in session mode, which keeps a
 // connection open, without the name of who used it, for server_idle_timeout after that one has gone:
-// those of the stopped servers and this command's own. scripts/test-fence-pgbouncer.sh runs this in a
+// those of the stopped servers and this command's own. scripts/test-pgbouncer.sh runs this in a
 // container that has PgBouncer.
 func TestFenceThroughPgBouncer(t *testing.T) {
 	bouncer, err := exec.LookPath("pgbouncer")

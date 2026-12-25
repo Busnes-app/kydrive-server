@@ -215,7 +215,8 @@ and member lists from the time of the backup.
    (`server_idle_timeout`, 60 seconds in the cells' configuration). If they don't leave, it refuses. Then look who
    they are (`SELECT pid, usename, application_name, state FROM pg_stat_activity WHERE datname =
    current_database()`). End a session of monitoring or of a backup with `pg_terminate_backend(<pid>)`,
-   stop a KyDrive server instead, and run the command again.
+   stop a KyDrive server instead, and run the command again. Start it once only: two at the same time can
+   keep each other waiting behind PgBouncer until both refuse, with nothing changed.
 
    It refuses, before it changes anything (the schema included), when somebody else stays connected to
    the database, when the cells are not
