@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
 
@@ -79,7 +79,25 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   expect(recovery.length).toBeGreaterThan(20);
   await expect(page.getByText(/nobody can open your personal files again/)).toBeVisible();
   await page.getByRole('button', { name: 'I saved my recovery key' }).click();
-  // The record holds nothing earlier for the new vault, so the first open asks first.
+  // This page made the workspace, and says so. Nothing is shown until the user chooses Start.
+  const made = page.getByRole('alert', { name: 'Your new encrypted workspace is ready' }), empty = page.getByText('No files here yet');
+  await expect(made.getByText("If you expected files here, don't continue")).toBeVisible({ timeout: 20000 });
+  await expect(empty).toHaveCount(0);
+  await made.getByRole('button', { name: 'Start' }).click();
+  await expect(empty).toBeVisible({ timeout: 20000 });
+  const saved = () => page.evaluate(() => Object.keys(localStorage).filter(k => /^kydrive-vault-(feed|reduced):/.test(k)).map(k => k.split(':')[0]));
+  expect(await saved()).toEqual(['kydrive-vault-feed']);
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
+  await expect(empty).toBeVisible({ timeout: 20000 });
+  expect(await saved()).toEqual(['kydrive-vault-feed']);
+  // A browser and a record that hold nothing of it ask, in other words.
+  seen.length = 0;
+  await page.evaluate(() => { for (const k of Object.keys(localStorage)) if (/^kydrive-vault-(feed|seen|seen-counter|seen-generation):/.test(k)) localStorage.removeItem(k); });
+  await page.reload();
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await page.getByRole('button', { name: 'Unlock' }).click();
   const reduced = page.getByRole('alert', { name: 'Nothing earlier to compare with' });
   await expect(reduced).toBeVisible({ timeout: 20000 });
   // Cancel and a new page do not clear the question: the first open already saved a floor, but
@@ -292,8 +310,10 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   const sent = new Promise(r => { sending = r; });
   let drop;
   const dropped = new Promise(r => { drop = r; });
-  // Never sent: aborted once tab1 is frozen (a request left pending is sent when the page closes).
-  await tab1.route(ITEM, async route => { sending(); await dropped; await route.abort(); });
+  let gone;
+  const aborted = new Promise(r => { gone = r; });
+  // Never sent: aborted once tab1 is frozen, and before it closes (a request left pending is sent then).
+  await tab1.route(ITEM, async route => { sending(); await dropped; await route.abort(); gone(); });
   const cancels = [], items = [];
   for (const [name, tab] of [['tab1', tab1], ['tab2', tab2]]) tab.on('request', r => {
     const path = new URL(r.url()).pathname;
@@ -313,6 +333,7 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   const cdp = await context.newCDPSession(tab1);
   await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
   drop();
+  await aborted;
   await tab1.close();
   await expect(tab2.getByRole('button', { name: two, exact: true })).toBeVisible({ timeout: 20000 });
   expect(cancels).toEqual([`tab2 ${new URL(`http://x/api/vaults/${intent.vault}/intents/${intent.intent_id}/cancel`).pathname}`]);
@@ -321,6 +342,60 @@ test('two tabs write the same vault: the first tab closes mid-write and the seco
   // The cancelled write is kept for the vault's lifetime.
   const cancelled = JSON.parse(await tab2.evaluate(k => localStorage.getItem(k), key1.replace('kydrive-vault-intent:', 'kydrive-vault-cancelled:').replace(/:[0-9a-f]{32}$/, '')));
   expect(cancelled.writes).toContainEqual(expect.objectContaining({ head: intent.head }));
+  await context.close();
+});
+
+test('refuses a workspace whose encrypted folder the server no longer shows, and opens it again once it does', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  // What the server says of the workspace: another vault, none, or files that are not encrypted.
+  let shows = {};
+  const foreign = randomUUID(), asked = [], writes = [];
+  await context.route(/\/api\/drive\/workspaces(\?|$)/, async route => {
+    const answer = await route.fetch(), list = await answer.json();
+    await route.fulfill({ response: answer, json: list.map(w => ({ ...w, ...shows })) });
+  });
+  context.on('request', r => { if (r.url().includes(foreign)) asked.push(`${r.method()} ${r.url()}`); });
+  context.on('request', r => { if (r.method() !== 'GET' && /\/api\/(vaults|drive\/workspaces)\b/.test(r.url())) writes.push(r.url()); });
+  const tab = await context.newPage(), refusal = tab.getByRole('alert', { name: "This isn't the encrypted folder this browser knows" });
+  const open = async (as) => {
+    shows = as;
+    await tab.goto('/');
+    const passphrase = tab.getByLabel('Passphrase', { exact: true });
+    await expect(refusal.or(passphrase)).toBeVisible({ timeout: 20000 });
+    if (await passphrase.isVisible()) { await passphrase.fill(PASSPHRASE); await tab.getByRole('button', { name: 'Unlock' }).click(); }
+  };
+  const known = () => tab.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('kydrive-vault-workspace')).map(([k, v]) => [k.split(':')[0], v]));
+  const files = tab.getByRole('button', { name: 'New', exact: true });
+  await open({});
+  await expect(files).toBeVisible({ timeout: 20000 });
+  const before = await known();
+  expect(before).toEqual([['kydrive-vault-workspace', expect.stringMatching(/^[0-9a-f-]{36}$/)]]);
+
+  await open({ vault: '', items: 3 });
+  await expect(refusal.getByText('shows this workspace as not encrypted')).toBeVisible({ timeout: 20000 });
+  await expect(refusal.getByRole('button')).toHaveText(['Check again']);
+  await expect(tab.locator('input[type=file]')).toHaveCount(0);
+  await open({ vault: foreign, role: 'editor' });
+  await expect(refusal.getByText('shows a different one')).toBeVisible({ timeout: 20000 });
+  await expect(refusal.getByRole('button')).toHaveText(['Check again']);
+  await open({ vault: '', items: 0 });
+  await expect(refusal.getByText('shows none')).toBeVisible({ timeout: 20000 });
+  expect(writes.filter(u => !u.includes(before[0][1]))).toEqual([]); // no new vault
+  expect(asked).toEqual([]); // and nothing read from the other one
+  await refusal.getByRole('button', { name: 'Start a new encrypted folder…' }).click();
+  const dialog = tab.getByRole('dialog'), go = dialog.getByRole('button', { name: 'Start a new encrypted folder' });
+  await expect(go).toBeDisabled();
+  await tab.screenshot({ path: info.outputPath('refused.png') });
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  // The server shows it again: Check again is enough, and the browser still knows it.
+  shows = {};
+  await refusal.getByRole('button', { name: 'Check again' }).click();
+  await expect(files).toBeVisible({ timeout: 20000 });
+  expect(await known()).toEqual(before);
   await context.close();
 });
 
@@ -390,3 +465,111 @@ test('a connection lost while a file is being saved does not save it twice', asy
   await expect(tab.locator('.drive-table button.drive-file-name', { hasText: suffix })).toHaveCount(files.length);
   await context.close();
 });
+
+// The computer's clock against the server's and a real witness's: the whole page, the WebAssembly's
+// time included, reads the shifted Date.
+test('a clock that is off: a little opens and saves, more says so, and nothing is lost or linked again', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
+  test.setTimeout(240000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394', timezoneId: 'Asia/Tokyo' }); // the text names the zone
+  await withRecord(context);
+  await context.addInitScript(() => {
+    const Real = Date, off = () => Number(localStorage.getItem('test-clock') ?? 0);
+    globalThis.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + off()); } static now() { return Real.now() + off(); } };
+  });
+  const tab = await context.newPage();
+  const clock = ms => tab.evaluate(v => localStorage.setItem('test-clock', String(v)), ms);
+  const devices = async () => (await (await context.request.get('/api/devices')).json()).map(d => d.id).sort();
+  const wrong = tab.getByRole('alert', { name: "Check your computer's clock" }), again = tab.getByRole('button', { name: 'Try again' });
+  const unlock = async () => {
+    await tab.goto('/');
+    await tab.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+    await tab.getByRole('button', { name: 'Unlock' }).click();
+  };
+  const choose = name => tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
+  const strict = /did not verify|could not be checked|no longer recognises|Invalid device credential/;
+  await tab.goto('/');
+  const linked = await devices(), suffix = randomBytes(3).toString('hex');
+
+  for (const [ms, name] of [[-2000, '2s-slow'], [-90000, '90s-slow'], [240000, '4m-fast']]) {
+    await clock(ms);
+    await unlock();
+    await expect(tab.getByRole('button', { name: 'Upload files' }).first()).toBeVisible({ timeout: 30000 });
+    await choose(`${name}-${suffix}.bin`);
+    await expect(tab.getByRole('button', { name: `${name}-${suffix}.bin`, exact: true })).toBeVisible({ timeout: 30000 });
+    await expect(tab.getByText('Still saving. Keep this page open until it finishes.')).toHaveCount(0);
+    await expect(wrong).toHaveCount(0);
+  }
+
+  for (const [ms, name] of [[-180000, '3m-slow'], [360000, '6m-fast'], [-360000, '6m-slow']]) {
+    // Wrong before the workspace opens.
+    await clock(ms);
+    await unlock();
+    await expect(wrong).toContainText(/Your computer's clock is wrong\. It shows .+ GMT\+9\. Set the time and the time zone to automatic and try again\. If the time and the time zone shown are right, tell your administrator\./, { timeout: 30000 });
+    await again.click();
+    await expect(wrong).toBeVisible({ timeout: 30000 });
+    expect(await tab.locator('body').innerText()).not.toMatch(strict);
+    await clock(0);
+    await again.click();
+    await expect(tab.getByRole('button', { name: `2s-slow-${suffix}.bin`, exact: true })).toBeVisible({ timeout: 30000 });
+    // And while it is open: the files stay, and so does what is being saved.
+    await clock(ms);
+    await choose(`${name}-${suffix}.bin`);
+    await expect(wrong).toBeVisible({ timeout: 30000 });
+    await expect(tab.getByRole('button', { name: `2s-slow-${suffix}.bin`, exact: true })).toBeVisible();
+    expect(await tab.locator('body').innerText()).not.toMatch(strict);
+    if (name === '3m-slow') await tab.screenshot({ path: info.outputPath('clock.png') });
+    await clock(0);
+    await again.click();
+    await expect(wrong).toHaveCount(0, { timeout: 30000 });
+    await tab.getByRole('button', { name: 'Retry' }).click();
+    await expect(tab.getByRole('button', { name: `${name}-${suffix}.bin`, exact: true })).toBeVisible({ timeout: 30000 });
+  }
+  expect(await devices()).toEqual(linked);
+  await context.close();
+
+  // A browser that has no link yet gets none, however often the page is loaded and tried.
+  const fresh = await browser.newContext({ baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(fresh);
+  await fresh.addInitScript(() => { const Real = Date; globalThis.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + 360000); } static now() { return Real.now() + 360000; } }; });
+  const first = await fresh.newPage();
+  await signIn(first);
+  for (let i = 0; i < 2; i++) {
+    await first.goto('/');
+    await first.getByRole('button', { name: 'Set up encryption' }).click();
+    const confirm = first.getByRole('dialog', { name: "Confirm it's you" }), says = first.getByRole('alert', { name: "Check your computer's clock" });
+    await expect(says.or(confirm)).toBeVisible({ timeout: 30000 });
+    if (await confirm.isVisible()) {
+      await confirm.getByLabel('Password').fill('BrowserUpdated456!');
+      await confirm.getByRole('button', { name: 'Confirm' }).click();
+    }
+    await expect(says).toBeVisible({ timeout: 30000 });
+  }
+  expect((await (await fresh.request.get('/api/devices')).json()).map(d => d.id).sort()).toEqual(linked);
+  await fresh.close();
+});
+
+// The check notes a save that did not happen as cancelled, for good: the same signed version sent once
+// more would close the workspace for its account. The page uploads the file anew instead.
+for (const [what, fail] of [['never arrives', route => route.abort('connectionfailed')], ['is answered 503', route => route.fulfill({ status: 503, json: { error: 'busy' } })]])
+  test(`a save that ${what} is made anew, and the workspace opens after it`, async ({ browser }, info) => {
+    test.skip(info.project.name !== 'light-1280', 'the vault the first test made');
+    test.setTimeout(120000);
+    expect(keyed, 'the vault test above ran').toBeTruthy();
+    const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+    await withRecord(context);
+    const tab = await unlockedTab(context), sent = [];
+    await tab.route('**/api/vault-uploads/*/complete', route => sent.push(route.request().url()) === 1 ? fail(route) : route.fallback());
+    const name = `anew-${randomBytes(3).toString('hex')}.bin`, file = tab.getByRole('button', { name, exact: true });
+    await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) });
+    await expect(file).toBeVisible({ timeout: 40000 });
+    expect(new Set(sent).size).toBe(2); // another session, with the file encrypted anew
+    expect(await tab.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-cancelled:')).length)).toBe(1);
+    await tab.getByRole('button', { name: 'Refresh' }).click();
+    await expect(file).toHaveCount(1);
+    await tab.close();
+    const later = await unlockedTab(context);
+    await expect(later.getByRole('button', { name, exact: true })).toHaveCount(1, { timeout: 20000 });
+    await context.close();
+  });

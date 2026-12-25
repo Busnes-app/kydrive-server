@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -449,7 +450,7 @@ func (s *Store) CompletePublicLink(ctx context.Context, staging objects.Tree, bl
 	if err != nil {
 		return l, admissionLookupErr(lookup, err)
 	}
-	ctx, admitted, err := s.admit(ctx, k.org, id, l.Size)
+	ctx, admitted, _, err := s.admit(ctx, k.org, id, l.Size)
 	if err != nil {
 		return l, err
 	}
@@ -472,6 +473,15 @@ func (s *Store) CompletePublicLink(ctx context.Context, staging objects.Tree, bl
 		return l, err
 	}
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
+		// As when it was created: from here on the link serves. After a sign-in that ended meanwhile
+		// the upload waits for its owner to sign in again.
+		if err := s.liveLogin(ctx, tx); err != nil {
+			return err
+		}
+		var active bool
+		if err := tx.QueryRowContext(ctx, `SELECT `+activePrincipal("?"), user).Scan(&active); err != nil || !active {
+			return cmp.Or(err, ErrDenied)
+		}
 		n, err := rowsAffected(tx.ExecContext(ctx, `UPDATE drive_public_links SET blob=?,completing=0,upload_expires=? WHERE id=? AND owner=? AND org_id=`+userOrg("?")+` AND blob='' AND revoked_at=0 AND released=0`, v.Blob, time.Now().Add(uploadTTL).Unix(), id, user, user))
 		if err != nil || n != 1 {
 			if err == nil {

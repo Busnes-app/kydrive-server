@@ -4,6 +4,28 @@ Interface and behaviour changes, newest first.
 
 ## Unreleased
 
+- **A new encrypted workspace says that it is ready,** instead of "Nothing earlier to compare with". It says
+  that it is empty and what to do if you expected files, and opens with **Start**. Every other first
+  opening still asks, in plainer words.
+- **A page refuses another encrypted workspace** in place of the one it has just created.
+- **An encrypted workspace opens and saves on a computer whose clock is a little slow.** A clock even
+  a fraction of a second behind the witness's was refused, and the page said that the workspace did not
+  verify. Up to 2 minutes slow now works, and nearly 5 minutes fast as before. Outside that the
+  page says what is wrong: "Your computer's clock is wrong. It shows <time and time zone>. Set the
+  time and the time zone to automatic and try again.", with **Try again**. The files on the screen,
+  an upload and what was typed stay, and the browser is not linked again. A signed request more than
+  5 minutes off is now answered with the code `device_clock` (still 401); apps treat it as before,
+  as a pause.
+- **Files uploaded together never take each other's names.** With **Keep both** a numbered file could get
+  the name of a later file of the same upload, which then failed. An upload also ends, and says so,
+  when its workspace is left. Hosted accounts are no longer shown a recovery key to save after they
+  entered an old passphrase: their account key holds it.
+- **An upload into an encrypted workspace that was interrupted while it was being saved is uploaded anew.** If the
+  server never got the request, or answered that it was busy, the page noted the file version as cancelled and then sent
+  the same one again. The workspace then stayed closed with "A change this device cancelled was saved
+  anyway". The page now encrypts and uploads the file again, once by itself, and never sends a cancelled version.
+  It says that the file may already be saved only while that isn't known, and an upload that was given up takes no
+  storage any more.
 - **A computer or phone whose link expired still learns of a later end of access, for a year.** That is
   a link that ran out, or one that a password change in KyIdentity (`sign_in_again`) or a restore of a hosted
   database ended; a changed local password ends a link as before. It gets

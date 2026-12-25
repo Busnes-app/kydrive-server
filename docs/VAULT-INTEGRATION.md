@@ -134,7 +134,10 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   stop it, run the same flags with `-restore` instead of `-listen …`, then serve.
 
 Retain the publisher key separately from the KyDrive database backup. Keep both machines and
-the trusted clients on synchronized clocks.
+the trusted clients on synchronized clocks. A checkpoint counts while it is less than 5 minutes
+old and at most 2 minutes ahead of the clock that checks it, on the server and on every client. A
+computer outside that is told that its clock is wrong. If people with a correct clock are told so,
+check the clocks of the KyDrive server and the witness first.
 
 ### Witness rollback and restore
 
@@ -349,7 +352,8 @@ signed checkpoint at `GET /v1/logs/{log}`. The client reaches that independent o
 directly and verifies its pinned key. The witness receives only opaque links and signatures.
 
 `POST /api/vaults/{id}/check` checks the caller's membership, edit role if requested, and
-the exact head signed by the witness within the last five minutes. KyDrive refuses the old
+the exact head signed by the witness within the last five minutes (dated at most two minutes
+ahead). KyDrive refuses the old
 head as soon as it commits a membership change. A trusted client also verifies the member
 signature chain, the recipient and the independently witnessed head before using a wrap.
 A fresh checkpoint cannot substitute for the member-signature checks.
@@ -662,8 +666,8 @@ chunks of up to 64 MiB to `PUT /api/vault-uploads/{sid}` with
 `POST /api/vault-uploads/{sid}/complete` and a fresh `KyDrive-Vault-Checkpoint` for the
 signed head. The server streams the staged bytes and commits only if their SHA-256 and size
 match the signed revision. The caller must still be an editor, and the head must be current
-under a fresh checkpoint. A mismatch or a quota refusal discards the session. Any other
-refusal keeps it for a retry with a fresh checkpoint. `DELETE /api/vault-uploads/{sid}`
+under a fresh checkpoint. A mismatch, a quota refusal or a cancelled write intent discards the
+session. Any other refusal keeps it for a retry with a fresh checkpoint. `DELETE /api/vault-uploads/{sid}`
 cancels. A session answers only the account and linked device that opened it, and it
 expires after 24 hours.
 

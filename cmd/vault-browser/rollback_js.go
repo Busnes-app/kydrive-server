@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall/js"
@@ -210,6 +211,7 @@ func (b *browser) reference(input json.RawMessage) (*vaulttest.Reference, rollba
 	}
 	d := vaulttest.NewReference(*c, storage)
 	d.Store = true // stored_js.go
+	d.Witnessed = b.vault.Witnessed()
 	return d, in, nil
 }
 
@@ -228,6 +230,13 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	if err != nil {
 		return nil, err
 	}
+	// Whatever the outcome, and also in the Session an open puts in b.vault, the newest date
+	// accepted never goes down.
+	defer func() {
+		if b.generation == generation && b.vault != nil {
+			b.vault.RaiseWitnessed(d.Witnessed)
+		}
+	}()
 	switch action {
 	case "rollbackOpen":
 		if d.Kept, b.kept = b.kept, nil; in.Whole {
@@ -278,6 +287,34 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	return nil, errors.New("Invalid vault browser operation")
 }
 
+// errResent: a cancelled entry is refused in every feed, for good, so one more try needs a new one.
+var errResent = errors.New("This change was cancelled before, so it can't be sent again. Try again with a new one.")
+
+// neverCancelled refuses an entry on this device's cancelled list: sent again and saved, it would
+// close the workspace for the account (ErrFeedCancelledSaved).
+func neverCancelled(storage browserStorage, user, vaultID, record string) error {
+	key := func(kind string) string { return "kydrive-vault-" + kind + ":" + user + ":" + vaultID }
+	recorded := 0
+	count, ok, err := storage.Get(key("cancelled-recorded"))
+	if err == nil && ok {
+		recorded, err = strconv.Atoi(string(count))
+	}
+	list, _, listErr := storage.Get(key("cancelled"))
+	if err := errors.Join(err, listErr); err != nil {
+		return err
+	}
+	cancelled, err := vaultclient.DecodeCancelled(vaultID, list, recorded)
+	if err != nil {
+		return err
+	}
+	for _, w := range cancelled.Writes {
+		if slices.Contains(w.Records, record) {
+			return errResent
+		}
+	}
+	return nil
+}
+
 // intentCreate makes the write intent for one feed entry on the confirmed tree (§4.4 step 2):
 // its ID, the base head B, the entry's record and the head H it produces. The page stores the
 // intent under key before it sends the write with header; nothing is made while any intent
@@ -306,6 +343,9 @@ func (b *browser) intentCreate(input json.RawMessage) (any, error) {
 	prefix := "kydrive-vault-intent:" + b.account.User + ":" + in.Vault + ":"
 	if held, err := storage.Keys(prefix); err != nil || len(held) != 0 {
 		return nil, errors.Join(errors.New("An earlier change is still being checked. Try again shortly."), err)
+	}
+	if err := neverCancelled(storage, b.account.User, in.Vault, e.Record()); err != nil {
+		return nil, err
 	}
 	base, err := b.vault.FeedHead(b.tree)
 	if err != nil {

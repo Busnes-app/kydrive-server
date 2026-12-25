@@ -98,6 +98,7 @@ type Session struct {
 	active    *openVault
 	floor     map[string]vault.Head // per vault, the newest head this Session opened
 	feedFloor map[string]vault.Head // per vault, the newest feed head CheckFeed accepted
+	witnessed int64                 // the newest IssuedMS verifyCheckpoint accepted
 }
 
 func NewSession(user, org string, identity *Identity) (*Session, error) {
@@ -117,9 +118,49 @@ func (b *Session) VerifyHistory(in HistoryInput) (Head, error) {
 	return checked.head, err
 }
 
+// ErrClock: a checkpoint's signature and head are right and only its date does not fit this
+// device's clock (vault.ErrClock). The user sets the clock and tries again.
+var ErrClock = vault.ErrClock
+
+var errCheckpoint = errors.New("The vault witness checkpoint did not verify")
+
+// OldAnswer: cp is over a minute older than the newest checkpoint date this device accepted since
+// it started (newest, 0 for none), so a date refused then is no clock's fault: a newer one passed.
+// It can't tell the newest one itself, handed out again once its 5 minutes are over: with a Date
+// header to match, that is told as the clock. It stays refused, and a server gets as far by not
+// answering. All witnesses of a deployment are taken to agree within that minute.
+func OldAnswer(cp vault.Checkpoint, newest int64) bool {
+	return cp.IssuedMS < newest-time.Minute.Milliseconds()
+}
+
+// Witnessed is the newest checkpoint date this Session accepted or was told of, 0 for none.
+func (b *Session) Witnessed() int64 { return b.witnessed }
+
+// RaiseWitnessed tells the Session of a date the device accepted elsewhere since it started: in an
+// earlier Session, or from the seen-heads witness. Witnessed never goes down.
+func (b *Session) RaiseWitnessed(issuedMS int64) { b.witnessed = max(b.witnessed, issuedMS) }
+
+// verifyCheckpoint is vault.VerifyCheckpoint now, with ErrClock only where the clock can be the
+// reason (OldAnswer). A caller with refusals of its own to make returns ErrClock after them, so
+// that it means that nothing but the date is wrong.
+func (b *Session) verifyCheckpoint(witness *hybridsig.PublicKey, cp vault.Checkpoint, want vault.Head) error {
+	err := vault.VerifyCheckpoint(witness, cp, want, time.Now())
+	if err == nil {
+		b.RaiseWitnessed(cp.IssuedMS)
+		return nil
+	}
+	if errors.Is(err, ErrClock) && !OldAnswer(cp, b.witnessed) {
+		return ErrClock
+	}
+	return errCheckpoint
+}
+
 func (b *Session) RefreshCheckpoint(checkpoint Checkpoint) error {
-	if b.active == nil || vault.VerifyCheckpoint(b.active.witness, checkpoint, b.active.head, time.Now()) != nil {
-		return errors.New("The vault witness checkpoint did not verify")
+	if b.active == nil {
+		return errCheckpoint
+	}
+	if err := b.verifyCheckpoint(b.active.witness, checkpoint, b.active.head); err != nil {
+		return err
 	}
 	b.active.checkpoint = checkpoint
 	return nil

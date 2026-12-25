@@ -118,6 +118,10 @@ func (s *Server) handleVaultBrowserToken(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, http.StatusForbidden, "Vault browser origin required")
 		return
 	}
+	if s.deviceClockOff(r) { // no request of the new device would count
+		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "device_clock"})
+		return
+	}
 	s.handleDeviceToken(w, r.WithContext(drive.WithVaultBrowserDevice(r.Context())))
 }
 
@@ -150,7 +154,7 @@ func (s *Server) vaultDevice(handle func(http.ResponseWriter, *http.Request, str
 		}
 		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)
 		ctx = context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID)
-		handle(w, r.WithContext(ctx), p.UserID)
+		handle(w, r.WithContext(drive.WithVaultDevice(ctx, p.DeviceID)), p.UserID)
 	}
 }
 

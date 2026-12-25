@@ -215,7 +215,8 @@ and member lists from the time of the backup.
    (`server_idle_timeout`, 60 seconds in the cells' configuration). If they don't leave, it refuses. Then look who
    they are (`SELECT pid, usename, application_name, state FROM pg_stat_activity WHERE datname =
    current_database()`). End a session of monitoring or of a backup with `pg_terminate_backend(<pid>)`,
-   stop a KyDrive server instead, and run the command again.
+   stop a KyDrive server instead, and run the command again. Start it once only: two at the same time can
+   keep each other waiting behind PgBouncer until both refuse, with nothing changed.
 
    It refuses, before it changes anything (the schema included), when somebody else stays connected to
    the database, when the cells are not
@@ -349,6 +350,12 @@ whose account and access to the workspace are live now:
 Somebody who was removed from the folder after the backup, but still has access to the workspace, is in
 the restored list too. They get what they could already read at the time of the backup, and nothing
 newer. This ends when the later records are back, or when the folder has been opened and they are removed again.
+
+**A workspace whose encrypted folder isn't in the backup** is refused in every browser that has shown the folder
+before: "This isn't the encrypted folder this browser knows". Find out first whether a later backup has it.
+If it is really lost, a manager starts a new one there by typing the workspace's name. The other members
+then clear this site's data in their browsers and sign in again; on a self-hosted server they need
+their recovery key for that.
 
 ## Finding and bringing back missing file content
 
