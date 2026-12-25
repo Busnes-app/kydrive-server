@@ -110,9 +110,11 @@ type UserStore interface {
 	// EraseDirectoryUser records that KyIdentity erased subject in org (Delete everything),
 	// for good, and disables its account if there is one. Repeating it changes nothing.
 	EraseDirectoryUser(ctx context.Context, subject, org string, revision int64) error
-	// RevokeDirectoryCredentials ends a directory account's sessions and what drive.RequireSignInAgain
-	// ends, and leaves it active. KyIdentity's MFA reset calls it.
-	RevokeDirectoryCredentials(ctx context.Context, id string) error
+	// RevokeDirectoryCredentials ends what subject signed in, linked and made a token for before at,
+	// when KyIdentity signed its MFA reset, and leaves the account active. This server's clock has no
+	// part in it. A first login still in flight is refused too, so it also works without an account.
+	// event is the event's ID: a repeat of one that was carried out ends nothing.
+	RevokeDirectoryCredentials(ctx context.Context, subject string, at time.Time, event string) error
 	ResetAdminPassword(ctx context.Context, userID, newHash string) error
 	RenameLocalAdmin(ctx context.Context, oldName, newName string) error
 	// SetDirectoryRole is the operator's grant; ErrIdentityRoles on a multi-tenant server.

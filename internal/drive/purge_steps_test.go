@@ -1,10 +1,12 @@
 package drive_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -250,6 +252,15 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 		t.Helper()
 		return e.o.str(t, `SELECT parent FROM drive_files WHERE id=?`, id)
 	}
+	// handedOnAlone: the next item is the heir's, in a folder that nobody else has any way into.
+	handedOnAlone := func(e env) {
+		if owner(e, "drive_files", e.second.ID) != "a2" {
+			t.Error("the next item was not handed on")
+		}
+		if n := e.o.count(t, `SELECT (SELECT COUNT(*) FROM drive_shares WHERE resource_id=?1)+(SELECT COUNT(*) FROM drive_links WHERE resource_id=?1)+(SELECT COUNT(*) FROM drive_peer_folders WHERE folder=?1)`, handover(e, e.second.ID)); n != 0 {
+			t.Error("the next item went where others can see it")
+		}
+	}
 	for _, c := range []struct {
 		name  string
 		after func(e env)
@@ -355,6 +366,29 @@ func TestErasureLooksAgainAtEachStep(t *testing.T) {
 				t.Error("its own folder is not the heir's alone")
 			}
 		}},
+		{"the heir shares the folder and deletes it for good", func(e env) {
+			id := handover(e, e.first.ID)
+			_, err := e.o.d.Share(e.o.ctx, "a2", "folder", id, "user", "a0", "reader")
+			noErr(t, "share", err)
+			noErr(t, "trash", e.o.d.SetFolderTrash(e.o.ctx, "a2", id, true))
+			_, err = e.o.d.PurgeFolder(e.o.ctx, "a2", id)
+			noErr(t, "delete for good", err)
+		}, handedOnAlone},
+		{"the heir makes a link to the folder and deletes it for good", func(e env) {
+			id := handover(e, e.first.ID)
+			_, _, err := e.o.d.CreateGuestLink(e.o.ctx, "a2", "folder", id, time.Now().Add(time.Hour).Unix(), "", false, 24*time.Hour)
+			noErr(t, "link", err)
+			noErr(t, "trash", e.o.d.SetFolderTrash(e.o.ctx, "a2", id, true))
+			_, err = e.o.d.PurgeFolder(e.o.ctx, "a2", id)
+			noErr(t, "delete for good", err)
+		}, handedOnAlone},
+		{"the heir gives a connected app the folder and deletes it for good", func(e env) {
+			id := handover(e, e.first.ID)
+			e.o.exec(t, `INSERT INTO drive_peer_folders(owner,folder,org_id) VALUES('a2',?,'org-a')`, id)
+			noErr(t, "trash", e.o.d.SetFolderTrash(e.o.ctx, "a2", id, true))
+			_, err := e.o.d.PurgeFolder(e.o.ctx, "a2", id)
+			noErr(t, "delete for good", err)
+		}, handedOnAlone},
 		{"an item goes and its share stays", func(e env) {
 			e.o.exec(t, `DELETE FROM drive_versions WHERE file_id=?`, e.second.ID)
 			e.o.exec(t, `DELETE FROM drive_files WHERE id=?`, e.second.ID)
@@ -495,6 +529,83 @@ func TestErasureLocksAsASaveDoes(t *testing.T) {
 	noErr(t, "erase", <-done)
 }
 
+// onRead calls before when the first byte is read.
+type onRead struct {
+	io.Reader
+	before func()
+}
+
+func (r *onRead) Read(p []byte) (int, error) {
+	if r.before != nil {
+		r.before()
+		r.before = nil
+	}
+	return r.Reader.Read(p)
+}
+
+// The writes of an encrypted folder take the org's quota lock first too: while they wait for it, they
+// hold no row that an erasure, which has the lock, comes to later.
+func TestEncryptedWritesLockAsAnErasureDoes(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only")
+	}
+	run := func(what, org string, o *orgs, tables []string, write func(lock func()) error) {
+		t.Helper()
+		erase, err := o.db.BeginTx(o.ctx, nil)
+		noErr(t, "begin", err)
+		defer erase.Rollback()
+		done := make(chan error, 1)
+		locked := make(chan struct{})
+		go func() {
+			done <- write(func() {
+				_, err := erase.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('kydrive quota org '||?,0))`, org)
+				noErr(t, "lock", err)
+				close(locked)
+			})
+		}()
+		<-locked
+		for until := time.Now().Add(20 * time.Second); o.count(t, `SELECT COUNT(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND classid=(hashtextextended('kydrive quota org '||?,0)>>32 & 4294967295)::oid`, org) == 0; time.Sleep(20 * time.Millisecond) {
+			select {
+			case err := <-done:
+				t.Fatalf("%s did not wait: %v", what, err)
+			default:
+			}
+			if time.Now().After(until) {
+				t.Fatalf("%s does not come to the lock", what)
+			}
+		}
+		for _, table := range tables {
+			_, err := erase.Exec(`SELECT 1 FROM ` + table + ` FOR UPDATE NOWAIT`)
+			noErr(t, table+" while "+what+" waits", err)
+		}
+		erase.Rollback()
+		noErr(t, what, <-done)
+	}
+	rows := []string{"drive_vaults", "drive_vault_rooms", "drive_vault_editor_blobs", "drive_orgs", "drive_org_usage_buckets"}
+
+	o := poolOrgs(t)
+	room, editorBlob := strings.Repeat("c3", 16), strings.Repeat("a1", 24)
+	g, used := historyFixture(t, o, []string{room}, []string{editorBlob})
+	grant(t, o.db, g.Org, used+100)
+	run("history", g.Org, o, rows, func(lock func()) error {
+		lock()
+		return o.d.ReserveVaultHistory(o.ctx, g, room, 4, time.Now)
+	})
+	run("a checkpoint", g.Org, o, rows, func(lock func()) error {
+		lock()
+		return o.d.WriteVaultCheckpoint(o.ctx, objects.Dir(t.TempDir()), g, editorBlob, 4, strings.NewReader("blob"), time.Now)
+	})
+
+	m := multiTenant(t)
+	org, user := setupMultiOrgForVaults(t, m.ctx, m.d, m.db, 100, 1<<30)
+	vaults, witness := setupTestVaults(t, m.ctx, m.d, org, user, 1)
+	rev, body := signTestVaultRevision(t, vaults[0], org, user, uuid.NewString(), 1, []byte("saved"))
+	run("a save", org, m, rows, func(lock func()) error {
+		return m.d.WriteVaultVersion(m.ctx, objects.Dir(m.root), user, rev, drive.VaultIntent{}, vaults[0].cp, witness, &onRead{bytes.NewReader(body), lock}, time.Now)
+	})
+}
+
 // A purge of an organization deletes at most eraseBatch files at a time, and goes on where it stopped.
 func TestOrgPurgeGoesOnAfterAnyStep(t *testing.T) {
 	t.Parallel()
@@ -626,6 +737,17 @@ func TestPurgeFolderKeepsLiveItems(t *testing.T) {
 	if o.count(t, `SELECT COUNT(*) FROM drive_versions WHERE file_id=?`, inside.ID) != 1 {
 		t.Fatal("the live file lost its version")
 	}
+	// Nor with a live folder in it, though that one is empty.
+	sub, err := o.d.AddFolder(o.ctx, "a1", shared.Workspace, "", "Sub")
+	noErr(t, "folder", err)
+	o.exec(t, `UPDATE drive_files SET trashed=true WHERE id=?`, inside.ID)
+	o.exec(t, `UPDATE drive_folders SET parent=? WHERE id=?`, shared.ID, sub.ID)
+	if _, err := o.d.PurgeFolder(o.ctx, "a1", shared.ID); !errors.Is(err, drive.ErrConflict) {
+		t.Fatalf("purged with a live folder: %v", err)
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_folders WHERE id IN (?,?)`, shared.ID, sub.ID) != 2 {
+		t.Fatal("a folder is gone")
+	}
 }
 
 // A purged encrypted folder takes everything under it along, at any depth, and nothing beside it.
@@ -701,6 +823,77 @@ func TestErasureWaitsForACompletingUpload(t *testing.T) {
 	noErr(t, "erase", err)
 	if o.count(t, `SELECT COUNT(*) FROM users WHERE id='a1'`) != 0 {
 		t.Fatal("not erased")
+	}
+}
+
+// The same for an encrypted upload, wherever its folder is.
+func TestErasureWaitsForACompletingEncryptedUpload(t *testing.T) {
+	t.Parallel()
+	o, shared, _, _, _ := eraseFixture(t)
+	v := plantVault(t, o.db, "org-a", o.teamA.ID, [2]string{"a1", "manager"}, [2]string{"a2", "manager"})
+	o.exec(t, `INSERT INTO drive_vault_uploads(id,org_id,vault_id,file_id,revision,owner,device,manifest,size,expires,completing) VALUES('up','org-a',?,'f',1,'a1','dev','{}',4,4102444800,?)`, v, time.Now().Unix())
+	if _, err := o.d.EraseMembers(o.ctx); !errors.Is(err, drive.ErrConflict) {
+		t.Fatalf("erased meanwhile: %v", err)
+	}
+	if o.count(t, `SELECT COUNT(*) FROM drive_folders WHERE id=? AND workspace=?`, shared.ID, shared.Workspace) != 1 {
+		t.Fatal("the folder was handed on under the upload")
+	}
+	o.exec(t, `UPDATE drive_vault_uploads SET completing=0`)
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT (SELECT COUNT(*) FROM users WHERE id='a1')+(SELECT COUNT(*) FROM drive_vault_uploads)`) != 0 {
+		t.Fatal("not erased")
+	}
+}
+
+// An erasure that has no file to delete still has the org's storage reported: what the person had in
+// an encrypted folder goes too.
+func TestErasureWithoutFilesIsReported(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
+	v := plantVault(t, o.db, "org-a", o.teamA.ID, [2]string{"a1", "manager"})
+	o.exec(t, `INSERT INTO drive_vault_versions(org_id,vault_id,file_id,revision,blob,digest,size,manifest) VALUES('org-a',?,'f',1,'b','d',4,'{}')`, v)
+	o.exec(t, `INSERT INTO drive_erasures(subject,org_id,revision) VALUES('sub-a1','org-a',1)`)
+	o.exec(t, `UPDATE drive_orgs SET report_due=0 WHERE id='org-a'`)
+	if o.count(t, `SELECT COUNT(*) FROM drive_personal_workspaces WHERE owner='a1'`) != 0 {
+		t.Fatal("a1 has My files")
+	}
+	_, err := o.d.EraseMembers(o.ctx)
+	noErr(t, "erase", err)
+	if o.count(t, `SELECT (SELECT COUNT(*) FROM users WHERE id='a1')+(SELECT COUNT(*) FROM drive_vault_versions)`) != 0 {
+		t.Fatal("not erased")
+	}
+	if o.count(t, `SELECT report_due FROM drive_orgs WHERE id='org-a'`) != 1 {
+		t.Fatal("no storage report is due")
+	}
+	o.charged(t, "erased")
+}
+
+// Once the organizations' state is too old to go by, a purge that is under way hides nothing in the
+// object storage and ends.
+func TestOrgPurgeHidesNothingOnAnOldState(t *testing.T) {
+	t.Parallel()
+	o := poolOrgs(t)
+	o.fill(t, o.teamA.ID, "", "x-", 3, false)
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-a'`)
+	var hidden []string
+	o.d.SetObjectStorage(fakeStorage{hide: func(_ context.Context, org string) (bool, error) {
+		hidden = append(hidden, org)
+		return true, nil
+	}}, 0)
+	o.d.SetPauseHook(func(string) { o.polled(t, 48*time.Hour) })
+	_, err := o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge", err)
+	if len(hidden) != 0 || o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-a' AND purged=1`) != 0 {
+		t.Fatalf("hid %v, or purged", hidden)
+	}
+	o.d.SetPauseHook(nil)
+	o.polled(t, 0)
+	_, err = o.d.PurgeOrgs(o.ctx)
+	noErr(t, "purge again", err)
+	if len(hidden) == 0 || o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id='org-a' AND purged=1`) != 1 {
+		t.Fatalf("hid %v, or not purged", hidden)
 	}
 }
 

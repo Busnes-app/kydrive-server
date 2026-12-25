@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"time"
 
@@ -19,8 +18,10 @@ const handoverNames = 20
 // member shared with them, and creates it for the first item: "Handover from a removed account <date>".
 // Its ID comes from the org's key and the two, so the next transaction, or the next run after a crash,
 // finds it, and nobody else can tell whose it is. If the heir has thrown it away, moved it or given
-// anybody else a way into it meanwhile, there is another: the next item is for them alone. A taken name is numbered, and past handoverNames marked with the ID, so no erasure ever
-// waits for a name. It never names the member: they were erased.
+// anybody else a way into it meanwhile, there is another: the next item is for them alone. A share, link
+// or peer row outlives its folder, so an ID that one of them names is not used again either. A taken name
+// is numbered, and past handoverNames marked with the ID, so no erasure ever waits for a name. It never
+// names the member: they were erased.
 func (s *Store) handoverFolder(ctx context.Context, tx *sql.Tx, keys names, subject, workspace string) (string, error) {
 	var id string
 	for n := 0; ; n++ {
@@ -29,15 +30,22 @@ func (s *Store) handoverFolder(ctx context.Context, tx *sql.Tx, keys names, subj
 			return "", err
 		}
 		id = uuid.NewHash(sha256.New(), uuid.Nil, mac, 4).String()
-		var theirs bool
-		err = tx.QueryRowContext(ctx, `SELECT trashed=false AND workspace=?2 AND parent='' AND NOT EXISTS(SELECT 1 FROM drive_shares WHERE resource_id=?1)
-AND NOT EXISTS(SELECT 1 FROM drive_links WHERE resource_id=?1 AND revoked=0)
-AND NOT EXISTS(SELECT 1 FROM drive_peer_folders WHERE folder=?1 AND owner=(SELECT owner FROM drive_personal_workspaces WHERE workspace=?2)) FROM drive_folders WHERE id=?1`, id, workspace).Scan(&theirs)
-		if errors.Is(err, sql.ErrNoRows) {
-			break
+		var open, used, theirs bool // open: somebody else has a way into this ID
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_shares WHERE resource_id=?1)
+OR EXISTS(SELECT 1 FROM drive_links WHERE resource_id=?1 AND revoked=0)
+OR EXISTS(SELECT 1 FROM drive_peer_folders WHERE folder=?1),
+EXISTS(SELECT 1 FROM drive_folders WHERE id=?1),
+EXISTS(SELECT 1 FROM drive_folders WHERE id=?1 AND trashed=false AND workspace=?2 AND parent='')`, id, workspace).Scan(&open, &used, &theirs); err != nil {
+			return "", err
 		}
-		if err != nil || theirs {
-			return id, err
+		if open {
+			continue
+		}
+		if theirs {
+			return id, nil
+		}
+		if !used {
+			break
 		}
 	}
 	base := "Handover from a removed account " + time.Now().UTC().Format(time.DateOnly)

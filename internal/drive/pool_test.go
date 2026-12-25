@@ -928,7 +928,7 @@ func TestEditorWritesWaitForTheStorageReport(t *testing.T) {
 	g, used := historyFixture(t, o, []string{room}, []string{blob})
 	root := objects.Dir(t.TempDir())
 	for what, write := range map[string]func() error{
-		"history": func() error { return o.d.ReserveVaultHistory(o.ctx, g, room, 4) },
+		"history": func() error { return o.d.ReserveVaultHistory(o.ctx, g, room, 4, time.Now) },
 		"checkpoint": func() error {
 			return o.d.WriteVaultCheckpoint(o.ctx, root, g, blob, 4, strings.NewReader("blob"), time.Now)
 		},
@@ -966,7 +966,7 @@ func TestEditorWritesWaitForTheStorageReport(t *testing.T) {
 		limit time.Duration
 		write func() error
 	}{
-		{"history", drive.HistoryPoolWait, func() error { return o.d.ReserveVaultHistory(o.ctx, g, room, 4) }},
+		{"history", drive.HistoryPoolWait, func() error { return o.d.ReserveVaultHistory(o.ctx, g, room, 4, time.Now) }},
 		{"a checkpoint", drive.CheckpointPoolWait, func() error {
 			return o.d.WriteVaultCheckpoint(o.ctx, root, g, other, 4, strings.NewReader("blob"), time.Now)
 		}},

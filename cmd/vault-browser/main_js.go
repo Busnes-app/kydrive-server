@@ -309,6 +309,21 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, vaultclient.ErrFeedRolledBack
 		}
 		return b.treeAction(action, input)
+	case "localSeal":
+		var in struct{ Vault, Device, Note string }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.SealLocal(in.Vault, in.Device, in.Note)
+	case "localOpen":
+		var in struct {
+			Vault, Device string
+			Sealed        []byte
+		}
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.OpenLocal(in.Vault, in.Device, in.Sealed)
 	case "sealBegin":
 		var in vaultclient.RevisionInput
 		if err := json.Unmarshal(input, &in); err != nil {

@@ -7,8 +7,8 @@ import { test, expect } from '@playwright/test';
 test.use({ baseURL: 'http://127.0.0.1:5394' });
 
 const PASSPHRASE = 'browser vault passphrase 42';
-// keyed is the browser state of the test that set up the key and the vault, for the tests after it.
-let keyed;
+// keyed is the browser state of the test that set up the key and the vault, recoveryKey what it saved, for the tests after it.
+let keyed, recoveryKey;
 const NOTICE = "Code not verified: you're trusting Ky's server for this page.";
 
 // withRecord serves the account's seen-heads record as KyDrive's relay would (the test server has
@@ -242,6 +242,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
     const seen = [r.url, ...Object.values(r.headers), r.body.toString('latin1')].join('\n');
     for (const f of forms) expect(seen.includes(f), `${r.method} ${r.url} carries a secret`).toBe(false);
   }
+  recoveryKey = recovery;
   keyed = await page.context().storageState({ indexedDB: true });
 });
 
@@ -316,6 +317,56 @@ test('two tabs write the same vault', async ({ browser }, info) => {
   expect((await tab2.evaluate(() => globalThis.otherTabChanges)).map(c => c.key)).not.toContain(key2[0]);
   expect(await intents(tab2)).toEqual([]);
   await context.close();
+});
+
+// Two browsers share no lock, only the server's line. Without that (an older server) both sign for the
+// same place and one is refused: it signs again, a while later each time.
+for (const line of [true, false]) test(`two browsers save at the same time${line ? '' : ' without a line'}, and every file is there once`, async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(180000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const known = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(known);
+  const other = await browser.newContext({ baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(other);
+  const tab2 = await other.newPage();
+  await signIn(tab2);
+  await tab2.goto('/');
+  await tab2.getByRole('button', { name: 'Set up encryption' }).click();
+  const confirm = tab2.getByRole('dialog', { name: "Confirm it's you" }), key = tab2.getByLabel('Recovery key', { exact: true });
+  await expect(confirm.or(key)).toBeVisible({ timeout: 30000 });
+  if (await confirm.isVisible()) {
+    await confirm.getByLabel('Password').fill('BrowserUpdated456!');
+    await confirm.getByRole('button', { name: 'Confirm' }).click();
+  }
+  await key.fill(recoveryKey);
+  await tab2.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
+  await tab2.getByLabel('Passphrase again').fill(PASSPHRASE);
+  await tab2.getByRole('button', { name: 'Restore key' }).click();
+  const files2 = tab2.getByRole('button', { name: 'New', exact: true }), earlier = tab2.getByRole('alert', { name: 'Nothing earlier to compare with' });
+  await expect(files2.or(earlier)).toBeVisible({ timeout: 30000 });
+  if (await earlier.isVisible()) await earlier.getByRole('button', { name: 'Open' }).click();
+  await expect(files2).toBeVisible({ timeout: 20000 });
+
+  const tab1 = await unlockedTab(known), run = randomBytes(3).toString('hex'), names = [];
+  let refused = 0;
+  for (const context of [known, other]) if (!line) await context.route('**/api/vaults/*/turns/**', route => route.fulfill({ status: 404, json: { error: 'Not found' } }));
+  for (const context of [known, other]) context.on('response', r => { if (r.status() === 409 && r.request().method() === 'POST') refused++; });
+  await Promise.all([tab1, tab2].map(async (tab, who) => {
+    const mine = [1, 2, 3].map(n => `both-${run}-${who}-${n}.bin`), folder = `both-${run}-${who}`;
+    names.push(...mine, folder);
+    await tab.getByLabel('Choose files to upload').setInputFiles(mine.map(name => ({ name, mimeType: 'application/octet-stream', buffer: randomBytes(1000) })));
+    await newFolder(tab, folder);
+    for (const name of [...mine, folder]) await expect(tab.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 90000 });
+  }));
+  console.log(`two browsers${line ? '' : ' without a line'}: ${refused} refused`);
+  if (!line) expect(refused).toBeGreaterThan(0);
+  for (const tab of [tab1, tab2]) {
+    await tab.getByRole('button', { name: 'Refresh' }).click();
+    for (const name of names) await expect(tab.getByRole('button', { name, exact: true })).toHaveCount(1, { timeout: 20000 });
+  }
+  await known.close();
+  await other.close();
 });
 
 test('two tabs write the same vault: the first tab closes mid-write and the second reconciles its intent', async ({ browser }, info) => {
@@ -445,6 +496,35 @@ test('a reload while an upload is still saving asks first', async ({ browser }, 
   tab.on('dialog', d => { asked.push(d.type()); void d.dismiss(); });
   await tab.reload();
   expect(asked).toEqual(['beforeunload']);
+  await context.close();
+});
+
+test('a page closed between saving a file and placing it: the next opening puts it into its folder', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the vault the test above made');
+  test.setTimeout(120000);
+  expect(keyed, 'the vault test above ran').toBeTruthy();
+  const context = await browser.newContext({ storageState: keyed, baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  const tab = await unlockedTab(context);
+  let reached, drop;
+  const placing = new Promise(r => { reached = r; }), dropped = new Promise(r => { drop = r; });
+  await tab.route(ITEM, async route => { reached(); await dropped; await route.abort(); });
+  const name = `closed-${randomBytes(3).toString('hex')}.bin`, content = randomBytes(1000);
+  await tab.getByLabel('Choose files to upload').setInputFiles({ name, mimeType: 'application/octet-stream', buffer: content });
+  await placing;
+  const notes = t => t.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('kydrive-vault-upload:')));
+  const [[, sealed], ...more] = await notes(tab);
+  expect(more).toEqual([]);
+  expect(Buffer.from(sealed, 'base64').toString('latin1')).not.toContain(name);
+  const cdp = await context.newCDPSession(tab); // as in the test of two tabs
+  await cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
+  drop();
+  await tab.close();
+  const next = await unlockedTab(context);
+  await expect(next.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 20000 });
+  expect(await notes(next)).toEqual([]);
+  const [download] = await Promise.all([next.waitForEvent('download'), next.getByRole('button', { name, exact: true }).click()]);
+  expect(Buffer.compare(await readFile(await download.path()), content)).toBe(0);
   await context.close();
 });
 
