@@ -1185,7 +1185,10 @@ func TestVaultUploadBeginsOnlyWhileAccessLasts(t *testing.T) {
 	}
 	for user, end := range map[string]func() error{
 		"usr_upmgr": func() error { _, err := db.Exec(revoke, mgr); return err },
-		"usr_upzed": func() error { _, err := db.Exec(`UPDATE users SET status='inactive' WHERE id=?`, "usr_upzed"); return err },
+		"usr_upzed": func() error {
+			_, err := db.Exec(`UPDATE users SET status='inactive' WHERE id=?`, "usr_upzed")
+			return err
+		},
 	} {
 		tx, err := db.Begin()
 		if err != nil {
