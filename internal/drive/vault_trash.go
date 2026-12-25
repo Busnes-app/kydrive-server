@@ -88,18 +88,24 @@ func (s *Store) VaultDeletions(ctx context.Context, user, id string) (VaultDelet
 	return out, err
 }
 
-// VaultPurged names the vault's purged items. The feed has no entry for one that the trash age
-// purged, so a client that reads only the feed still finds it in the trash.
-func (s *Store) VaultPurged(ctx context.Context, user, id string) (items []string, err error) {
+// PurgedPage bounds one VaultPurged read; the reply says when more follow.
+const PurgedPage = 1000
+
+// VaultPurged names the vault's purged items, a page after the item after. The feed has no entry for
+// one that the trash age purged, so a client that reads only the feed still finds it in the trash.
+func (s *Store) VaultPurged(ctx context.Context, user, id, after string) (items []string, more bool, err error) {
 	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
 		record, _, err := s.vaultContentScope(ctx, tx, user, id)
 		if err != nil {
 			return err
 		}
-		items, err = column(ctx, tx, `SELECT file_id FROM drive_vault_file_states WHERE org_id=? AND vault_id=? AND state='purged' AND kind IS NOT NULL ORDER BY file_id`, record.Org, id)
+		items, err = column(ctx, tx, `SELECT file_id FROM drive_vault_file_states WHERE org_id=? AND vault_id=? AND state='purged' AND kind IS NOT NULL AND file_id>? ORDER BY file_id LIMIT ?`, record.Org, id, after, PurgedPage+1)
 		return err
 	})
-	return append([]string{}, items...), err
+	if more = len(items) > PurgedPage; more {
+		items = items[:PurgedPage]
+	}
+	return append([]string{}, items...), more, err
 }
 
 // ApplyVaultRetention purges vault items trashed longer than their workspace's trash age (its

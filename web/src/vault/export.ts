@@ -1,7 +1,8 @@
 import { HttpError, bytes } from '../pages/drive/client';
-import { AckRequired, REMOVED, removedDevice } from './client';
+import { AckRequired, PinChanged, REMOVED, SeenRefused, SignInAgain, VaultRefused, removedDevice } from './client';
 import { ClockWrong } from './bridge';
 import type { Item, VaultSession } from './client';
+import { histories } from './history';
 
 // "Download all my files": the newest version of every file in the workspaces the user ticks, each
 // workspace in a folder of its own. plan reads the lists, save fetches, checks and stores one file
@@ -13,49 +14,71 @@ export type Place = { workspace: string; vault: string; name: string; accepted?:
 // path is where the file goes, made of safe names; shown is its place in Drive.
 export type Wanted = { vault: string; item: Item; path: string[]; shown: string };
 // ask names a workspace's question that only the person can answer: 'unknown' (nothing earlier to
-// compare with), or the hash of a restart that lost changes.
+// compare with), 'recheck' (the account's record refuses this browser), KEY and a member with their new
+// key, or the hash of a restart that lost changes.
 export type Problem = { path: string; reason: string; vault?: string; ask?: string };
 // places, by vault, answers the same questions when save opens the vault again: a read-only device
-// keeps no answer.
-export type Plan = { files: Wanted[]; folders: string[][]; size: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; places: Record<string, Place> };
-// Report: stopped says why the download ended early ('' when it went through every file).
-export type Report = { saved: number; earlier: number; total: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; stopped: string };
+// keeps no answer. roots names the vault of each workspace's own folder; limit is plan's.
+export type Plan = { roots: Record<string, string>; limit: number; files: Wanted[]; folders: string[][]; size: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; places: Record<string, Place> };
+// Report: stopped says why the download ended early ('' when it went through every file); signIn: a new
+// sign-in goes on.
+export type Report = { signIn?: boolean; saved: number; earlier: number; total: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; stopped: string };
 // Done is what an earlier download saved: the version, and where, by vault and file. It is kept in
 // this browser, so that a stopped download goes on instead of starting over.
 export type Done = Record<string, { latest: number; path: string[] }>;
 type Write = (piece: Uint8Array) => Promise<void>;
 // Sink stores files. file calls read once and keeps what it wrote only when read resolves. saved is
-// called once a file is stored for good, with the path it got. end stores what is left.
-export type Sink = { folder(path: string[]): Promise<void>; file(f: Wanted, read: (write: Write) => Promise<void>, saved: (f: Wanted, path: string[]) => void): Promise<void>; end(): Promise<void> };
+// called once a file is stored for good, with the path it got. end stores what is left, also of a download that
+// stops early (stopped).
+export type Sink = { folder(path: string[]): Promise<void>; file(f: Wanted, read: (write: Write) => Promise<void>, saved: (f: Wanted, path: string[]) => void): Promise<void>; end(stopped?: boolean): Promise<void> };
 
 // What a browser that cannot write into a folder puts together: measured to 4 GB in Firefox and
 // WebKit on a computer. PHONE is a cautious guess, not a measurement.
 export const COMPUTER = { file: 3.5 * 1024 ** 3, zip: 1024 ** 3 };
 export const PHONE = { file: 500 * 1024 ** 2, zip: 250 * 1024 ** 2 };
 
-// Stopped ends the whole download: the user, the disk or the server. Everything else is one file's.
-export class Stopped extends Error {}
+// Stopped ends the whole download: the user, the disk, the server or the sign-in. Everything else is one
+// file's or one workspace's (Closed).
+export class Stopped extends Error { constructor(message = '', readonly why: '' | 'signin' | 'removed' = '') { super(message); } }
+// Closed ends one workspace of it.
+class Closed extends Error {}
+export const KEY = 'key:';
 const DISK = 'The files could not be written. The disk may be full, or this browser may no longer write to the folder.';
 const OFFLINE = 'The server could not be reached for several minutes.';
+const STORAGE = 'The server could not read its storage for several minutes.';
+const UNSENT = 'The server could not send its content.';
+export const SIGNED_OUT = 'Your sign-in ended. While you can still sign in, a new download goes on where this one stopped.';
+
+// folded is a name as systems that ignore upper and lower case compare it.
+const folded = (t: string) => t.normalize('NFC').toLowerCase();
+const tooLarge = (item: Item, limit: number) => `It is ${bytes(item.size ?? 0)}, and this browser can save files up to ${bytes(limit)}.`;
 
 // safeName is the one rule for names that Windows, macOS, Linux or a zip can't take: a forbidden
 // character becomes "_", a trailing dot or space too, a name Windows or the browser reserves gets
 // a "_", a very long one is cut before its ending, and a name already in the folder (upper and
 // lower case count as the same) gets a number. taken holds the folder's names so far.
 export function safeName(name: string, taken: Set<string>): string {
-  // eslint-disable-next-line no-control-regex
-  let s = name.normalize('NFC').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/[. ]+$/, m => '_'.repeat(m.length)) || '_';
-  if (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|desktop\.ini|thumbs\.db)(\.|$)/i.test(s)) s = '_' + s;
-  if (/\.(lnk|local|scf|url|crswap|crdownload)$/i.test(s)) s += '_';
-  const dot = s.lastIndexOf('.'), end = dot > 0 && s.length - dot <= 16 ? s.slice(dot) : '';
-  const base = [...s.slice(0, s.length - end.length)];
   const size = (t: string) => new TextEncoder().encode(t).length;
   // 240 bytes: every system takes 255, and a number may follow.
-  while (size(base.join('') + end) > 240) base.pop();
-  const key = (t: string) => t.normalize('NFC').toLowerCase();
-  let out = base.join('') + end;
-  for (let n = 2; taken.has(key(out)); n++) out = `${base.join('')} (${n})${end}`;
-  taken.add(key(out));
+  const cut = (t: string) => {
+    const dot = t.lastIndexOf('.'), end = dot > 0 && t.length - dot <= 16 ? t.slice(dot) : '', base = [...t.slice(0, t.length - end.length)];
+    while (size(base.join('') + end) > 240) base.pop();
+    return { base: base.join(''), end };
+  };
+  // eslint-disable-next-line no-control-regex
+  let s = name.normalize('NFC').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_') || '_';
+  // What a cut leaves can end in what may not end a name, and what is added can need another cut.
+  for (let was = ''; s !== was;) {
+    was = s;
+    const { base, end } = cut(s);
+    s = (base + end).replace(/[. ]+$/, m => '_'.repeat(m.length));
+    if (/^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|desktop\.ini|thumbs\.db)(\.|$)/i.test(s)) s = '_' + s;
+    if (/\.(lnk|local|scf|url|crswap|crdownload)$/i.test(s)) s += '_';
+  }
+  const { base, end } = cut(s);
+  let out = base + end;
+  for (let n = 2; taken.has(folded(out)); n++) out = `${base} (${n})${end}`;
+  taken.add(folded(out));
   return out;
 }
 
@@ -67,6 +90,11 @@ export type Pause = { stopped: () => boolean; waiting: (now: boolean) => void; w
 const OUTAGE = [5, 15, 30, 60, 60, 60, 60];
 const slow = (e: unknown) => e instanceof TypeError || e instanceof HttpError && (e.status >= 500 || e.status === 429);
 
+// final is the end of the whole download that e means, or null: this browser was removed, or the sign-in
+// ended, or its time at KyIdentity did (SignInAgain). Nothing after it can work.
+const final = (e: unknown): Stopped | null => removedDevice(e) ? new Stopped(REMOVED, 'removed')
+  : e instanceof SignInAgain || e instanceof HttpError && e.status === 401 ? new Stopped(SIGNED_OUT, 'signin') : null;
+
 // patient does work again until the server takes it: for OUTAGE in all, turns counts how far that
 // is. It says whether it had to wait. Any other failure of work is the caller's.
 async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, turns = { n: 0 }): Promise<boolean> {
@@ -74,6 +102,8 @@ async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, 
   for (let waited = false; ; waited = true) {
     const before = s.busy;
     try { await work(); if (waited) o.waiting(false); return waited; } catch (e) {
+      const end = final(e);
+      if (end) throw end;
       // busy: KyIdentity was too busy, whatever the check that needed it made of that.
       if (!slow(e) && s.busy === before) throw e;
       if (turns.n === OUTAGE.length) throw new Stopped(OFFLINE);
@@ -83,15 +113,20 @@ async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, 
     if (o.stopped()) throw new Stopped('You stopped it.');
   }
 }
-// enter opens a place's vault, if it is the one this browser knows there, past the restarts whose
-// hashes the person accepted.
+// question is what the person can answer about a workspace that refused with e (Problem.ask), or ''.
+const question = (e: unknown) => e instanceof AckRequired ? e.ack : e instanceof SeenRefused ? 'recheck' : e instanceof PinChanged && e.kind === 'key' ? `${KEY}${e.id}:${e.fingerprint}` : '';
+const refused = (place: Place, e: unknown): Problem => { const ask = question(e); return { path: place.name, reason: text(e), ...(ask && { vault: place.vault, ask }) }; };
+// enter opens a place's vault, if it is the one this browser knows there, past the questions the person
+// answered with yes, each once.
 const enter = async (s: VaultSession, { workspace, vault, accepted = [] }: Place) => {
   s.expectVault(workspace, vault);
-  await s.open(vault);
-  const left = new Set(accepted);
-  for (let go = () => s.loadTree(); ;) try { await go(); return; } catch (e) {
-    if (!(e instanceof AckRequired) || !left.delete(e.ack)) throw e;
-    go = () => s.acknowledge(e.ack);
+  const left = new Set(accepted), open = async () => { await s.open(vault); await s.loadTree(); };
+  for (let go = open; ;) try { await go(); return; } catch (e) {
+    if (!left.delete(question(e))) throw e;
+    go = open;
+    if (e instanceof AckRequired) go = () => s.acknowledge(e.ack);
+    else if (e instanceof PinChanged) s.forgetPin('key', e.id);
+    else await s.recheck(vault);
   }
 };
 // sure is false for a place whose files have nothing earlier here to be compared with, until the person
@@ -107,19 +142,24 @@ const UNKNOWN = 'This device has nothing earlier to compare it with. Its files m
 const unsure = (place: Place): Problem => ({ path: place.name, reason: UNKNOWN, vault: place.vault, ask: 'unknown' });
 
 // plan opens each place and lists what will be saved. limit is the largest file this browser saves.
-export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause): Promise<Plan> {
-  const out: Plan = { files: [], folders: [], size: 0, problems: [], closed: [], renamed: [], places: Object.fromEntries(places.map(p => [p.vault, p])) }, roots = new Set<string>(), turns = { n: 0 };
+// had is what earlier downloads saved: a workspace keeps the folder it got there, and no other gets that one.
+export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause, had: Done = {}): Promise<Plan> {
+  const earlier = Object.entries(had).map(([k, d]) => ({ vault: vaultOf(k), root: folded(d.path[0]) }));
+  const out: Plan = { roots: {}, limit, files: [], folders: [], size: 0, problems: [], closed: [], renamed: [], places: Object.fromEntries(places.map(p => [p.vault, p])) }, roots = new Set<string>(), turns = { n: 0 };
   for (const place of places) {
     if (o.stopped()) throw new Stopped();
     try {
       await patient(s, () => enter(s, place), o, turns);
     } catch (e) {
       if (o.stopped()) throw new Stopped();
-      out.closed.push({ path: place.name, reason: text(e), ...(e instanceof AckRequired && { vault: place.vault, ask: e.ack }) });
+      if (e instanceof Stopped && e.why) throw e;
+      out.closed.push(refused(place, e));
       continue;
     }
     if (!sure(s, place)) { out.closed.push(unsure(place)); continue; }
-    const root = safeName(place.name, roots);
+    const root = safeName(place.name, new Set([...roots, ...earlier.filter(e => e.vault !== place.vault).map(e => e.root)]));
+    roots.add(folded(root));
+    out.roots[root] = place.vault;
     if (root !== place.name) out.renamed.push({ from: place.name, to: root });
     out.folders.push([root]);
     const walk = (parent: string, path: string[], shown: string) => {
@@ -132,7 +172,7 @@ export async function plan(s: VaultSession, places: Place[], limit: number, o: P
         if (item.name_error || to.at(-1) !== name) out.renamed.push({ from: here, to: to.join('/') });
         if (item.kind === 'folder') { out.folders.push(to); walk(item.id, to, here); }
         else if (item.latest < 1) out.problems.push({ path: here, reason: 'It has no content: its upload was never finished.' });
-        else if ((item.size ?? 0) > limit) out.problems.push({ path: here, reason: `It is ${bytes(item.size ?? 0)}, and this browser can save files up to ${bytes(limit)}.` });
+        else if ((item.size ?? 0) > limit) out.problems.push({ path: here, reason: tooLarge(item, limit) });
         else { out.files.push({ vault: place.vault, item, path: to, shown: here }); out.size += item.size ?? 0; }
       }
     };
@@ -142,6 +182,9 @@ export async function plan(s: VaultSession, places: Place[], limit: number, o: P
 }
 
 const key = (f: Wanted) => `${f.vault}:${f.item.id}`;
+export const vaultOf = (saved: string) => saved.slice(0, saved.indexOf(':'));
+// unlisted is what done holds of files that p does not list: another choice of workspaces must not forget it.
+export const unlisted = (done: Done, p: Plan): Done => { const mine = new Set(p.files.map(key)); return Object.fromEntries(Object.entries(done).filter(([k]) => !mine.has(k))); };
 export const saved = (done: Done, f: Wanted) => done[key(f)]?.latest === f.item.latest;
 
 export type Progress = { files: number; bytes: number; name: string; waiting: boolean };
@@ -159,6 +202,20 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
   };
   const check = () => { if (o.stopped()) throw new Stopped('You stopped it.'); };
   const pause: Pause = { stopped: o.stopped, waiting: now => show({ waiting: now }), wait: o.wait };
+  // reopen opens a place again. One that refuses, or asks something new, is left out; the others go on.
+  const reopen = async (place: Place): Promise<boolean> => {
+    try { await patient(s, () => enter(s, place), pause); } catch (e) {
+      if (e instanceof Stopped || e instanceof ClockWrong) throw e;
+      report.closed.push(refused(place, e));
+      return false;
+    }
+    if (sure(s, place)) return true;
+    report.closed.push(unsure(place));
+    return false;
+  };
+  // away counts the files in a row whose content never came, though the server answered: one is that
+  // file's problem, two are the storage's.
+  let away = 0;
   // fetch saves one file, and says why when it can't. A second try covers a broken connection; one
   // that ended in an outage, or at the limit of requests, does not count.
   const fetch = async (f: Wanted): Promise<string> => {
@@ -167,22 +224,28 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       const from = progress.bytes;
       try {
         await sink.file(f, write => s.read(f.vault, f.item, async piece => { check(); await write(piece); show({ bytes: progress.bytes + piece.length }); }), store);
+        away = 0;
         return '';
       } catch (e) {
         if (e instanceof Stopped || e instanceof ClockWrong) throw e;
         show({ bytes: from });
-        // A server that still answers has a problem with this one file only.
-        let busy = e instanceof HttpError && e.status === 429;
+        if (e instanceof VaultRefused) throw new Closed(e.message);
+        if (e instanceof HttpError && e.status === 403 && e.code !== 'org_not_active') throw new Closed('You no longer have access to this workspace.');
+        // Storage that is away waits like the limit of requests; content the server lost (content_missing)
+        // never comes. Otherwise a server that still answers has a problem with this one file only.
+        const storage = e instanceof HttpError && e.status >= 500 && e.code !== 'content_missing';
+        if (storage && turns.n === OUTAGE.length) {
+          if (++away > 1) throw new Stopped(STORAGE);
+          return UNSENT;
+        }
+        let busy = storage || e instanceof HttpError && e.status === 429;
         const outage = await patient(s, async () => {
           if (busy) { busy = false; throw e; } // wait first
           await s.reachable(f.vault);
         }, pause, turns).catch(x => {
-          // A refusal: the account, this browser or the workspace has no access any more.
-          throw removedDevice(x) ? new Stopped(REMOVED)
-            : x instanceof HttpError && x.status === 401 ? new Stopped('Your sign-in ended. Sign in again, then start the download again: it goes on where it stopped.')
-            : x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
+          throw x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
         });
-        if (!outage && --tries === 0) return e instanceof HttpError ? 'The server could not send its content.' : 'Its content is damaged or incomplete.';
+        if (!outage && --tries === 0) return e instanceof HttpError ? UNSENT : 'Its content is damaged or incomplete.';
       }
     }
   };
@@ -206,33 +269,40 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       if (!left.length) continue;
       // Opened again, it may have lost what plan compared it with: then it is asked about again.
       const place = p.places[vault];
-      await patient(s, () => enter(s, place), pause);
-      if (!sure(s, place)) { report.closed.push(unsure(place)); continue; }
-      await pass(left);
-      if (!failed.length) continue;
+      if (!await reopen(place)) continue;
+      const lost = (rows: { f: Wanted; reason: string }[]) => { for (const { f, reason } of rows) report.problems.push({ path: f.shown, reason }); };
+      const ends = async (files: Wanted[]) => {
+        try { await pass(files); return false; } catch (e) {
+          if (!(e instanceof Closed)) throw e;
+          report.closed.push({ path: place.name, reason: e.message });
+          lost(failed);
+          return true;
+        }
+      };
+      if (await ends(left) || !failed.length) continue;
       // Someone may have changed or deleted these files since they were listed: look again, once.
       const again = failed.splice(0);
-      await patient(s, () => enter(s, place), pause);
-      if (!sure(s, place)) {
-        report.closed.push(unsure(place));
-        for (const { f, reason } of again) report.problems.push({ path: f.shown, reason });
-        continue;
-      }
+      if (!await reopen(place)) { lost(again); continue; }
       const now = new Map(s.all().map(i => [i.id, i]));
       const changed: Wanted[] = [];
       for (const { f, reason } of again) {
         const item = now.get(f.item.id);
         if (!item || item.state !== 'live') report.problems.push({ path: f.shown, reason: 'It was deleted during the download.' });
         else if (item.latest < f.item.latest) report.problems.push({ path: f.shown, reason: 'Only an older version than the one listed is there now.' });
+        else if ((item.size ?? 0) > p.limit) report.problems.push({ path: f.shown, reason: tooLarge(item, p.limit) });
         else if (item.latest !== f.item.latest) changed.push({ ...f, item });
         else report.problems.push({ path: f.shown, reason });
       }
       progress.files -= changed.length;
-      await pass(changed);
-      for (const { f, reason } of failed) report.problems.push({ path: f.shown, reason });
+      if (!await ends(changed)) lost(failed);
     }
     await sink.end();
-  } catch (e) { report.stopped = e instanceof Stopped ? e.message : text(e); }
+  } catch (e) {
+    report.stopped = e instanceof Stopped ? e.message : text(e);
+    report.signIn = e instanceof Stopped && e.why === 'signin';
+    // What is ready is still stored, unless this browser may keep nothing of the account.
+    if (!(e instanceof Stopped && e.why === 'removed')) await sink.end(true).catch(() => {});
+  }
   await o.keep(o.done).catch(() => {});
   return report;
 }
@@ -351,6 +421,9 @@ export class Zip {
   }
 }
 
+// ENTRIES is how many files and folders one zip takes.
+const ENTRIES = 60000;
+
 // intoZips puts files into zip files of about limit bytes; a larger file gets one of its own. give
 // hands a finished one to the person and resolves once they saved it: only then do its files count.
 export function intoZips(limit: number, give: (zip: Blob, number: number) => Promise<void>, first = 1): Sink {
@@ -361,20 +434,24 @@ export function intoZips(limit: number, give: (zip: Blob, number: number) => Pro
     for (const done of inside) done();
     zip = new Zip(); inside = [];
   };
+  // room gives the zip away before what is next would make it too large, so that both are never held.
+  const room = async (size: number) => { if (zip.entries && (zip.size + size > limit || zip.entries >= ENTRIES)) await flush(); };
   return {
-    folder: async path => { zip.add(path.join('/') + '/', [], 0, 0); },
+    folder: async path => { await room(0); zip.add(path.join('/') + '/', [], 0, 0); },
     async file(f, read, saved) {
+      await room(f.item.size ?? 0);
       const parts: Blob[] = [];
       let size = 0, crc = 0, held: Uint8Array[] = [], waiting = 0;
       const pack = () => { if (waiting) parts.push(new Blob(held as Uint8Array<ArrayBuffer>[])); held = []; waiting = 0; };
       await read(async piece => { held.push(piece); waiting += piece.length; size += piece.length; crc = crc32(piece, crc); if (waiting >= 1 << 22) pack(); });
       pack();
-      if (zip.entries && (zip.size + size > limit || zip.entries >= 60000)) await flush();
+      await room(size);
       zip.add(f.path.join('/'), parts, size, crc);
       inside.push(() => saved(f, f.path));
       if (zip.size >= limit) await flush();
     },
-    end: flush,
+    // A stop before the first file leaves nothing worth a zip.
+    end: async stopped => { if (!stopped || inside.length) await flush(); },
   };
 }
 
@@ -390,3 +467,5 @@ export const doneStore = (s: VaultSession, how: 'folder' | 'zip') => ({
   },
   put: async (done: Done) => { try { await s.kept.put(s.user, 'export-' + how, s.sealNote(JSON.stringify(done))); } catch { /* the next one is kept */ } },
 });
+// forgetDone drops both records of an account that signs out by itself. One whose sign-in only ran out goes on later.
+export const forgetDone = (user: string) => histories.drop(user, ['export-folder', 'export-zip']).catch(() => {});

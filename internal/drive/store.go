@@ -476,7 +476,13 @@ func (s *Store) Workspaces(ctx context.Context, user string, administration bool
 		}
 		if len(out) == 0 {
 			// A barred account lists nothing, and a linked computer drops what a list leaves out.
-			return barredOr(ctx, tx, user, nil)
+			// An export-only caller may have nothing, though their org is always stopped.
+			var member bool
+			var bar Bar
+			if err := tx.QueryRowContext(ctx, `SELECT `+memberSQL(ctx, "q.u")+`,`+userBar("q.u")+` FROM (SELECT CAST(? AS TEXT) AS u) q`, user).Scan(&member, &bar); err != nil || member {
+				return err
+			}
+			return bar.Or(nil)
 		}
 		return nil
 	})

@@ -57,6 +57,28 @@ func (s *Server) driveTrashRetention(w http.ResponseWriter, r *http.Request) {
 // changeRetention is how long change rows are kept; an older cursor gets 410 and re-enumerates.
 const changeRetention = 90 * 24 * time.Hour
 
+// RunSpoolSweep removes what a crash left in this server's own spool, now and then hourly: every server
+// has one, so each runs it, elected or not.
+func (s *Server) RunSpoolSweep(ctx context.Context) {
+	if s.bucket == nil {
+		return
+	}
+	tick := time.NewTicker(time.Hour)
+	defer tick.Stop()
+	for {
+		if n, err := s.bucket.SweepSpool(time.Now().Add(-drive.WriteFence())); err != nil {
+			log.Printf("upload spool sweep: %s", qmark.LogText(err))
+		} else if n > 0 {
+			log.Printf("upload spool sweep: removed %d files", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 // RunRetention applies retention, releases spent public links, sweeps orphaned blobs, expires
 // upload sessions and prunes the change log now and then hourly. Blobs are
 // removed after their metadata commits; a failed removal leaves an unreferenced file, never a
@@ -99,6 +121,9 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("workspace purge blob cleanup: %s", qmark.LogText(err))
 		}
+		if err := s.store.Drive().DropGoneKeys(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("public vault keys of erased accounts: %s", qmark.LogText(err))
+		}
 		blobs, err = s.store.Drive().SweepPublicLinks(ctx, s.stagingRoot())
 		if err != nil && ctx.Err() == nil {
 			log.Printf("public link sweep: %s", qmark.LogText(err))
@@ -106,29 +131,11 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err = drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
 			log.Printf("public link blob cleanup: %s", qmark.LogText(err))
 		}
-		swept := time.Now()
-		if n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), drive.OrphanGrace()); err != nil {
-			if ctx.Err() == nil {
-				log.Printf("orphan sweep: %s", qmark.LogText(err))
-			}
-		} else {
-			if n > 0 {
-				log.Printf("orphan sweep: removed %d files", n)
-			}
-			// Member erasures wait for this: it hides what an in-flight upload left (drive.WriteFence).
-			if err := s.store.Drive().RecordOrphanSweep(ctx, swept, drive.OrphanGrace()); err != nil && ctx.Err() == nil {
-				log.Printf("orphan sweep record: %s", qmark.LogText(err))
-			}
-		}
-		if s.bucket != nil {
-			if n, err := s.bucket.SweepSpool(time.Now().Add(-drive.WriteFence())); err != nil {
-				log.Printf("upload spool sweep: %s", qmark.LogText(err))
-			} else if n > 0 {
-				log.Printf("upload spool sweep: removed %d files", n)
-			}
-		}
+		s.sweepOrphans(ctx)
 		// KyPost viewing copies are removed (D10): an upgraded install's leftover copies go.
-		if n, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), time.Hour); err != nil && ctx.Err() == nil {
+		if n, err := s.store.Drive().SweepOrphans(ctx, s.viewRoot(), time.Hour); errors.Is(err, drive.ErrFilesHeld) {
+			// sweepOrphans said so
+		} else if err != nil && ctx.Err() == nil {
 			log.Printf("viewing copy sweep: %s", qmark.LogText(err))
 		} else if n > 0 {
 			log.Printf("viewing copy sweep: removed %d files", n)
@@ -186,6 +193,28 @@ func (s *Server) RunBlobSealing(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		}
+	}
+}
+
+// sweepOrphans removes what no row names, or says once a pass that a restore holds it back.
+func (s *Server) sweepOrphans(ctx context.Context) {
+	started := time.Now()
+	n, err := s.store.Drive().SweepOrphans(ctx, s.blobRoot(), drive.OrphanGrace())
+	switch {
+	case errors.Is(err, drive.ErrFilesHeld):
+		log.Printf("ALERT restore: the clean-up of files that the database does not name is %s. Run missing-files, then release-file-clean-up (docs/RESTORE.md, step 7)", qmark.LogText(err))
+	case err != nil:
+		if ctx.Err() == nil {
+			log.Printf("orphan sweep: %s", qmark.LogText(err))
+		}
+	default:
+		if n > 0 {
+			log.Printf("orphan sweep: removed %d files", n)
+		}
+		// Member erasures wait for this: it hides what an in-flight upload left (drive.WriteFence).
+		if err := s.store.Drive().RecordOrphanSweep(ctx, started, drive.OrphanGrace()); err != nil && ctx.Err() == nil {
+			log.Printf("orphan sweep record: %s", qmark.LogText(err))
 		}
 	}
 }

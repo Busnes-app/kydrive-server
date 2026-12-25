@@ -260,6 +260,30 @@ and member lists from the time of the backup.
    Accounts of people for whom KyDrive is turned off are not in the number, except those that the backup
    has as disabled: that KyDrive is off doesn't say whether they still are.
 
+7. **Release the clean-up of files.** What was saved after the backup is still in storage, but the
+   database doesn't name it any more. Usually a server deletes such files within an hour. After step 3
+   it doesn't, and logs `ALERT restore: the clean-up of files … is held since a restore` once an hour
+   instead. `missing-files` counts them for each organization (`not in the database`), and `newest`
+   says until when they were saved. A file younger than about three hours is `too new to say`, so a run
+   soon after the restore can show 0: run it again later, before you decide. When nobody needs them any
+   more, let the server delete them:
+
+   ```sh
+   /app/kydrive-server release-file-clean-up            # only says which cell, which restore and when
+   /app/kydrive-server release-file-clean-up -confirm <the cells of KY_CELLS> \
+     -restore-id <the same label as in step 3> -reason "<why they are not needed>"
+   ```
+
+   It can run beside the servers, and the platform log keeps the reason. It refuses until KyDrive has
+   read KyIdentity's lists from the start (customers are served then). Until the release:
+
+   - No other file that the database doesn't name is deleted either, and a write that was unclear at the
+     backup stays as it is. The bucket grows a little. Unfinished uploads (`staging/`) are cleaned up as always.
+   - An erasure is carried out as always and counts as done. Only the date on which the storage loses the
+     hidden files waits, for the first clean-up after the release. `GET /api/drive/erasure-status` says so
+     (`storage_erasure_waits_for`, `held_since_restore`).
+   - A server from an older release doesn't know this rule and deletes them. Start none on this database.
+
 If an organization's uploads stop with `ALERT storage pool` in the log afterwards, KyIdentity holds a
 number above this computer's clock (the clock was ahead before the restore). It has refused one more
 report, and the number it holds is now recorded. Stop every KyDrive server, run
@@ -362,23 +386,37 @@ their recovery key for that.
 `kydrive-server missing-files` looks up the content of everything the database names: file
 versions, vault versions, editor checkpoints and public links. It only reads, changes neither the
 database nor the storage, and can run beside the server, also from a newer release than the one
-running. Run it with the server's own settings:
+running. Content is missing when it is not there, and of the wrong size when only part of it is, as after a
+copy that was cut off. It also counts what is stored and not in the database. Run it with the server's own
+settings:
 
 ```sh
 /app/kydrive-server missing-files            # at most 20 lookups a second
 /app/kydrive-server missing-files -rate 100
 ```
 
-It prints one line for each missing content, and a count at the end:
+It prints one line for each content that is missing or of the wrong size, and the counts at the end:
 
 ```text
 missing	file	<file ID>	revision=3	current	org=<org ID>	saved=<time>	object=<key>
-checked 1204, missing 1, not checked 0
+wrong size	file	<file ID>	revision=1	older	org=<org ID>	saved=<time>	object=<key>	bytes=524288
+checked 1204, missing 1, wrong size 1, not checked 0
+not in the database	org=<org ID>	files=12	bytes=48213	newest=<time>
+stored 1215, not in the database 12 (48213 bytes), too new to say 0
 ```
 
 `current` is what people open; `older` is only in the version history. File names are never
 printed. If some could not be checked, the reason is on standard error and the exit status is 1;
 run it again.
+
+`not in the database` are files that no row names. After a restore they are what was saved after the backup;
+`newest` says until when. The server's hourly clean-up deletes such files. Only after
+`fence-restored-database` does it wait for `release-file-clean-up` (step 7 above); restoring a capsule
+sets no such hold. A hosted bucket keeps what it
+deletes until the lifecycle rule for noncurrent versions removes it; a data directory doesn't, so copy `blobs/` before you
+start a server on a restored database if you still need them. Without a restore a few such files are
+normal. One that may belong to a save that is still running, so every file younger than about three hours,
+is `too new to say`: soon after a restore run it again later.
 
 To bring one back on a hosted cell, use an operator's credentials for the bucket. The
 server's own key may not delete versions. A plain delete leaves the bytes in the bucket, behind a
@@ -414,6 +452,9 @@ delete marker, until the lifecycle rule for noncurrent versions removes them aft
    ```
 
 5. Run `missing-files` again: the line is gone. The file opens at once, without a restart.
+
+For content of the wrong size, list the versions the same way. If an older version has the right size, copy
+it over the key (`aws s3api copy-object` with its `versionId` in `--copy-source`), and run `missing-files` again.
 
 Bring back only keys that `missing-files` prints. Other delete markers belong to content that was
 removed on purpose. On a single-tenant install the content is a file in `blobs/` in the data

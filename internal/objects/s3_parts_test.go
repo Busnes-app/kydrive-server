@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/google/uuid"
 )
 
@@ -134,6 +136,44 @@ func TestS3PartsLeaveWhileWriting(t *testing.T) {
 				t.Fatalf("%d bytes left in the spool", n)
 			}
 		})
+	}
+}
+
+// Over TLS the library's own checksums stay out of what is sent, whole or in parts: they would follow
+// the body as a trailer, in an encoding that not every service takes.
+func TestS3SendsPlainBodiesOverTLS(t *testing.T) {
+	SetPartSizeForTest(t, 10, func(int32) {})
+	for _, payload := range []string{"whole", "more than one part"} {
+		parts := &partsService{spool: func() {}}
+		var got strings.Builder
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for name := range r.Header {
+				if l := strings.ToLower(name); strings.HasPrefix(l, "x-amz-checksum") || strings.HasPrefix(l, "x-amz-sdk-checksum") || l == "x-amz-trailer" || l == "content-encoding" {
+					t.Errorf("%s with %s", r.Method, name)
+				}
+			}
+			if sum := r.Header.Get("X-Amz-Content-Sha256"); strings.HasPrefix(sum, "STREAMING") {
+				t.Errorf("%s signed as %s", r.Method, sum)
+			}
+			if len(payload) > 10 {
+				parts.serve(w, r, 1)
+				return
+			}
+			_, _ = io.Copy(&got, r.Body)
+		}))
+		defer srv.Close()
+		b, err := NewBucket(S3Config{Endpoint: srv.URL, Bucket: "drive", Prefix: "kydrive", Region: "us-east-1",
+			AccessKey: "fake-key", SecretKey: "fake-secret", PathStyle: true}, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.c = s3.New(b.c.Options(), func(o *s3.Options) { o.HTTPClient = srv.Client() })
+		if err := publishTestBlob(t.Context(), b.Store("blobs/"), "unique", payload); err != nil {
+			t.Fatal(err)
+		}
+		if stored := got.String() + parts.object; stored != payload {
+			t.Fatalf("stored %q, want %q", stored, payload)
+		}
 	}
 }
 

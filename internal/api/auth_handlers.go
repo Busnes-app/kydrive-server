@@ -184,6 +184,14 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	}
 	if sess.ExportOnly {
 		out["export_only"] = true
+		until, err := s.store.Drive().ExportUntil(r.Context(), user.ID)
+		if err != nil {
+			s.writeUnavailable(w, err)
+			return
+		}
+		if !until.IsZero() {
+			out["export_until"] = until.Format(time.RFC3339)
+		}
 	}
 	// The browser caches the keyring key for exactly this [issuer, org_id, user_id, client_id].
 	if s.multi() && user.SSOSubject != "" {

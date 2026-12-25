@@ -315,6 +315,10 @@ func TestFenceRestoredDatabase(t *testing.T) {
 	if n := r.count(`SELECT COUNT(*) FROM drive_shares WHERE id='to-ann' AND role='editor'`); n != 1 || !strings.Contains(out, "shared as at the time of the backup again") || !strings.Contains(out, "tell the owners to check their shares") {
 		t.Errorf("%d shares, want 1, and a reminder in:\n%s", n, out)
 	}
+	// The files saved since the backup have no row now: they stay until the operator releases them.
+	if _, held, err := drive.FilesHeld(t.Context(), r.db); err != nil || !held {
+		t.Fatalf("the clean-up is held: %v, %v", held, err)
+	}
 	// Again for the same restore: a retry, before a server runs.
 	if out, err = r.run(confirmed("20261223-010203F")); err != nil || !strings.Contains(out, "Already done for 20261223-010203F") {
 		t.Fatalf("again: %v\n%s", err, out)
@@ -795,6 +799,87 @@ func TestFenceRefuses(t *testing.T) {
 			t.Fatalf("%v after %d\n%s", err, tries, out)
 		}
 	})
+}
+
+// Released is released: the same fence can't hold the clean-up again, another restore does.
+func TestReleaseFileCleanUp(t *testing.T) {
+	r := newRestored(t)
+	if out, err := r.run(confirmed("one")); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	release := func(in releaseRequest) (string, error) {
+		var out strings.Builder
+		err := releaseFilesOn(t.Context(), r.cfg, in, &out)
+		return out.String(), err
+	}
+	as := func(restore string) releaseRequest { return releaseRequest{"eu-1", restore, "all of it is back"} }
+	marked := func() bool {
+		return r.count(`SELECT COUNT(*) FROM server_settings WHERE key='restored_database_unused'`) == 1
+	}
+	held := func() bool {
+		_, held, err := drive.FilesHeld(t.Context(), r.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return held
+	}
+	replay := func(on bool) {
+		q := `DELETE FROM server_settings WHERE key=?`
+		if on {
+			q = `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'1',CURRENT_TIMESTAMP)`
+		}
+		if _, err := r.db.Exec(q, drive.RestoreReplaySetting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Nobody knows yet whom KyIdentity erased since the backup.
+	if _, err := release(as("one")); err == nil || !strings.Contains(err.Error(), "lists from the start") || !held() {
+		t.Fatalf("released during the replay: %v", err)
+	}
+	replay(false)
+	for name, in := range map[string]releaseRequest{"another label": as("two"), "another cell": {"us-1", "one", "x"}} {
+		if out, err := release(in); err == nil || strings.Contains(out, "Released") || !held() {
+			t.Fatalf("%s: %v %q", name, err, out)
+		}
+	}
+	// Which cell, which restore and when, before anything is released.
+	out, err := release(releaseRequest{})
+	if !errors.Is(err, errNotReleased) || !held() || !strings.Contains(out, "Cells: eu-1\nClean-up of files held since the restore: one\nLast fenced: 20") {
+		t.Fatalf("the report: %v %q", err, out)
+	}
+	if !marked() {
+		t.Fatal("a run that released nothing counts as use of the database")
+	}
+	if _, err := r.db.Exec(`INSERT INTO drive_cells(cell) VALUES('us-1')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release(as("one")); err == nil || !strings.Contains(err.Error(), "is it the right one?") || !held() {
+		t.Fatalf("another cell's database: %v", err)
+	}
+	if _, err := r.db.Exec(`DELETE FROM drive_cells WHERE cell='us-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := release(as("one")); err != nil || !strings.HasSuffix(out, "Released. Within an hour a server deletes the files that the database does not name.\n") || held() || marked() {
+		t.Fatalf("%v %q", err, out)
+	}
+	if _, err := release(releaseRequest{}); err == nil || !strings.Contains(err.Error(), "not held") {
+		t.Fatalf("the report once released: %v", err)
+	}
+	if n := r.count(`SELECT COUNT(*) FROM drive_events WHERE action='platform.files_released' AND user_id='system:operator-cli' AND resource LIKE '%all of it is back%one%'`); n != 1 {
+		t.Error("not in the platform log")
+	}
+	if out, err := r.run(confirmed("one")); !errors.Is(err, drive.ErrFenceUsed) || held() {
+		t.Fatalf("again: %v %q", err, out)
+	}
+	if out, err := r.run(confirmed("two")); err != nil || !held() {
+		t.Fatalf("another restore: %v %q", err, out)
+	}
+	for _, args := range [][]string{{"now"}, {"-restore-id", "one"}, {"-reason", "x"}, {"-restore-id", "one", "-reason", "x"}, {"-confirm", "eu-1"}, {"-confirm", "eu-1", "-restore-id", " ", "-reason", "x"}, {"-confirm", "eu-1", "-restore-id", "one", "-reason", "x", "more"}} {
+		var out strings.Builder
+		if err := releaseFiles(t.Context(), args, &out, &out); err == nil || !strings.Contains(err.Error(), "-restore-id and -reason") {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
 }
 
 func TestFenceArguments(t *testing.T) {

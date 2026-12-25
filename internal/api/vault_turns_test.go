@@ -62,8 +62,8 @@ func TestTurnsAreTakenInOrder(t *testing.T) {
 	v.ago(b, "asked", 1000) // whoever has it keeps it
 	v.wantTurn(one, v.ed, b, ahead(1))
 
-	// Nobody takes or ends another device's.
-	v.wantTurn(one, v.ed, a, ahead(2))
+	// Nobody takes or ends another device's: it comes first like anybody's.
+	v.wantTurn(one, v.ed, a, ahead(3))
 	v.call(v.ed, "DELETE", v.turnPath(a), nil, 204)
 	v.wantTurn(one, v.mgrB, c, ahead(2))
 
@@ -138,12 +138,54 @@ func TestTurnsLeftBehindAreRemoved(t *testing.T) {
 	old, recent := uuid.NewString(), uuid.NewString()
 	v.wantTurn(v.srv, v.mgrA, old, yours)
 	v.wantTurn(v.srv, v.ed, recent, ahead(1))
-	v.ago(old, "seen", 25*60*60*1000)
+	v.ago(old, "seen", 16*60*1000)
+	v.ago(recent, "seen", 14*60*1000)
 	if err := v.st.Drive().PruneVaultIntents(t.Context(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if n := v.count(`SELECT COUNT(*) FROM drive_vault_turns WHERE turn_id=?`, recent); n != 1 || v.count(`SELECT COUNT(*) FROM drive_vault_turns`) != 1 {
 		t.Fatal("not only the old one was removed")
+	}
+}
+
+// With another device's number and nobody else in the line, somebody still comes first.
+func TestAnotherDevicesNumberIsNeverNobody(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	a := uuid.NewString()
+	v.wantTurn(v.srv, v.mgrA, a, yours)
+	v.wantTurn(v.srv, v.ed, a, ahead(1))
+	v.call(v.mgrA, "DELETE", v.turnPath(a), nil, 204)
+	v.wantTurn(v.srv, v.ed, a, yours)
+}
+
+// Turns end while others are taken, on two servers: each request gets its answer, never "nobody
+// comes first" without the turn.
+func TestTurnsEndWhileOthersAreTaken(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	srvs := []*api.Server{v.srv, api.NewServer(v.cfg, v.st)}
+	var all sync.WaitGroup
+	for i, d := range []*signer{v.mgrA, v.mgrB, v.ed, v.mgrA, v.mgrB, v.ed} {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			for range 8 {
+				turn := v.turnPath(uuid.NewString())
+				var got drive.VaultTurn
+				w := serve(srvs[i%2], d.request("PUT", turn, nil))
+				if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != 200 || err != nil || got.Yours != (got.Ahead == 0) {
+					t.Errorf("turn: %d %s", w.Code, w.Body)
+				}
+				if w := serve(srvs[(i+1)%2], d.request("DELETE", turn, nil)); w.Code != 204 {
+					t.Errorf("end: %d %s", w.Code, w.Body)
+				}
+			}
+		}()
+	}
+	all.Wait()
+	if n := v.count(`SELECT COUNT(*) FROM drive_vault_turns`); n != 0 {
+		t.Fatalf("%d turns left", n)
 	}
 }
 

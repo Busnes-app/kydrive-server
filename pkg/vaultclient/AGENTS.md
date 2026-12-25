@@ -123,8 +123,10 @@ and the WebAssembly adapter.
 - Changes signed today name their place, and `WriteIntent.Item` says so: such a write is never listed or
   published. In the feed it publishes; it is `IntentDead` once the feed went on from its base without
   it (every device computes that), and before that on the server's word. For that one case, a 409 or a lost
-  answer with the head unmoved, `Reference` keeps it aside (`State.Refused`, at most 16 for one head, damaged
-  means none): if it comes after all the feed stays open and `Result.Late` names the item. The list and the
+  answer with the head unmoved, `Reference` keeps it aside (`State.Refused`, at most 16 for one head, one
+  item's repeats going first, damaged means none): if it comes after all the feed stays open, `Result.Late`
+  names the item and `Result.LateIntent` the write, so a client is silent only to whoever sent that very write
+  and sees it succeed. It stays stored until the run that names it ends. The list and the
   evidence of older writes stay in force and gain nothing (`TestSettlePlacedIntent`, vaulttest `place/`).
 - A write from before that which KyDrive refused (a 409) is settled like any other intent: cancelled,
   listed and published as evidence. Neither the refusal nor a feed position another entry took

@@ -42,7 +42,7 @@ func TestHostedGroupsGrantNothing(t *testing.T) {
 	o.exec(t, `INSERT INTO drive_workspace_vaults(org_id,workspace,vault_id) VALUES('org-a',?,?)`, own, alone)
 	members := func() (names string) {
 		t.Helper()
-		_, people, _, err := o.d.VaultWorkspaceMembers(o.ctx, "a2", alone)
+		_, people, _, _, err := o.d.VaultWorkspaceMembers(o.ctx, "a2", alone)
 		noErr(t, "members", err)
 		for _, m := range people {
 			names += m.User + " " + m.Role + ","
@@ -63,7 +63,7 @@ func TestHostedGroupsGrantNothing(t *testing.T) {
 		if len(items) > 0 {
 			got = append(got, "shared with me")
 		}
-		if _, people, _, err := o.d.VaultWorkspaceMembers(o.ctx, "a2", v); err == nil && len(people) > 0 {
+		if _, people, _, _, err := o.d.VaultWorkspaceMembers(o.ctx, "a2", v); err == nil && len(people) > 0 {
 			got = append(got, "encrypted folder")
 		}
 		return got
