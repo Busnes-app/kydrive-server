@@ -182,17 +182,19 @@ describe('Download all my files', () => {
 
   it('goes on after the zip files that were saved, and starts afresh after a complete set', async () => {
     const kept = new Map<string, unknown>(), puts: Record<string, unknown>[] = [];
-    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); puts.push(h as Record<string, unknown>); }, forget: async () => {}, allow: async () => {} });
+    // What is sealed is ExportOnly.test.tsx's; here the record is written by hand.
+    vi.spyOn(VaultSession.prototype, 'sealNote').mockImplementation(n => n); vi.spyOn(VaultSession.prototype, 'openNote').mockImplementation(n => n);
+    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); puts.push(JSON.parse(String(h)) as Record<string, unknown>); }, forget: async () => {}, allow: async () => {} });
     await drive();
     await click('Continue');
     expect(screen.queryByText(/^Go on where/)).toBeNull();
     await click('Start download');
     await click(/^Save .* 1\.zip$/);
     await screen.findByText('3 of 3 files saved.');
-    expect(kept.get('export-zip')).toEqual({});
+    expect(kept.get('export-zip')).toBe('{}');
     await click('Close');
     // As if the first two files' zip was saved, and then the download stopped.
-    kept.set('export-zip', Object.fromEntries(Object.entries(puts.find(p => Object.keys(p).length === 3)!).slice(0, 2)));
+    kept.set('export-zip', JSON.stringify(Object.fromEntries(Object.entries(puts.find(p => Object.keys(p).length === 3)!).slice(0, 2))));
     await click('Download all my files');
     await click('Continue');
     expect(await screen.findByText(/^Go on where the last download stopped: 2 files are in the zip files you saved\./)).toBeTruthy();
