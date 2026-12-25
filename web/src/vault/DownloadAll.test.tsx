@@ -29,7 +29,7 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); Reflect.deleteProperty(window, 'showDirectoryPicker'); });
 
 // drive shows My files (a.txt, Trip/b.txt) with a second workspace, Team (c.txt), beside it.
-async function drive() {
+async function drive(first = 'My files', second = 'Team') {
   const s = await vaultSession('u1', config);
   await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
   await s.createKey('correct horse battery staple');
@@ -45,7 +45,7 @@ async function drive() {
     }
     vaults.push(vault);
   }
-  const workspaces = [ws({ vault: vaults[0] }), ws({ id: 'w2', name: 'Team', kind: 'shared', vault: vaults[1] }), ws({ id: 'w3', name: 'Old papers', kind: 'shared', items: 3 }), ws({ id: 'w4', name: 'No access', role: '', vault: 'x' })];
+  const workspaces = [ws({ name: first, vault: vaults[0] }), ws({ id: 'w2', name: second, kind: 'shared', vault: vaults[1] }), ws({ id: 'w3', name: 'Old papers', kind: 'shared', items: 3 }), ws({ id: 'w4', name: 'No access', role: '', vault: 'x' })];
   render(<EncryptedDrive workspace={workspaces[0]} workspaces={workspaces} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
   fireEvent.click(await screen.findByRole('button', { name: 'Download all my files' }));
   return { s, vaults, dialog: screen.getByRole('dialog') };
@@ -263,7 +263,7 @@ describe('Download all my files', () => {
     const kept = new Map<string, unknown>(), puts: Record<string, unknown>[] = [];
     // What is sealed is ExportOnly.test.tsx's; here the record is written by hand.
     vi.spyOn(VaultSession.prototype, 'sealNote').mockImplementation(n => n); vi.spyOn(VaultSession.prototype, 'openNote').mockImplementation(n => n);
-    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); puts.push(JSON.parse(String(h)) as Record<string, unknown>); }, forget: async () => {}, allow: async () => {} });
+    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); puts.push(JSON.parse(String(h)) as Record<string, unknown>); }, forget: async () => {}, drop: async () => {}, allow: async () => {} });
     await drive();
     await click('Continue');
     expect(screen.queryByText(/^Go on where/)).toBeNull();
@@ -285,10 +285,59 @@ describe('Download all my files', () => {
     expect(dirs(await text(downloads[1].blob))).toEqual(['Team/']);
   });
 
+  // record keeps the page's record of what is saved in kept, readable.
+  const record = () => {
+    const kept = new Map<string, unknown>(), r = { most: '' };
+    vi.spyOn(VaultSession.prototype, 'sealNote').mockImplementation(n => n); vi.spyOn(VaultSession.prototype, 'openNote').mockImplementation(n => n);
+    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); if (String(h).length > r.most.length) r.most = String(h); }, forget: async () => {}, drop: async () => {}, allow: async () => {} });
+    return Object.assign(r, { kept, files: (how: string) => Object.keys(JSON.parse(String(kept.get(how) ?? '{}')) as object).length });
+  };
+
+  it('goes on from what another tab saved since the lists were read', async () => {
+    const r = record();
+    await drive();
+    await click('Continue'); await click('Start download'); await click(/^Save .* 1\.zip$/);
+    await screen.findByText('3 of 3 files saved.');
+    await click('Close');
+    await click('Download all my files'); await click('Continue');
+    await screen.findByText(/^3 files, /);
+    r.kept.set('export-zip', r.most); // the other tab, before this one starts
+    await click('Start download');
+    expect(await screen.findByText('3 of 3 files saved.')).toBeTruthy();
+    expect(downloads).toHaveLength(1);
+  });
+
+  it('keeps what is saved of a workspace that is not chosen this time', async () => {
+    const r = record(), root = new FakeFolder(); picks(root);
+    await drive();
+    await click('Continue'); await click('Choose a folder and download');
+    await screen.findByText('3 of 3 files saved.');
+    await click('Close');
+    await click('Download all my files');
+    fireEvent.click(screen.getByLabelText('My files'));
+    await click('Continue'); await click('Choose a folder and download');
+    expect(await screen.findByText('1 of 1 file saved.')).toBeTruthy();
+    expect(r.files('export-folder')).toBe(3);
+  });
+
+  it('gives two workspaces whose names clean to the same a folder each, also when they are saved one by one', async () => {
+    const r = record(), { vaults } = await drive('A:B', 'A?B');
+    const first = JSON.stringify({ [`${vaults[0]}:x`]: { latest: 1, path: ['A_B', 'a.txt'] } });
+    r.kept.set('export-zip', first); // of the first one, saved before
+    fireEvent.click(screen.getByLabelText('A:B'));
+    await click('Continue');
+    expect(await screen.findByText('A?B → A_B (2)')).toBeTruthy();
+    await click('Start download'); await click(/^Save .* 1\.zip$/);
+    await screen.findByText('1 of 1 file saved.');
+    const zip = await text(downloads[0].blob);
+    expect([zip.includes('A_B (2)/PK'), zip.includes('A_B (2)/c.txt')]).toEqual([true, true]);
+    expect(r.kept.get('export-zip')).toBe(first); // this set is complete, the other is still what it was
+  });
+
   it('keeps the record of what was saved while files are missing', async () => {
     const kept = new Map<string, unknown>();
     vi.spyOn(VaultSession.prototype, 'sealNote').mockImplementation(n => n); vi.spyOn(VaultSession.prototype, 'openNote').mockImplementation(n => n);
-    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); }, forget: async () => {}, allow: async () => {} });
+    vi.spyOn(VaultSession.prototype, 'kept', 'get').mockReturnValue({ get: async (_u, v) => kept.get(v), put: async (_u, v, h) => { kept.set(v, h); }, forget: async () => {}, drop: async () => {}, allow: async () => {} });
     const { vaults } = await drive(), server = fake.fetch;
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes(`/vaults/${vaults[1]}/files/`) ? Response.json({ error: 'Vault unavailable', code: 'content_missing' }, { status: 503 }) : server(input, init));
     await click('Continue');

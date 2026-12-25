@@ -7,7 +7,7 @@ import { askForHelp, names } from '../brand';
 import { knownVault } from './known';
 import type { VaultSession } from './client';
 import { signInAfresh } from './signin';
-import { COMPUTER, KEY, PHONE, Stopped, doneStore, intoFolder, intoZips, listText, missing, plan, save, saved, stillThere } from './export';
+import { COMPUTER, KEY, PHONE, Stopped, doneStore, intoFolder, intoZips, listText, missing, plan, save, saved, stillThere, unlisted, vaultOf } from './export';
 import type { Done, Plan, Problem, Progress, Report } from './export';
 
 type Picker = (options: { mode: 'readwrite'; id: string }) => Promise<FileSystemDirectoryHandle>;
@@ -78,8 +78,8 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
   const look = async (yes = accepted) => {
     stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage(''); setAgain(false);
     try {
-      const p = await alone(user, () => busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ workspace: w.id, vault: w.vault!, name: w.name, accepted: yes[w.vault!] })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) })));
-      setDone(await store.get()); setResume(true); setFound(p); setStep('ready');
+      const [p, had] = await alone(user, async () => { const had = await store.get(); return [await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ workspace: w.id, vault: w.vault!, name: w.name, accepted: yes[w.vault!] })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }, had)), had] as const; });
+      setDone(had); setResume(true); setFound(p); setStep('ready');
     } catch (e) {
       if (!(e instanceof Stopped) || e.why) setMessage(e instanceof Error ? e.message : 'The files could not be listed.');
       setAgain(e instanceof Stopped && e.why === 'signin'); setStep('choose');
@@ -110,7 +110,9 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
     try { await alone(user, () => run(found, root)); } catch (e) { setMessage(e instanceof Error ? e.message : 'The download could not start.'); setStep('ready'); }
   };
   const run = async (found: Plan, root: FileSystemDirectoryHandle | null) => {
-    const before = root ? await stillThere(root, found.files, done) : resume ? done : {};
+    // Another tab may have saved more since the lists were read.
+    const all = await store.get(), rest = unlisted(all, found);
+    const before = root ? await stillThere(root, found.files, all) : resume ? all : {};
     const day = new Date().toLocaleDateString('sv'), going = Object.keys(before).length > 0;
     // The last zip is offered after a stop too, once: it can hold many files.
     let declined = false;
@@ -121,11 +123,11 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
       setPart({ zip, name: `${names.drive} ${day}${going ? ' continued' : ''} ${n}.zip`, next: () => { stop.current.part = () => {}; setPart(null); resolve(); } });
     });
     // The zip files saved before hold the folders of their workspaces; one chosen since brings its own.
-    const had = new Set(Object.values(before).map(d => d.path[0]));
-    const r = await busy(() => save(session, root ? found : { ...found, folders: found.folders.filter(d => !had.has(d[0])) }, root ? intoFolder(root) : intoZips(limits.zip, give),
-      { done: { ...before }, keep: store.put, stopped: () => stop.current.now, on: setProgress }));
-    // A complete set of zip files: the next download starts afresh.
-    if (!root && !r.stopped && !missing(r) && !r.closed.length) await store.put({});
+    const had = new Set(Object.keys(before).map(vaultOf));
+    const r = await busy(() => save(session, root ? found : { ...found, folders: found.folders.filter(d => !had.has(found.roots[d[0]])) }, root ? intoFolder(root) : intoZips(limits.zip, give),
+      { done: { ...before }, keep: done => store.put({ ...rest, ...done }), stopped: () => stop.current.now, on: setProgress }));
+    // A complete set of zip files: the next download of these workspaces starts afresh.
+    if (!root && !r.stopped && !missing(r) && !r.closed.length) await store.put(rest);
     if (root) await list(root, r).catch(() => {});
     setPart(null); setReport(r); setAgain(r.signIn === true); setStep('end');
   };

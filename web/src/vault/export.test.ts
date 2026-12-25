@@ -68,6 +68,14 @@ describe('names', () => {
     const out = safeName('😀'.repeat(100) + '.jpg', new Set());
     expect(out).toBe('😀'.repeat(59) + '.jpg');
   });
+
+  // What the cut leaves is judged like any name, and what is added still fits.
+  it.each([
+    ['a dot', 'a'.repeat(239) + '.' + 'b'.repeat(30), 'a'.repeat(239) + '_'],
+    ['a space', 'a'.repeat(239) + ' ' + 'b'.repeat(30), 'a'.repeat(239) + '_'],
+    ['.lnk', 'a'.repeat(236) + '.lnk' + 'b'.repeat(30), 'a'.repeat(235) + '.lnk_'],
+    ['.lnk as its own ending', 'a'.repeat(260) + '.lnk', 'a'.repeat(235) + '.lnk_'],
+  ])('cleans what a cut leaves: %s', (_what, name, want) => { expect(safeName(name, new Set())).toBe(want); });
 });
 
 describe('plan', () => {
@@ -171,6 +179,17 @@ describe('save into a folder', () => {
     const r = await save(f.session, p, intoFolder(root.handle), options());
     expect(root.files()).toEqual({ 'My files/Trip/a.txt': 'newer' });
     expect(r.problems).toEqual([{ path: 'My files/b.txt', reason: 'It was deleted during the download.' }]);
+  });
+
+  it('leaves out a file that grew past the limit since it was listed', async () => {
+    const f = two(), zips: Blob[] = [], p = await planned(f, MINE, 1000);
+    p.files = p.files.map(x => ({ ...x, item: { ...x.item } }));
+    f.content.set('a', async () => { throw new HttpError('Not found', 404); });
+    Object.assign(f.tree.v1[1], { latest: 2, size: 1001 });
+    const r = await save(f.session, p, intoZips(1e6, async z => { zips.push(z); }), options());
+    expect(r.problems).toEqual([{ path: 'My files/Trip/a.txt', reason: 'It is 1001 B, and this browser can save files up to 1000 B.' }]);
+    expect(f.reads).not.toContain('a@2');
+    expect(r.saved).toBe(1);
   });
 
   it('waits out a server that does not answer and goes on, without losing the file', async () => {
@@ -374,6 +393,14 @@ describe('save into zip files', () => {
       expect([zips.length, r.saved, Object.keys(done).length]).toEqual([given, given, given]);
       if (given) expect(Object.keys(await entries(zips[0]))).toEqual(['My files/', 'My files/1.txt']);
     }
+  });
+
+  it('gives no zip of nothing but folders after a stop, but one of a drive that has only folders', async () => {
+    const f = new Files({ v1: [folder('d', 'Trip'), file('a', 'a.txt', 'd')] }), zips: Blob[] = [], into = () => intoZips(1e6, async z => { zips.push(z); });
+    expect((await save(f.session, await planned(f), into(), options({ stopped: () => true }))).stopped).not.toBe('');
+    expect(zips).toEqual([]);
+    await save(new Files({ v1: [folder('d', 'Trip')] }).session, await planned(new Files({ v1: [folder('d', 'Trip')] })), into(), options());
+    expect(Object.keys(await entries(zips[0]))).toEqual(['My files/', 'My files/Trip/']);
   });
 
   it('gives a zip away before it loads a file that has no room in it', async () => {
