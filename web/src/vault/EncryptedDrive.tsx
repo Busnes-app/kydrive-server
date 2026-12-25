@@ -15,7 +15,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { ClockWrong, loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, REMOVED, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, bindingKey, bindings, removedDevice, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, NotRecorded, OtherVaultShown, PinChanged, REMOVED, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, bindingKey, bindings, openFolders, removedDevice, vaultSession } from './client';
 import { knownVault } from './known';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
@@ -128,6 +128,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const [waiting, setWaiting] = useState<Entitled[]>([]);
   // unplaced: finished uploads whose files are in no folder; placeIn is the choice of one for one of them.
   const [unplaced, setUnplaced] = useState<Unplaced[]>([]);
+  // chooseFor is the upload whose file is chosen once more.
+  const chooseFor = useRef<Unplaced | null>(null);
   const [placeIn, setPlaceIn] = useState<{ upload: Unplaced; parent: string } | null>(null);
   const [undecided, setUndecided] = useState<Undecided[]>([]);
   const [people, setPeople] = useState<Checked[]>([]);
@@ -165,7 +167,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const gone = useCallback((at: Visit) => at.workspace !== shown.current.workspace || at.vault !== shown.current.vault || at.visit !== visit.current, []);
   const role = session && phase === 'ready' ? session.role(workspace.vault ?? undefined) : '';
   // Nothing is written while a change is not yet recorded, or in a browser without Web Locks.
-  const canEdit = (role === 'editor' || role === 'manager') && !assurance.held;
+  const mayWrite = role === 'editor' || role === 'manager', canEdit = mayWrite && !assurance.held;
   const canPurge = role === 'manager';
 
   // While a write or an upload is under way, leaving or reloading the page asks first: an upload
@@ -243,7 +245,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const purged = useRef(new Set<string>());
   const show = useCallback((s: VaultSession, place = parent, inTrash = trash) => {
     const all = s.all();
-    setFolders(all.filter(i => i.kind === 'folder' && i.state === 'live'));
+    setFolders(openFolders(all));
     setItems(inTrash ? all.filter(i => i.state === 'trashed' && !purged.current.has(i.id)) : s.list(place).filter(i => i.state === 'live'));
     setPeople(s.members());
     const l = s.takeLate();
@@ -296,7 +298,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setUnplaced([]); setPlaceIn(null); setPeople([]); setView(openSettings ? 'settings' : 'files'); setHistory(null); withdraw();
+    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setUnplaced([]); setPlaceIn(null); chooseFor.current = null; setPeople([]); setView(openSettings ? 'settings' : 'files'); setHistory(null); withdraw();
     // Try again keeps the uploads; another workspace does not.
     const place = `${workspace.id}/${workspace.vault ?? ''}`;
     if (tried.current === tries || visited.current !== place) { visit.current++; setUploads([]); stopped.current = []; }
@@ -643,12 +645,11 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       void act((s, vault) => s.change({ Action: 'purge', Kind: item.kind, Item: item.id, Revision: 0 }, vault));
   };
 
-  // chooseFor is the upload whose file is chosen once more.
-  const chooseFor = useRef<Unplaced | null>(null);
   const againInput = useRef<HTMLInputElement>(null);
+  const folderGone = (u: Unplaced) => u.parent !== '' && !folders.some(f => f.id === u.parent);
   const forget = (u: Unplaced) => { session?.forgetUpload(u); setUnplaced(us => us.filter(x => x !== u)); };
   const discardUpload = async (u: Unplaced) => {
-    if (u.gone || await asked({ title: `Discard ${u.name}?`, body: canEdit ? 'It goes to the trash, where you can restore it.' : 'It is in no folder, so nobody can open it. This browser then forgets it.', confirm: 'Discard', danger: true }))
+    if (u.gone || await asked({ title: `Discard ${u.name}?`, body: mayWrite ? 'It goes to the trash, where you can restore it.' : 'It is in no folder, so nobody can open it. This browser then forgets it.', confirm: 'Discard', danger: true }))
       void act(async s => { await s.discardUpload(u); setUnplaced(us => us.filter(x => x !== u)); });
   };
 
@@ -835,12 +836,13 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     </section>}
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     {unplaced.filter(u => u.again).map(u => <div key={u.note} className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>
-      <p>{`Please choose ${u.name} again. Its upload to ${folders.some(f => f.id === u.parent) ? folderPath(u.parent) : workspace.name} did not finish.`}</p>
+      <p>{folderGone(u) ? `Please choose ${u.name} again. Its upload did not finish, and its folder is gone, so it goes to ${workspace.name}.` : `Please choose ${u.name} again. Its upload to ${u.parent ? folderPath(u.parent) : workspace.name} did not finish.`}</p>
       <div className="button-row">{canEdit && <button className="btn-secondary" disabled={busy} aria-label={`Choose ${u.name} again`} onClick={() => { chooseFor.current = u; againInput.current?.click(); }}>Choose file</button>}<button className="btn-ghost" aria-label={`Forget ${u.name}`} onClick={() => forget(u)}>Leave it</button></div>
     </div>)}
     {unplaced.filter(u => !u.again).map(u => <div key={u.note} className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>
-      <p>{u.gone ? `${u.name} was uploaded, but it was in no folder for 30 days, so it was deleted. Upload it again if you still need it.` : canEdit ? folders.some(f => f.id === u.parent) || !u.parent ? `${u.name} was uploaded, but it couldn't be put in its folder.` : `${u.name} was uploaded, but its folder is gone.` : `${u.name} was uploaded, but you can't add files here any more.`}</p>
-      <div className="button-row">{canEdit && !u.gone && <button className="btn-secondary" disabled={busy} onClick={() => setPlaceIn({ upload: u, parent: '' })}>Choose another folder</button>}<button className={u.gone ? 'btn-secondary' : 'btn-danger-quiet'} disabled={busy} onClick={() => void discardUpload(u)}>{u.gone ? 'OK' : 'Discard'}</button></div>
+      <p>{u.gone ? `${u.name} was uploaded, but the server no longer has it. Upload it again if you still need it.`
+        : `${u.name} was uploaded, but ${!mayWrite ? 'you can\'t add files here any more' : folderGone(u) ? 'its folder is gone' : 'it couldn\'t be put in its folder'}. A file in no folder is deleted after 30 days.${canEdit ? ' Choose another folder for it, or discard it.' : ''}`}</p>
+      <div className="button-row">{canEdit && !u.gone && <button className="btn-secondary" disabled={busy} onClick={() => setPlaceIn({ upload: u, parent: '' })}>Choose another folder</button>}<button className={u.gone ? 'btn-secondary' : 'btn-danger-quiet'} disabled={busy || mayWrite && !canEdit} onClick={() => void discardUpload(u)}>{u.gone ? 'OK' : 'Discard'}</button></div>
     </div>)}
     <div className="drive-commands">
       {!trash && <button className="btn-ghost" disabled={busy || saving} onClick={() => setEverything(true)}><Download size={16} aria-hidden="true" />Download all my files</button>}
@@ -868,7 +870,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       {rolled?.canAccept && <div className="page-actions"><Menu label="Manage" trigger="primary" items={[{ label: 'Discard newer changes…', icon: <Trash2 size={16} />, danger: true, onSelect: () => void startDiscard() }]} /></div>}
       {ready && canEdit && <>
         <input ref={uploadInput} type="file" multiple hidden aria-label="Choose files to upload" onChange={e => { const chosen = Array.from(e.target.files ?? []); e.target.value = ''; void upload({ dirs: [], files: chosen.map(file => ({ dirs: [], file })) }); }} />
-        <input ref={againInput} type="file" hidden aria-label="Choose the file again" onChange={e => { const file = e.target.files?.[0], u = chooseFor.current; e.target.value = ''; if (!file || !u) return; forget(u); void upload({ dirs: [], files: [{ dirs: [], file }] }, folders.some(f => f.id === u.parent) ? u.parent : ''); }} />
+        <input ref={againInput} type="file" hidden aria-label="Choose the file again" onChange={e => { const file = e.target.files?.[0], u = chooseFor.current; e.target.value = ''; if (!file || !u) return; forget(u); void upload({ dirs: [], files: [{ dirs: [], file }] }, folderGone(u) ? '' : u.parent); }} />
         <input ref={folderInput} type="file" hidden aria-label="Choose folder to upload" {...{ webkitdirectory: '' }} onChange={e => { const chosen = e.target.files; if (chosen) { const tree = fromFolderInput(chosen); e.target.value = ''; void upload(tree); } }} />
       </>}
     </header>
