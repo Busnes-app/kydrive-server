@@ -2237,11 +2237,13 @@ export class VaultSession {
             await this.keyChanged(target);
             continue;
           }
-          // Once by itself for each key: people taken out one after another are as many new keys.
-          if (e instanceof Anew) { const key = s!.manifest.generation; await drop(); if (resealed === key) throw e.why ?? e; resealed = key; continue; }
+          // Sealed again once by itself for each key: people taken out one after another are as many new keys.
+          // Opening it again tells the witness of a new list of members that nobody told it of yet: without
+          // that every check here goes on with the old one, and the server refuses what is signed for it.
+          if (e instanceof Anew) { const key = s!.manifest.generation; await drop(); if (resealed === key) throw e.why ?? e; resealed = key; reopen = !!e.why; continue; }
           if (e instanceof Raced) {
             if (++races === RACES) throw e;
-            if (races > 1) s!.counted = false;
+            if (races > 1) { s!.counted = false; reopen = true; }
             await pause(Math.random() * RACE_MS * races);
             continue;
           }
