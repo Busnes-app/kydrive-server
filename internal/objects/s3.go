@@ -644,8 +644,8 @@ func ValidateS3(cfg S3Config) error {
 
 // NoncurrentRetention is how long the hosted bucket keeps an object version after a delete
 // marker hides it: ky-kubernetes cell/backup/lifecycle.xml expires noncurrent versions after
-// 35 days. It is the latest a hidden object's bytes leave storage, not a deletion receipt.
-const NoncurrentRetention = 35 * 24 * time.Hour
+// 32 days. It is the latest a hidden object's bytes leave storage, not a deletion receipt.
+const NoncurrentRetention = 32 * 24 * time.Hour
 
 // HidePrefix deletes every current object under an org prefix, inside the app prefix, with
 // plain deletes: each leaves a delete marker, and only the bucket lifecycle removes the
