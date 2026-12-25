@@ -427,6 +427,12 @@ export class FakeVault {
         return n.Note;
       }
       // As the adapter: the same sealed content under its number, however often it was signed.
+      case 'localSeal': if (this.locked) throw new Error('locked'); return toBase64(xor(enc.encode(JSON.stringify(input))));
+      case 'localOpen': {
+        const n = JSON.parse(dec.decode(xor(fromBase64(String(input.Sealed))))) as Record<string, unknown>;
+        if (this.locked || n.Vault !== input.Vault || n.Device !== input.Device) throw new Error('The note cannot be opened');
+        return n.Note;
+      }
       case 'treeHolds': { if (!this.confirmed) throw new Error('unconfirmed tree'); const held = this.held(String(input.file)); return held?.number === input.number && held?.digest === input.digest; }
       case 'signRevision': {
         if (!this.confirmed) throw new Error('unconfirmed tree');

@@ -1,8 +1,7 @@
 import { HttpError, bytes } from '../pages/drive/client';
-import { AckRequired } from './client';
+import { AckRequired, REMOVED, removedDevice } from './client';
 import { ClockWrong } from './bridge';
 import type { Item, VaultSession } from './client';
-import type { Histories } from './history';
 
 // "Download all my files": the newest version of every file in the workspaces the user ticks, each
 // workspace in a folder of its own. plan reads the lists, save fetches, checks and stores one file
@@ -95,7 +94,17 @@ const enter = async (s: VaultSession, { workspace, vault, accepted = [] }: Place
     go = () => s.acknowledge(e.ack);
   }
 };
+// sure is false for a place whose files have nothing earlier here to be compared with, until the person
+// said yes to that. The files view asks before it shows such a workspace; so nothing is saved from it
+// unasked either.
+const sure = (s: VaultSession, place: Place) => {
+  if (!s.assurance().reduced) return true;
+  if (!place.accepted?.includes('unknown')) return false;
+  s.confirmReduced();
+  return true;
+};
 const UNKNOWN = 'This device has nothing earlier to compare it with. Its files match what the witness holds now, but this can\'t show whether they are the newest.';
+const unsure = (place: Place): Problem => ({ path: place.name, reason: UNKNOWN, vault: place.vault, ask: 'unknown' });
 
 // plan opens each place and lists what will be saved. limit is the largest file this browser saves.
 export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause): Promise<Plan> {
@@ -109,11 +118,7 @@ export async function plan(s: VaultSession, places: Place[], limit: number, o: P
       out.closed.push({ path: place.name, reason: text(e), ...(e instanceof AckRequired && { vault: place.vault, ask: e.ack }) });
       continue;
     }
-    // The files view asks before it shows such a workspace; so nothing is saved from it unasked either.
-    if (s.assurance().reduced) {
-      if (!place.accepted?.includes('unknown')) { out.closed.push({ path: place.name, reason: UNKNOWN, vault: place.vault, ask: 'unknown' }); continue; }
-      s.confirmReduced();
-    }
+    if (!sure(s, place)) { out.closed.push(unsure(place)); continue; }
     const root = safeName(place.name, roots);
     if (root !== place.name) out.renamed.push({ from: place.name, to: root });
     out.folders.push([root]);
@@ -143,7 +148,7 @@ export type Progress = { files: number; bytes: number; name: string; waiting: bo
 export type Options = { done: Done; keep: (done: Done) => Promise<void>; stopped: () => boolean; on: (p: Progress) => void; wait?: (seconds: number) => Promise<void> };
 
 export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Promise<Report> {
-  const report: Report = { saved: 0, earlier: 0, total: p.files.length + p.problems.length, problems: [...p.problems], closed: p.closed, renamed: [...p.renamed], stopped: '' };
+  const report: Report = { saved: 0, earlier: 0, total: p.files.length + p.problems.length, problems: [...p.problems], closed: [...p.closed], renamed: [...p.renamed], stopped: '' };
   const progress: Progress = { files: 0, bytes: 0, name: '', waiting: false };
   const show = (change: Partial<Progress>) => o.on({ ...Object.assign(progress, change) });
   let kept = Date.now();
@@ -173,7 +178,8 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
           await s.reachable(f.vault);
         }, pause, turns).catch(x => {
           // A refusal: the account, this browser or the workspace has no access any more.
-          throw x instanceof HttpError && x.status === 401 && x.wipe !== true && x.message !== 'device_wipe_pending' ? new Stopped('Your sign-in ended. Sign in again, then start the download again: it goes on where it stopped.')
+          throw removedDevice(x) ? new Stopped(REMOVED)
+            : x instanceof HttpError && x.status === 401 ? new Stopped('Your sign-in ended. Sign in again, then start the download again: it goes on where it stopped.')
             : x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
         });
         if (!outage && --tries === 0) return e instanceof HttpError ? 'The server could not send its content.' : 'Its content is damaged or incomplete.';
@@ -198,17 +204,26 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       report.earlier += mine.length - left.length;
       show({ files: progress.files + mine.length - left.length, bytes: progress.bytes + mine.filter(f => saved(o.done, f)).reduce((n, f) => n + (f.item.size ?? 0), 0) });
       if (!left.length) continue;
-      await patient(s, () => enter(s, p.places[vault]), pause);
+      // Opened again, it may have lost what plan compared it with: then it is asked about again.
+      const place = p.places[vault];
+      await patient(s, () => enter(s, place), pause);
+      if (!sure(s, place)) { report.closed.push(unsure(place)); continue; }
       await pass(left);
       if (!failed.length) continue;
       // Someone may have changed or deleted these files since they were listed: look again, once.
       const again = failed.splice(0);
-      await patient(s, () => enter(s, p.places[vault]), pause);
+      await patient(s, () => enter(s, place), pause);
+      if (!sure(s, place)) {
+        report.closed.push(unsure(place));
+        for (const { f, reason } of again) report.problems.push({ path: f.shown, reason });
+        continue;
+      }
       const now = new Map(s.all().map(i => [i.id, i]));
       const changed: Wanted[] = [];
       for (const { f, reason } of again) {
         const item = now.get(f.item.id);
         if (!item || item.state !== 'live') report.problems.push({ path: f.shown, reason: 'It was deleted during the download.' });
+        else if (item.latest < f.item.latest) report.problems.push({ path: f.shown, reason: 'Only an older version than the one listed is there now.' });
         else if (item.latest !== f.item.latest) changed.push({ ...f, item });
         else report.problems.push({ path: f.shown, reason });
       }
@@ -363,8 +378,15 @@ export function intoZips(limit: number, give: (zip: Blob, number: number) => Pro
   };
 }
 
-// The record of what is saved lives beside the kept histories: a wipe forgets it with them.
-export const doneStore = (held: Histories, user: string, how: 'folder' | 'zip') => ({
-  get: async (): Promise<Done> => { const v = await held.get(user, 'export-' + how).catch(() => null); return v && typeof v === 'object' ? v as Done : {}; },
-  put: async (done: Done) => { await held.put(user, 'export-' + how, done).catch(() => {}); },
+// The record of what is saved lives beside the kept histories: a wipe forgets it with them. It stays
+// after a sign-out, so that the download goes on after the next sign-in, and it holds names: so it is
+// sealed under the account's key.
+export const doneStore = (s: VaultSession, how: 'folder' | 'zip') => ({
+  get: async (): Promise<Done> => {
+    try {
+      const v: unknown = JSON.parse(s.openNote(String(await s.kept.get(s.user, 'export-' + how))));
+      return v && typeof v === 'object' ? v as Done : {};
+    } catch { return {}; }
+  },
+  put: async (done: Done) => { try { await s.kept.put(s.user, 'export-' + how, s.sealNote(JSON.stringify(done))); } catch { /* the next one is kept */ } },
 });

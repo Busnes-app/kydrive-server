@@ -17,14 +17,16 @@ export function session(v: unknown): v is Session { return record(v) && typeof v
 // UploadInterrupted keeps the session so Retry resumes instead of starting over.
 export class UploadInterrupted extends Error { constructor(readonly session: Session) { super('Upload interrupted; retry to resume'); } }
 
-type Options = { chunk?: number; retries?: number; wait?: (ms: number) => Promise<void>; clock?: () => number; onPaused?: (paused: boolean) => void };
+// before is asked before each request that writes, and stops the upload by throwing.
+type Options = { chunk?: number; retries?: number; wait?: (ms: number) => Promise<void>; clock?: () => number; onPaused?: (paused: boolean) => void; before?: () => void };
 const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
 // whenActive sends a request again until the org is active. The refusal changed nothing.
-async function whenActive(send: () => Promise<Response>, { wait = pause, onPaused }: Options): Promise<Response> {
+async function whenActive(send: () => Promise<Response>, { wait = pause, onPaused, before }: Options): Promise<Response> {
   let paused = false;
   try {
     for (;;) {
+      before?.();
       const r = await send();
       if (!await orgStopped(r)) return r;
       if (!paused) onPaused?.(paused = true);
@@ -44,18 +46,19 @@ export async function startUpload(workspace: string, parent: string, f: File, ta
 }
 
 // chunk is the largest chunk sent (CHUNK by default); clock is for tests.
-export async function sendUpload(s: Session, f: File, onProgress: (done: number) => void, { chunk = CHUNK, retries = 3, wait = pause, clock = Date.now, onPaused }: Options = {}): Promise<DriveFile> {
+export async function sendUpload(s: Session, f: File, onProgress: (done: number) => void, { chunk = CHUNK, retries = 3, wait = pause, clock = Date.now, onPaused, before }: Options = {}): Promise<DriveFile> {
   const url = `/api/drive/upload-sessions/${s.id}`;
   const least = Math.min(MIN_CHUNK, chunk);
   let offset = s.received, failures = 0, size = least;
   onProgress(offset);
   while (offset < s.size) {
+    before?.(); // out of the try below, which takes an error for a lost connection
     const end = Math.min(offset + size, s.size);
     const began = clock();
     let r: Response | undefined;
     try {
       const from = offset;
-      r = await whenActive(() => secureFetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes ${from}-${end - 1}/${s.size}`, 'Content-Type': 'application/octet-stream' }, body: f.slice(from, end) }), { wait, onPaused });
+      r = await whenActive(() => secureFetch(url, { method: 'PUT', headers: { 'Content-Range': `bytes ${from}-${end - 1}/${s.size}`, 'Content-Type': 'application/octet-stream' }, body: f.slice(from, end) }), { wait, onPaused, before });
     } catch { /* no answer: retried below */ }
     if (!r || transient(r.status)) {
       // Too slow or cut off: start small again, from wherever the server got to.
@@ -72,7 +75,7 @@ export async function sendUpload(s: Session, f: File, onProgress: (done: number)
     offset = end; failures = 0;
     onProgress(offset);
   }
-  const done = await response(await whenActive(() => secureFetch(`${url}/complete`, { method: 'POST' }), { wait, onPaused }));
+  const done = await response(await whenActive(() => secureFetch(`${url}/complete`, { method: 'POST' }), { wait, onPaused, before }));
   if (!file(done)) throw new Error('Invalid upload response');
   return done;
 }
