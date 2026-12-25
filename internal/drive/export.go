@@ -8,8 +8,10 @@ import (
 	"time"
 )
 
-// orgExportSchema is drive schema 63: whether KyIdentity's list lets the members of an org that is
-// not active sign in to take their data out (suitedir.Org.Export), and whether a device was linked
+// orgExportSchema is drive schema 63: the revision of the entry in KyIdentity's list that lets the members
+// of an org that is not active sign in to take their data out (suitedir.Org.Export), 0 for none; it counts
+// only while the org is at that revision, so a server that doesn't know the column ends it with the next
+// entry. And whether a device was linked
 // from such a sign-in. The device keeps that itself: its session's row may go before it does.
 // export_until is when that ends because the org is deleted (Unix seconds), 0 while unknown.
 // The index lets an erasure read the shares of one workspace alone (heirShares).
@@ -56,6 +58,12 @@ func exportSessionSQL(session string) string {
 	return `EXISTS(SELECT 1 FROM sessions xs WHERE xs.token_hash=` + session + ` AND xs.export_only)`
 }
 
+// liveExportSQL is true when it also has no logout's fence. What a new device is asks exportSessionSQL: one
+// that a logout is just ending must never pass for an ordinary sign-in.
+func liveExportSQL(session string) string {
+	return `EXISTS(SELECT 1 FROM sessions WHERE sessions.token_hash=` + session + ` AND sessions.export_only AND NOT ` + SessionFencedSQL + `)`
+}
+
 // ExportPrincipal is the sole exception to activePrincipal: an active member whose org is
 // scheduled for deletion, or suspended while KyIdentity still allows the export, enabled for Drive
 // and freshly mirrored. It grants no ordinary access.
@@ -81,7 +89,7 @@ func (s *Store) ExportUntil(ctx context.Context, user string) (time.Time, error)
 func ExportPrincipalSQL(user string) string { return exportPrincipal(user) }
 
 func exportPrincipal(user string) string {
-	return `(` + multiTenantSQL + ` AND EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=` + user + ` AND u.status='active' AND ` + orgStanding("o", `(o.status='deletion_scheduled' OR o.status='suspended' AND o.export_allowed=1)`) + `))`
+	return `(` + multiTenantSQL + ` AND EXISTS(SELECT 1 FROM users u JOIN drive_orgs o ON o.id=u.org_id WHERE u.id=` + user + ` AND u.status='active' AND ` + orgStanding("o", `(o.status='deletion_scheduled' OR o.status='suspended' AND o.export_allowed>0 AND o.export_allowed=o.revision)`) + `))`
 }
 
 // PersonalExport is a snapshot of the caller's own My files, including trash and every

@@ -18,7 +18,8 @@ Added
   encrypted keeps its zip file. The same page opens for a suspended organization while KyIdentity's
   list says its people may export (`export` in `/api/suite/orgs`; 30 days after a plan ends or is
   refunded, and while a payment is late). Nothing can be changed there: the browser is linked for
-  reading only, and only until the sign-in ends, after one hour. The page still checks the files
+  reading only, and only until the sign-in ends, after one hour or when KyIdentity says that
+  the organization is stopped. The page still checks the files
   against the person's other devices, and names the day on which the account is deleted when
   KyIdentity gives it. A folder that a restore closed is refused as a whole, with a text that says
   so. Database schema 63; needs a KyIdentity with the export sign-in for suspended organizations,

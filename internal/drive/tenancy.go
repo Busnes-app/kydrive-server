@@ -706,9 +706,9 @@ func (s *Store) applyOrgs(ctx context.Context, orgs []suitedir.Org, next int64, 
 				}
 				continue
 			}
-			exported, until := 0, int64(0)
+			exported, until := int64(0), int64(0)
 			if o.Export {
-				exported = 1
+				exported = o.Revision
 				for _, d := range dates {
 					until = max(until, d.Deleted[o.ID])
 				}

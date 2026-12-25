@@ -196,6 +196,10 @@ type SessionStore interface {
 	// A non-empty org limits it to accounts in that org, and returns how many of the sid's
 	// sessions it left because their account is elsewhere. token is spent as EndSSOSubject's.
 	EndSSOSession(ctx context.Context, sid, org string, fenceUntil time.Time, token LogoutToken) (otherOrg int, err error)
+	// EndExportSignIns ends the export-only sessions in org of the KyIdentity sign-in sid, or with none of
+	// every one of subject from before cutoff, and until fenceUntil refuses one still being made from them.
+	// Nothing else ends. It returns how many did.
+	EndExportSignIns(ctx context.Context, sid, subject, org string, cutoff, fenceUntil time.Time) (int64, error)
 	// NoteLogout records until then that a stopped org's logout of subject was carried out;
 	// LogoutNoted reports whether one is. notice is the sid it names, "" for the whole account, or
 	// what the caller calls another kind.
