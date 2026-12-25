@@ -130,7 +130,7 @@ const enter = async (s: VaultSession, { workspace, vault, accepted = [] }: Place
     if (!left.delete(question(e))) throw e;
     go = open;
     if (e instanceof AckRequired) go = () => s.acknowledge(e.ack);
-    else if (e instanceof PinChanged) s.forgetPin('key', e.id);
+    else if (e instanceof PinChanged) s.acceptKey(e.id, e.fingerprint);
     else await s.recheck(vault);
   }
 };
