@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -301,7 +302,7 @@ func inBucket(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	defer db.Close()
-	has, _, err := storedLookup(cfg)
+	files, err := storedFiles(cfg)
 	if err != nil {
 		return err
 	}
@@ -309,21 +310,21 @@ func inBucket(ctx context.Context, cfg *config.Config) error {
 	defer stop()
 	asked, found := 0, 0
 	var failed error
-	_, err = drive.FindMissing(ctx, db, cfg.Database.Driver != "sqlite", time.Millisecond, func(ctx context.Context, s drive.Stored) (bool, error) {
-		ok, err := has(ctx, s)
-		if err != nil {
+	_, err = drive.FindMissing(ctx, db, cfg.Database.Driver != "sqlite", time.Millisecond, 1, func(ctx context.Context, s drive.Stored) (int64, error) {
+		disk, err := files.size(ctx, s)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			failed = err
 			stop()
-			return false, err
+			return 0, err
 		}
-		if asked++; ok {
+		if asked++; err == nil {
 			found++
 		}
 		if asked == bucketSample {
 			stop()
 		}
-		return true, nil
-	}, func(drive.Stored) {}, func(drive.Stored, error) {})
+		return disk, err
+	}, func(drive.Stored, int64) {}, func(drive.Stored, error) {})
 	switch {
 	case failed != nil:
 		return errors.New("cannot look into the file storage: " + qmark.LogText(failed))
