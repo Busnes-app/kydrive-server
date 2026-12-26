@@ -1,6 +1,7 @@
 package drive_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -194,7 +195,8 @@ func TestRecoveryChainPastTheOldLimit(t *testing.T) {
 	}
 }
 
-// Only the newest row keeps a keyring envelope: a rotation takes the older ciphertext with it.
+// Only the newest row keeps a keyring envelope: a rotation takes the older ciphertext with it. A record
+// registered without one takes it from a retry, and keeps the first it got.
 func TestRecoveryKeyringEnvelopeLivesOnTheNewestRow(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -215,8 +217,13 @@ func TestRecoveryKeyringEnvelopeLivesOnTheNewestRow(t *testing.T) {
 	first, second := recoveryMust(vaultclient.GenerateRecoveryKey()), recoveryMust(vaultclient.GenerateRecoveryKey())
 	envelope := append([]byte{1}, make([]byte, 40)...)
 	up := recoveryMust(vaultclient.RegisterRecovery(drive.DefaultOrg, "enveloped", identity, first))
-	if err := d.CommitVaultRecovery(ctx, "enveloped", drive.VaultRecovery{Record: up.Record, Copy: up.Copy, Envelope: envelope}); err != nil {
-		t.Fatal(err)
+	for i, c := range []struct{ send, want []byte }{{nil, nil}, {envelope, envelope}, {append([]byte{1}, make([]byte, 50)...), envelope}, {nil, envelope}} {
+		if err := d.CommitVaultRecovery(ctx, "enveloped", drive.VaultRecovery{Record: up.Record, Copy: up.Copy, Envelope: c.send}); err != nil {
+			t.Fatal(err)
+		}
+		if got := recoveryMust(d.VaultRecoveryCopy(ctx, "enveloped")); !bytes.Equal(got.Envelope, c.want) {
+			t.Fatalf("envelope after registration %d: %x, want %x", i+1, got.Envelope, c.want)
+		}
 	}
 	rotated := recoveryMust(vaultclient.RotateRecovery(up.Record, identity, first, second))
 	if err := d.CommitVaultRecovery(ctx, "enveloped", drive.VaultRecovery{Record: rotated.Record, Copy: rotated.Copy}); err != nil {

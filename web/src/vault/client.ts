@@ -904,10 +904,11 @@ export class VaultSession {
     const enrolled = await this.link(approve);
     return this.keep(enrolled, this.b.call<string>('keepKey', { Passphrase: passphrase, Sealed: sealed }));
   }
-  private async keep(enrolled: 'new' | 'existing', kept: string): Promise<string | null> {
+  // keep stores this browser's key, sealed for its new link. register: the server has no recovery key for it.
+  private async keep(enrolled: 'new' | 'existing', kept: string, register = enrolled === 'new'): Promise<string | null> {
     if (enrolled === 'existing') await this.checkEnrolled(this.b.call<Key>('publicKey'));
     // The mark first: with full storage, a key saved without it would never reach the server.
-    if (enrolled === 'new' && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
+    if (register && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
     localStorage.setItem(keyName(this.user), kept);
     this.enter(kept);
     return this.isUnfinished() ? this.finish() : null;
@@ -919,8 +920,8 @@ export class VaultSession {
 
   // relinkHosted replaces a linked device the server no longer knows (a rebuilt server, a removed
   // device): it links this browser again, then restores the account key from the keyring-held
-  // recovery copy. When the server holds no key, it gets the one saved here (keptHosted), or a new
-  // one if that does not open. Hosted only. The old local key
+  // recovery copy. When the server holds no copy that the keyring opens, the key saved here stays
+  // (keptHosted). When it holds no key, it gets that one, or a new one if that does not open. Hosted only. The old local key
   // is never deleted unless the server's copy has been restored: on restore it is replaced only
   // once the recovery copy opened, the account and the enrolled key matched and the new key is
   // stored (restoreStaged); before a new key is made it is archived (archiveDevice), so
@@ -939,7 +940,12 @@ export class VaultSession {
       await this.createKeyHosted();
       return;
     }
-    const copy = await this.api('GET', '/api/vault-recovery');
+    const copy = await this.api('GET', '/api/vault-recovery').catch(e => { if (e instanceof HttpError && e.status === 404) return null; throw e; });
+    if (!record(copy) || typeof copy.keyring_envelope !== 'string') {
+      // The keyring opens no copy of the account's key, so this browser's own may be the only one.
+      const kept = await this.keptHosted();
+      if (kept) { await this.keep('existing', kept, copy === null); return; }
+    }
     await this.restoreStaged(copy, await this.keyringRecovery(copy));
   }
   // keptHosted is this browser's key sealed again for its new link, or null when it does not open.

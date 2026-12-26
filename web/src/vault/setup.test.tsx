@@ -294,3 +294,45 @@ it('needs the browser\'s locks to set up encryption', async () => {
   await expect(s.createKey(PASSPHRASE)).rejects.toThrow(/Use a current browser/);
   expect(localStorage.getItem(KEY)).toBeNull();
 });
+
+it.each([[503], [429]])('self-hosted: "Create encryption key" goes on with the same key after a %s, without a reload', async status => {
+  const bound = page();
+  await press('Set up encryption');
+  await screen.findByLabelText('Passphrase again');
+  let refuse = true;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) =>
+    refuse && String(input) === '/api/vault-recovery' ? Response.json({ error: 'The server is busy' }, { status }) : fake.fetch(input, init));
+  type('Passphrase', PASSPHRASE); type('Passphrase again', PASSPHRASE);
+  await press('Create encryption key');
+  expect(await screen.findByText('The server is busy')).toBeTruthy();
+  const saved = localStorage.getItem(KEY);
+  expect(saved).toBeTruthy();
+  refuse = false;
+  await press('Create encryption key');
+  expect((await screen.findByLabelText('Recovery key')).textContent).toBe(RECOVERY);
+  expect(localStorage.getItem(KEY)).toBe(saved);
+  expect(fake.keys.get('u1')).toEqual(OURS);
+  expect(approvals()).toBe(1);
+  await press('I saved my recovery key');
+  await waitFor(() => expect(bound).toHaveBeenCalled());
+});
+
+// The recovery key was registered without the keyring and never confirmed: the keyring holds it from
+// the first hosted sign-in on, so another browser can restore from it.
+it('an unconfirmed recovery key goes under the account key when a browser with a passphrase moves to it', async () => {
+  const s = session(fake, false);
+  await s.link(approve);
+  expect(await s.createKey(PASSPHRASE)).toBe(RECOVERY);
+  expect(fake.recoveryBody!.keyring_envelope).toBeUndefined();
+  fake.newPage();
+  const moved = session(fake, true);
+  expect(moved.needsPassphrase()).toBe(true);
+  expect(await moved.adoptPassphrase(PASSPHRASE)).toBeNull();
+  expect(new Set(fake.recoveryPosts.map(p => JSON.stringify((JSON.parse(p) as { record: unknown }).record))).size).toBe(1); // the same record
+  expect(localStorage.getItem(PENDING)).toBeNull();
+  localStorage.clear(); fake.newPage();
+  const other = session(fake, true);
+  expect(await other.link(approve)).toBe('existing');
+  await other.restoreHosted();
+  expect(openKey()).toEqual(OURS);
+});

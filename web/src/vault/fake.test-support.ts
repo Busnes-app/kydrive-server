@@ -71,6 +71,8 @@ export class FakeVault {
   loseRecoveryReply = false;
   // failRecoveryPost drops the next registration before the server has it.
   failRecoveryPost = false;
+  // lostRecovery: the server has no recovery record of the account.
+  lostRecovery = false;
   // badRecoveryCopy makes recoveryRestore refuse, as a copy the recovery key does not open.
   badRecoveryCopy = false;
   // restoreAs makes recoveryRestore yield a key of that account (a recovery copy of someone else).
@@ -643,13 +645,15 @@ export class FakeVault {
       // As drive.CommitVaultRecovery: it enrols the key of an account that has none.
       const { key } = (text() as unknown as { record: { key: { recipient: string; signing: string } } }).record, now = this.keys.get(this.user);
       if (now && JSON.stringify(now) !== JSON.stringify(key)) return json({ error: 'Vault state conflict' }, 409);
-      this.keys.set(this.user, key);
+      this.keys.set(this.user, key); this.lostRecovery = false;
       this.recoveryPosts.push(dec.decode(body));
-      this.recoveryBody = JSON.parse(dec.decode(body)) as { keyring_envelope?: string };
+      // As the server: the same record again keeps the envelope it has.
+      const sent = JSON.parse(dec.decode(body)) as { record?: unknown; keyring_envelope?: string }, had = this.recoveryBody as typeof sent | null;
+      this.recoveryBody = had?.keyring_envelope && JSON.stringify(had.record) === JSON.stringify(sent.record) ? had : sent;
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
       return json(null, 204);
     }
-    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
+    if (path === '/api/vault-recovery') return this.lostRecovery ? json({ error: 'Not found' }, 404) : json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
     if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
       const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
       if (q.get('after') === '0') return chain.length ? json({ records: chain, more: false }) : json({ error: 'Not found' }, 404);

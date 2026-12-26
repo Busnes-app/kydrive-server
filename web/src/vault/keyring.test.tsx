@@ -667,9 +667,27 @@ describe('hosted EncryptedDrive', () => {
     expect(bound).not.toHaveBeenCalled();
   });
 
-  it('keeps the local key when the server copy cannot be opened with the keyring key', async () => {
-    // A recovery copy registered before the keyring has no envelope.
-    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.recoveryBody = null; });
+  // A recovery copy registered before the keyring has no envelope; an account whose key an earlier
+  // version enrolled alone has no copy at all.
+  it.each([['no copy under the account key', false], ['no copy', true]])('goes on with the key saved here when the server has %s', async (_, lost) => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.recoveryBody = null; fake.lostRecovery = lost; fake.recoveryPosts.length = 0; });
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    expect(calls).toMatchObject({ approve: 1, restore: 0, create: 0 });
+    expect(localStorage.getItem('kydrive-vault-key:u1')).not.toBe(before.key); // the same one, sealed for the new link
+    expect(localStorage.getItem('kydrive-vault-local:u1')).toBe(before.local);
+    // Only an account without a recovery key gets one, which the keyring opens.
+    expect(fake.recoveryPosts).toHaveLength(lost ? 1 : 0);
+    expect(!!(fake.recoveryBody as { keyring_envelope?: string } | null)?.keyring_envelope).toBe(lost);
+    expect(localStorage.getItem(PENDING)).toBeNull();
+    noPassphrase();
+  });
+
+  it.each([[false], [true]])('keeps the local key when neither it nor a server copy opens with the keyring key (no copy: %s)', async lost => {
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => {
+      fake.recoveryBody = null; fake.lostRecovery = lost;
+      const real = fake.bridge.call;
+      fake.bridge.call = <T,>(action: string, input?: unknown): T => { if (action === 'keepKey') throw new Error('Could not unlock the browser vault key'); return real<T>(action, input); };
+    });
     expect(await screen.findByText(/not saved under your account key/)).toBeTruthy();
     expect(calls).toMatchObject({ approve: 1, restore: 0, create: 0 });
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBe(before.key);
