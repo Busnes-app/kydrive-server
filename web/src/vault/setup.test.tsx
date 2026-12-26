@@ -317,9 +317,12 @@ it.each([[503], [429]])('self-hosted: "Create encryption key" goes on with the s
   await waitFor(() => expect(bound).toHaveBeenCalled());
 });
 
-// The recovery key was registered without the keyring and never confirmed: the keyring holds it from
-// the first hosted sign-in on, so another browser can restore from it.
-it('an unconfirmed recovery key goes under the account key when a browser with a passphrase moves to it', async () => {
+// The recovery key was registered without the keyring and never confirmed. The server adds nothing to a
+// record it has, so the browser follows it with a rotated one, and another browser restores from that,
+// also when an answer was lost or the server was busy in between.
+it.each([
+  ['at once', undefined], ['after the rotation\'s answer was lost', 'POST'], ['after the look for the envelope was refused', 'GET'],
+] as const)('an unconfirmed recovery key goes under the account key when a browser with a passphrase moves to it, %s', async (_, cut) => {
   const s = session(fake, false);
   await s.link(approve);
   expect(await s.createKey(PASSPHRASE)).toBe(RECOVERY);
@@ -327,12 +330,39 @@ it('an unconfirmed recovery key goes under the account key when a browser with a
   fake.newPage();
   const moved = session(fake, true);
   expect(moved.needsPassphrase()).toBe(true);
-  expect(await moved.adoptPassphrase(PASSPHRASE)).toBeNull();
-  expect(new Set(fake.recoveryPosts.map(p => JSON.stringify((JSON.parse(p) as { record: unknown }).record))).size).toBe(1); // the same record
+  let posts = 0, over = false;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) !== '/api/vault-recovery' || over) return fake.fetch(input, init);
+    if (init?.method === 'POST') { const r = await fake.fetch(input, init); if (++posts === 2 && cut === 'POST') { over = true; throw new TypeError('network'); } return r; }
+    if (cut !== 'GET') return fake.fetch(input, init);
+    over = true;
+    return Response.json({ error: 'Too many attempts' }, { status: 429 });
+  });
+  if (cut === 'POST') await expect(moved.adoptPassphrase(PASSPHRASE)).rejects.toThrow();
+  else expect(await moved.adoptPassphrase(PASSPHRASE)).toBeNull();
+  if (cut) {
+    expect(localStorage.getItem(PENDING)).toBeTruthy();
+    fake.newPage();
+    await session(fake, true).unlockHosted();
+  }
   expect(localStorage.getItem(PENDING)).toBeNull();
+  expect(fake.recoveryBody!.keyring_envelope).toBeTruthy();
+  const records = fake.recoveryPosts.map(r => (JSON.parse(r) as { record: { sequence: number } }).record.sequence);
+  expect([...new Set(records)]).toEqual([1, 2]); // one rotation, however often it was asked
   localStorage.clear(); fake.newPage();
   const other = session(fake, true);
   expect(await other.link(approve)).toBe('existing');
   await other.restoreHosted();
   expect(openKey()).toEqual(OURS);
+});
+
+it('a registration whose answer was lost is not followed by a rotation when it carried the envelope', async () => {
+  const s = session(fake, true);
+  await s.link(approve);
+  fake.loseRecoveryReply = true;
+  await expect(s.createKeyHosted()).rejects.toThrow();
+  fake.newPage();
+  await session(fake, true).unlockHosted();
+  expect(localStorage.getItem(PENDING)).toBeNull();
+  expect(fake.recoveryPosts.map(r => (JSON.parse(r) as { record: { sequence: number } }).record.sequence)).toEqual([1, 1]);
 });

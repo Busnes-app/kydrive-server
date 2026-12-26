@@ -706,8 +706,9 @@ export class VaultSession {
   // the person confirms that they saved it (recoverySaved), so a reload before that shows it again.
   // null: another device has registered a newer one since, or the server can't take it now and may not
   // have it any more, so there is nothing to confirm yet. Also null with a keyring: it holds the key,
-  // so there is nothing to save. It runs under the setup lock (register).
-  private async registerRecovery(): Promise<string | null> {
+  // so there is nothing to save. It runs under the setup lock (register). rotated: the pending one was
+  // just made to carry the keyring's envelope.
+  private async registerRecovery(rotated = false): Promise<string | null> {
     const enrolled = await this.isEnrolled();
     const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
     const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
@@ -724,9 +725,30 @@ export class VaultSession {
       this.recoverySaved();
       return null;
     }
-    if (this.keys) { this.recoverySaved(); return null; }
+    if (this.keys) {
+      // A record that the server had before keeps no envelope sent with it again: the server could not
+      // tell who made it. So a rotation, which only the account's key signs, brings the envelope.
+      try { if (sealed && !rotated && !await this.hasEnvelope()) return await this.rotateRecovery(sealed); } catch (e) {
+        if (e instanceof HttpError && e.status === 429) return null; // the next opening goes on
+        throw e;
+      }
+      this.recoverySaved();
+      return null;
+    }
     try { localStorage.setItem(pendingName(this.user), SENT + made.sealed); } catch { /* storage full: it stays as not sent */ }
     return made.recovery;
+  }
+  private async hasEnvelope(): Promise<boolean> {
+    const has = await this.api('GET', '/api/vault-recovery');
+    return record(has) && typeof has.keyring_envelope === 'string';
+  }
+  // rotateRecovery puts a new recovery key in place of the pending one, kept as that was until the
+  // server has it.
+  private rotateRecovery(sealed: string): Promise<string | null> {
+    const next = this.b.call<{ sealed: string }>('recoveryCreate', { Sealed: sealed, Rotate: true });
+    if (typeof next.sealed !== 'string' || !next.sealed) throw invalid();
+    localStorage.setItem(pendingName(this.user), SENT + next.sealed);
+    return this.registerRecovery(true);
   }
   // serverHasRecovery is true only if the server holds exactly this registration: one that was
   // restored from a backup may have lost it.

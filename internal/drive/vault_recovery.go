@@ -116,8 +116,7 @@ func fillRecoveryEras(ctx context.Context, tx *sql.Tx) error {
 
 // CommitVaultRecovery registers, rotates or (signed by the enrolled recovery key) replaces
 // the caller's account key. The first registration also enrols the key it names, unless an
-// older client enrolled it before. A retry of the newest record succeeds unchanged, but for an
-// envelope that the record was registered without: it is kept with it, and never replaces one.
+// older client enrolled it before. A retry of the newest record succeeds unchanged.
 func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRecovery) error {
 	if !vault.ValidRecoveryCopy(in.Copy, in.Record.Copy) || !validKeyringEnvelope(in.Envelope) {
 		return vault.ErrInvalid
@@ -144,12 +143,7 @@ func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRe
 			return err
 		}
 		if before != nil && before.Hash() == in.Record.Hash() {
-			if len(in.Envelope) == 0 {
-				return nil
-			}
-			_, err := tx.ExecContext(ctx, `UPDATE drive_vault_recovery SET keyring_envelope=? WHERE org_id=? AND user_id=? AND sequence=? AND keyring_envelope=''`,
-				base64.StdEncoding.EncodeToString(in.Envelope), org, user, in.Record.Sequence)
-			return err
+			return nil
 		}
 		if size += int64(len(body)); size > MaxRecoveryChainBytes {
 			return vault.ErrConflict

@@ -34,6 +34,7 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   for a server that no longer knows the old one, only for the same account (`TestKeepKey`).
   `replay` returns `Session.Replay`'s batches for the server's head, once `openVault` opened the
   records this browser kept.
+- `recoveryCreate` with `Rotate` follows the pending record it is given (`Sealed`) with a new recovery key.
 - `recoveryRestore` restores only the linked account's copy and seals it like `createKey`.
 - The feed log: `treeFeed` returns the current epoch's head, the epochs the feed holds and their
   logs plus the next one's, `treeFeedLog` names one epoch's log, `treeCheckFeed` takes a

@@ -455,7 +455,7 @@ export class FakeVault {
       case 'safetyNumber': return `sn:${[String(input.A), String(input.B)].sort().join(':')}`;
       case 'recoveryCreate': {
         // A sealed pending copy gives back the same key and registration; else a new one.
-        const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
+        const n = input?.Sealed && !input.Rotate ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
         return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n, key: this.bridge.call('publicKey') }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
       }
       // As the adapter: only while it holds no key.
@@ -645,11 +645,12 @@ export class FakeVault {
       // As drive.CommitVaultRecovery: it enrols the key of an account that has none.
       const { key } = (text() as unknown as { record: { key: { recipient: string; signing: string } } }).record, now = this.keys.get(this.user);
       if (now && JSON.stringify(now) !== JSON.stringify(key)) return json({ error: 'Vault state conflict' }, 409);
-      this.keys.set(this.user, key); this.lostRecovery = false;
+      this.keys.set(this.user, key);
       this.recoveryPosts.push(dec.decode(body));
-      // As the server: the same record again keeps the envelope it has.
+      // As the server: the same record again changes nothing, also not the envelope.
       const sent = JSON.parse(dec.decode(body)) as { record?: unknown; keyring_envelope?: string }, had = this.recoveryBody as typeof sent | null;
-      this.recoveryBody = had?.keyring_envelope && JSON.stringify(had.record) === JSON.stringify(sent.record) ? had : sent;
+      this.recoveryBody = had && !this.lostRecovery && JSON.stringify(had.record) === JSON.stringify(sent.record) ? had : sent;
+      this.lostRecovery = false;
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
       return json(null, 204);
     }
