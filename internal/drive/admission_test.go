@@ -151,6 +151,208 @@ func TestCompletionAdmissionIsFairAcrossOrgs(t *testing.T) {
 	lease(t, a3).done()
 }
 
+// With several slots free, each goes to whichever of the first waiters asks, not to the oldest alone:
+// a2 takes one while a1 is still between two polls. a3 is behind both and leaves a1's for it.
+func TestCompletionAdmissionGivesEveryFreeSlot(t *testing.T) {
+	t.Parallel()
+	st, _, _ := fixture(t)
+	d := st.Drive()
+	polls := newStepped()
+	d.SetAdmission(drive.Admission{Cell: 4, Org: 2, Queue: 16, Wait: time.Minute, WaitFor: polls.wait})
+	h1, h2 := lease(t, admitAsync(d, "org-a", "h1")), lease(t, admitAsync(d, "org-a", "h2"))
+	a1 := admitAsync(d, "org-a", "a1")
+	polls.waits(t, "a1", a1)
+	a2 := admitAsync(d, "org-a", "a2")
+	polls.waits(t, "a2", a2)
+	a3 := admitAsync(d, "org-a", "a3")
+	polls.waits(t, "a3", a3)
+	h1.done()
+	polls.poll(t, "a2") // one slot is free, and it is a1's
+	polls.waits(t, "a2", a2)
+	h2.done()
+	polls.poll(t, "a3")
+	polls.waits(t, "a3", a3)
+	polls.poll(t, "a2")
+	second := lease(t, a2)
+	polls.poll(t, "a3") // the slot that is left is a1's
+	polls.waits(t, "a3", a3)
+	polls.poll(t, "a1")
+	lease(t, a1).done()
+	polls.poll(t, "a3")
+	lease(t, a3).done()
+	second.done()
+}
+
+// Free slots are shared between orgs one by one: with two free, each org gets one, though org-a has
+// waited longer with both of its uploads.
+func TestCompletionAdmissionSharesFreeSlotsAcrossOrgs(t *testing.T) {
+	t.Parallel()
+	st, _, _ := fixture(t)
+	d := st.Drive()
+	polls := newStepped()
+	d.SetAdmission(drive.Admission{Cell: 2, Org: 2, Queue: 16, Wait: time.Minute, WaitFor: polls.wait})
+	h1, h2 := lease(t, admitAsync(d, "org-h", "h1")), lease(t, admitAsync(d, "org-h", "h2"))
+	a1 := admitAsync(d, "org-a", "a1")
+	polls.waits(t, "a1", a1)
+	a2 := admitAsync(d, "org-a", "a2")
+	polls.waits(t, "a2", a2)
+	b1 := admitAsync(d, "org-b", "b1")
+	polls.waits(t, "b1", b1)
+	h1.done()
+	h2.done()
+	polls.poll(t, "a2")
+	polls.waits(t, "a2", a2)
+	polls.poll(t, "a1")
+	first := lease(t, a1)
+	polls.poll(t, "a2")
+	polls.waits(t, "a2", a2)
+	polls.poll(t, "b1")
+	lease(t, b1).done()
+	polls.poll(t, "a2")
+	lease(t, a2).done()
+	first.done()
+}
+
+// One org has 30 uploads waiting, another comes with one: the next free slot is the newcomer's, no
+// matter who asks first, and all servers together never hand out more than the caps.
+func TestManyWaitingUploadsLeaveAnotherOrgItsTurn(t *testing.T) {
+	t.Parallel()
+	o := multiTenant(t)
+	d := o.d
+	d2, err := drive.OpenMulti(o.ctx, o.db, testdb.Key) // another server
+	if err != nil {
+		t.Fatal(err)
+	}
+	polls := newStepped()
+	limits := drive.Admission{Cell: 4, Org: 4, Queue: 64, Wait: time.Minute, WaitFor: polls.wait}
+	d.SetAdmission(limits)
+	d2.SetAdmission(limits)
+	leases := func(org string) (n int) {
+		t.Helper()
+		if err := o.db.QueryRow(`SELECT COUNT(*) FROM drive_completions WHERE lease>0 AND (?='' OR org=?)`, org, org).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	var running []admitted
+	for i := range 4 {
+		running = append(running, lease(t, admitAsync([]*drive.Store{d, d2}[i%2], "org-a", fmt.Sprintf("r%d", i))))
+	}
+	many := map[string]chan admitted{}
+	for i := range 30 {
+		id := fmt.Sprintf("a%02d", i)
+		many[id] = admitAsync([]*drive.Store{d, d2}[i%2], "org-a", id)
+		polls.waits(t, id, many[id])
+	}
+	b := admitAsync(d2, "org-b", "b")
+	polls.waits(t, "b", b)
+	running[0].done()
+	for i := range 5 { // org-a's oldest ask first
+		id := fmt.Sprintf("a%02d", i)
+		polls.poll(t, id)
+		polls.waits(t, id, many[id])
+	}
+	polls.poll(t, "b")
+	other := lease(t, b)
+	if n := leases(""); n != 4 {
+		t.Fatalf("%d slots given out, cap 4", n)
+	}
+	// Three free: they go to org-a's oldest three, and to nobody else, all asking at once.
+	for _, r := range running[1:] {
+		r.done()
+	}
+	for id := range many {
+		polls.poll(t, id)
+	}
+	for _, id := range []string{"a00", "a01", "a02"} {
+		defer lease(t, many[id]).done()
+		delete(many, id)
+	}
+	for id, c := range many {
+		polls.waits(t, id, c)
+	}
+	if n := leases("org-a"); n != 3 {
+		t.Fatalf("org-a has %d slots, want 3", n)
+	}
+	other.done()
+}
+
+// A waiting upload that has gone away without a word keeps the slot from the others only for as long
+// as it might be between two polls.
+func TestAGoneUploadBlocksNoSlot(t *testing.T) {
+	t.Parallel()
+	st, _, _ := fixture(t)
+	d := st.Drive()
+	polls := newStepped()
+	d.SetAdmission(drive.Admission{Cell: 1, Org: 1, Queue: 16, Wait: time.Minute, WaitFor: polls.wait})
+	running := lease(t, admitAsync(d, "org-a", "running"))
+	gone := admitAsync(d, "org-a", "gone")
+	polls.waits(t, "gone", gone)
+	next := admitAsync(d, "org-a", "next")
+	polls.waits(t, "next", next)
+	running.done()
+	time.Sleep(drive.WaiterLive + 50*time.Millisecond)
+	polls.poll(t, "next")
+	lease(t, next).done()
+	polls.poll(t, "gone") // it was there after all, and still gets its slot
+	lease(t, gone).done()
+}
+
+// A waiter asks again about when its turn comes, and half as often each time nothing moved, up to
+// twice a second. It asks soon again once the queue moves.
+func TestNextPoll(t *testing.T) {
+	t.Parallel()
+	const ms = time.Millisecond
+	for _, c := range []struct {
+		poll         time.Duration
+		last, behind int
+		want         time.Duration
+	}{
+		{0, 0, 1, 40 * ms},
+		{0, 0, 5, 80 * ms},
+		{0, 0, 32, 350 * ms},
+		{0, 0, 1000, 500 * ms},
+		{40 * ms, 1, 1, 80 * ms},
+		{320 * ms, 1, 1, 500 * ms},
+		{500 * ms, 9, 9, 500 * ms},
+		{500 * ms, 9, 5, 80 * ms},
+		{40 * ms, 1, 2, 80 * ms}, // another org came before it
+	} {
+		if got := drive.NextPoll(c.poll, c.last, c.behind, 4); got != c.want {
+			t.Errorf("nextPoll(%v, %d, %d) = %v, want %v", c.poll, c.last, c.behind, got, c.want)
+		}
+	}
+}
+
+// Many short completions of one org, as when 20 people save small files at once, keep its slots in
+// use: a free one must not wait half a second for its turn. Before, about 4 to 8 a second got through.
+func TestShortCompletionsDoNotStall(t *testing.T) {
+	st, _, _ := fixture(t)
+	d := st.Drive()
+	const people, each = 20, 5
+	began := time.Now()
+	var wg sync.WaitGroup
+	for p := range people {
+		wg.Go(func() {
+			for i := range each {
+				_, done, err := drive.Admit(context.Background(), d, "org-a", fmt.Sprintf("s-%d-%d", p, i), 1)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				time.Sleep(15 * time.Millisecond) // the work
+				done()
+			}
+		})
+	}
+	wg.Wait()
+	took := time.Since(began)
+	t.Logf("%d completions in %v: %.0f a second", people*each, took, people*each/took.Seconds())
+	if took > 8*time.Second {
+		t.Fatalf("%d short completions took %v", people*each, took)
+	}
+}
+
 // One org holds at most Org leases even while the cell has room.
 func TestCompletionAdmissionCapsAnOrg(t *testing.T) {
 	t.Parallel()

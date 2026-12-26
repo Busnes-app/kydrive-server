@@ -239,8 +239,8 @@ func TestOneTurnAtATimeAcrossReplicas(t *testing.T) {
 		d    *signer
 		turn string
 	}
-	// ask sends every page's request at once and returns whose turn it is.
-	ask := func(pages []page) int {
+	// askOnce sends every page's request at once and returns whose turn it is, -1 for nobody's.
+	askOnce := func(pages []page) int {
 		t.Helper()
 		requests := make([]*http.Request, len(pages))
 		for i, p := range pages {
@@ -266,10 +266,22 @@ func TestOneTurnAtATimeAcrossReplicas(t *testing.T) {
 				has = i
 			}
 		}
-		if has < 0 || t.Failed() {
-			t.Fatalf("nobody's turn: %+v", got)
+		if t.Failed() {
+			t.FailNow()
 		}
 		return has
+	}
+	// ask does it again when it was nobody's: on a slow machine the first in the line may not have asked
+	// for so long that it lost its place, and starts again at the back, after others were told to wait for it.
+	ask := func(pages []page) int {
+		t.Helper()
+		for range 10 {
+			if has := askOnce(pages); has >= 0 {
+				return has
+			}
+		}
+		t.Fatal("nobody's turn, however often they ask")
+		return -1
 	}
 	var pages []page
 	for round := range 10 {
