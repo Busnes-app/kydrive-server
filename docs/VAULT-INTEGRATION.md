@@ -88,7 +88,7 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   optional: they name the seen-heads witness, a second witness that signs the record (row 5,
   after launch). Unset, the record works without them: the web client reads it live on every
   open and its record pin is the only check on KyIdentity (the launch read rule).
-- The vault routes take 4,800 requests a minute from one device, 60,000 from one organization (both
+- The vault routes take 4,800 requests a minute from one device, 30,000 from one organization (both
   over all replicas) and 24,000 from one address on each replica. The web client needs about 45 for a
   small file. Past a limit the answer is `429` with `Retry-After`, given before anything is done, so a
   client may send the same request again, newly signed. A `429` or `503` of KyIdentity's record keeps
