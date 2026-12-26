@@ -24,7 +24,8 @@ class Files {
   constructor(readonly tree: Record<string, Item[]>) {}
   expected: string[] = [];
   refused: string[] = [];
-  expectVault(w: string, v: string) { this.expected.push(`${w} ${v}`); if (this.refused.includes(v)) throw new Error('not the one'); }
+  kinds: (string | undefined)[] = [];
+  expectVault(w: string, v: string, kind?: string) { this.kinds.push(kind); this.expected.push(`${w} ${v}`); if (this.refused.includes(v)) throw new Error('not the one'); }
   async open(v: string) { this.opened.push(v); this.opens(); if (this.refuse[v]) throw new Error(this.refuse[v]); this.current = v; }
   async loadTree() {}
   assurance() { return { reduced: this.reduced }; }
@@ -264,6 +265,18 @@ describe('save into a folder', () => {
     expect(f.reads).toEqual(['a@1', 'c@1']);
     expect(root.files()).toEqual({ 'Team/c.txt': 'content of c' });
     expect(r).toMatchObject({ saved: 1, total: 3, stopped: '', problems: [], closed: [{ path: 'My files', reason }] });
+  });
+
+  it.each([404, 403])('ends only the folder that the server answers %i for, and names it', async status => {
+    const f = new Files({ v1: [file('a', 'a.txt'), file('b', 'b.txt')], v2: [file('c', 'c.txt')] }), root = new FakeFolder(), gone = () => { throw new HttpError('Not found', status); };
+    // The first file may only be deleted; the folder itself says that it is all gone.
+    f.content.set('a', async () => { if (status === 404) gone(); throw new TypeError('Failed to fetch'); });
+    f.up = gone;
+    const r = await save(f.session, await planned(f, [{ workspace: 'v1', vault: 'v1', kind: 'people', name: 'Budget' }, { workspace: 'w2', vault: 'v2', name: 'Team' }]), intoFolder(root.handle), options());
+    expect(root.files()).toEqual({ 'Team/c.txt': 'content of c' });
+    expect(r).toMatchObject({ saved: 1, total: 3, stopped: '', closed: [{ path: 'Budget', reason: 'You no longer have access to this folder.' }] });
+    expect(missing(r)).toBe(2);
+    expect(f.kinds.slice(0, 2)).toEqual(['people', undefined]);
   });
 
   it('stops at once when the sign-in\'s time at KyIdentity is over, also while it lists', async () => {

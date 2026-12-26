@@ -2247,6 +2247,7 @@ describe('vault client', () => {
     expect(fake.replays).toHaveLength(0);
     expect(fake.confirms).toHaveLength(0);
     expect(s.list('')).toEqual([]); // still readable
+    expect(s.unconfirmed()).toBe(''); // no list to confirm by hand
     // It says so at once to whoever writes, and sends nothing: trying again would not help.
     const before = fake.requests.length, id = crypto.randomUUID();
     await expect(s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'x' }, vault)).rejects.toThrow('It is read-only until a manager');

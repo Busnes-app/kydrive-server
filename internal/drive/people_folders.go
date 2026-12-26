@@ -188,11 +188,11 @@ func (s *Store) PeopleFolders(ctx context.Context, user string) ([]PeopleFolder,
 // PeopleMember is a member of a people folder. State says whether they can open it now: "active",
 // "paused", "off" (the account is disabled), "left", or "gone" (it was erased, so there is no name).
 type PeopleMember struct {
-	User     string `json:"user_id"`
-	Name     string `json:"name"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
-	State    string `json:"state"`
+	User    string `json:"user_id"`
+	Name    string `json:"name"`
+	Address string `json:"address"` // the mail address, else the username
+	Role    string `json:"role"`
+	State   string `json:"state"`
 }
 
 // PeopleFolderMembers lists the members in the folder's head, for any member.
@@ -204,7 +204,7 @@ func (s *Store) PeopleFolderMembers(ctx context.Context, user, id string) ([]Peo
 		if err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT m.user_id,COALESCE(NULLIF(u.display_name,''),u.username,''),COALESCE(u.username,''),m.role,
+		rows, err := tx.QueryContext(ctx, `SELECT m.user_id,COALESCE(NULLIF(u.display_name,''),u.username,''),COALESCE(NULLIF(u.email,''),u.username,''),m.role,
  CASE WHEN u.id IS NULL THEN 'gone' WHEN m.left_at<>0 THEN 'left' WHEN u.status IN ('active','`+UserPaused+`') THEN u.status ELSE 'off' END
  FROM drive_people_members m LEFT JOIN users u ON u.id=m.user_id AND u.org_id=m.org_id AND `+notErased("u")+` WHERE m.org_id=? AND m.vault_id=? ORDER BY m.user_id`, record.Org, id)
 		if err != nil {
@@ -213,7 +213,7 @@ func (s *Store) PeopleFolderMembers(ctx context.Context, user, id string) ([]Peo
 		defer rows.Close()
 		for rows.Next() {
 			var m PeopleMember
-			if err := rows.Scan(&m.User, &m.Name, &m.Username, &m.Role, &m.State); err != nil {
+			if err := rows.Scan(&m.User, &m.Name, &m.Address, &m.Role, &m.State); err != nil {
 				return err
 			}
 			out = append(out, m)
