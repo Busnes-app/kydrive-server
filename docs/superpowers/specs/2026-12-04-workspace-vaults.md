@@ -68,7 +68,8 @@ The existing actions stay. New ones:
   the `POST /api/vault-recovery` body registering it with the encrypted copy, and both sealed to
   the account's own key. `recoveryCreate {Sealed}` returns the same key and registration again,
   so the web app keeps `sealed` until the server acknowledges it and resumes after a lost reply
-  (the server accepts the same registration twice).
+  (the server accepts the same registration twice). `recoveryCreate {Sealed, Rotate}` makes a new
+  recovery key and the `rotate` record that puts it in place of that one, sealed the same way.
 - `lock`: sign-out. The adapter forgets the account, device key, identity, open vault and
   streams; nothing signs or decrypts until `unlock`.
 - `recoveryRestore` `{Recovery, Upload, Passphrase}` → the sealed browser key: opens the copy

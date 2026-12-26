@@ -71,6 +71,8 @@ export class FakeVault {
   loseRecoveryReply = false;
   // failRecoveryPost drops the next registration before the server has it.
   failRecoveryPost = false;
+  // lostRecovery: the server has no recovery record of the account.
+  lostRecovery = false;
   // badRecoveryCopy makes recoveryRestore refuse, as a copy the recovery key does not open.
   badRecoveryCopy = false;
   // restoreAs makes recoveryRestore yield a key of that account (a recovery copy of someone else).
@@ -453,7 +455,7 @@ export class FakeVault {
       case 'safetyNumber': return `sn:${[String(input.A), String(input.B)].sort().join(':')}`;
       case 'recoveryCreate': {
         // A sealed pending copy gives back the same key and registration; else a new one.
-        const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
+        const n = input?.Sealed && !input.Rotate ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
         return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n, key: this.bridge.call('publicKey') }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
       }
       // As the adapter: only while it holds no key.
@@ -645,11 +647,14 @@ export class FakeVault {
       if (now && JSON.stringify(now) !== JSON.stringify(key)) return json({ error: 'Vault state conflict' }, 409);
       this.keys.set(this.user, key);
       this.recoveryPosts.push(dec.decode(body));
-      this.recoveryBody = JSON.parse(dec.decode(body)) as { keyring_envelope?: string };
+      // As the server: the same record again changes nothing, also not the envelope.
+      const sent = JSON.parse(dec.decode(body)) as { record?: unknown; keyring_envelope?: string }, had = this.recoveryBody as typeof sent | null;
+      this.recoveryBody = had && !this.lostRecovery && JSON.stringify(had.record) === JSON.stringify(sent.record) ? had : sent;
+      this.lostRecovery = false;
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
       return json(null, 204);
     }
-    if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
+    if (path === '/api/vault-recovery') return this.lostRecovery ? json({ error: 'Not found' }, 404) : json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
     if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
       const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
       if (q.get('after') === '0') return chain.length ? json({ records: chain, more: false }) : json({ error: 'Not found' }, 404);

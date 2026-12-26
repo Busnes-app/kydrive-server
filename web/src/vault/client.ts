@@ -706,8 +706,9 @@ export class VaultSession {
   // the person confirms that they saved it (recoverySaved), so a reload before that shows it again.
   // null: another device has registered a newer one since, or the server can't take it now and may not
   // have it any more, so there is nothing to confirm yet. Also null with a keyring: it holds the key,
-  // so there is nothing to save. It runs under the setup lock (register).
-  private async registerRecovery(): Promise<string | null> {
+  // so there is nothing to save. It runs under the setup lock (register). rotated: the pending one was
+  // just made to carry the keyring's envelope.
+  private async registerRecovery(rotated = false): Promise<string | null> {
     const enrolled = await this.isEnrolled();
     const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
     const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
@@ -724,9 +725,30 @@ export class VaultSession {
       this.recoverySaved();
       return null;
     }
-    if (this.keys) { this.recoverySaved(); return null; }
+    if (this.keys) {
+      // A record that the server had before keeps no envelope sent with it again: the server could not
+      // tell who made it. So a rotation, which only the account's key signs, brings the envelope.
+      try { if (sealed && !rotated && !await this.hasEnvelope()) return await this.rotateRecovery(sealed); } catch (e) {
+        if (e instanceof HttpError && e.status === 429) return null; // the next opening goes on
+        throw e;
+      }
+      this.recoverySaved();
+      return null;
+    }
     try { localStorage.setItem(pendingName(this.user), SENT + made.sealed); } catch { /* storage full: it stays as not sent */ }
     return made.recovery;
+  }
+  private async hasEnvelope(): Promise<boolean> {
+    const has = await this.api('GET', '/api/vault-recovery');
+    return record(has) && typeof has.keyring_envelope === 'string';
+  }
+  // rotateRecovery puts a new recovery key in place of the pending one, kept as that was until the
+  // server has it.
+  private rotateRecovery(sealed: string): Promise<string | null> {
+    const next = this.b.call<{ sealed: string }>('recoveryCreate', { Sealed: sealed, Rotate: true });
+    if (typeof next.sealed !== 'string' || !next.sealed) throw invalid();
+    localStorage.setItem(pendingName(this.user), SENT + next.sealed);
+    return this.registerRecovery(true);
   }
   // serverHasRecovery is true only if the server holds exactly this registration: one that was
   // restored from a backup may have lost it.
@@ -904,10 +926,11 @@ export class VaultSession {
     const enrolled = await this.link(approve);
     return this.keep(enrolled, this.b.call<string>('keepKey', { Passphrase: passphrase, Sealed: sealed }));
   }
-  private async keep(enrolled: 'new' | 'existing', kept: string): Promise<string | null> {
+  // keep stores this browser's key, sealed for its new link. register: the server has no recovery key for it.
+  private async keep(enrolled: 'new' | 'existing', kept: string, register = enrolled === 'new'): Promise<string | null> {
     if (enrolled === 'existing') await this.checkEnrolled(this.b.call<Key>('publicKey'));
     // The mark first: with full storage, a key saved without it would never reach the server.
-    if (enrolled === 'new' && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
+    if (register && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
     localStorage.setItem(keyName(this.user), kept);
     this.enter(kept);
     return this.isUnfinished() ? this.finish() : null;
@@ -919,8 +942,8 @@ export class VaultSession {
 
   // relinkHosted replaces a linked device the server no longer knows (a rebuilt server, a removed
   // device): it links this browser again, then restores the account key from the keyring-held
-  // recovery copy. When the server holds no key, it gets the one saved here (keptHosted), or a new
-  // one if that does not open. Hosted only. The old local key
+  // recovery copy. When the server holds no copy that the keyring opens, the key saved here stays
+  // (keptHosted). When it holds no key, it gets that one, or a new one if that does not open. Hosted only. The old local key
   // is never deleted unless the server's copy has been restored: on restore it is replaced only
   // once the recovery copy opened, the account and the enrolled key matched and the new key is
   // stored (restoreStaged); before a new key is made it is archived (archiveDevice), so
@@ -939,7 +962,12 @@ export class VaultSession {
       await this.createKeyHosted();
       return;
     }
-    const copy = await this.api('GET', '/api/vault-recovery');
+    const copy = await this.api('GET', '/api/vault-recovery').catch(e => { if (e instanceof HttpError && e.status === 404) return null; throw e; });
+    if (!record(copy) || typeof copy.keyring_envelope !== 'string') {
+      // The keyring opens no copy of the account's key, so this browser's own may be the only one.
+      const kept = await this.keptHosted();
+      if (kept) { await this.keep('existing', kept, copy === null); return; }
+    }
     await this.restoreStaged(copy, await this.keyringRecovery(copy));
   }
   // keptHosted is this browser's key sealed again for its new link, or null when it does not open.
