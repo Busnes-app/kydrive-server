@@ -79,7 +79,7 @@ func (v *workspaceVault) bind(d *signer, id, ws string, want int) {
 // try signs record as the manager and commits it, expecting want; a commit advances the witness.
 func (v *uploadVault) try(record vault.Record, want int) {
 	v.t.Helper()
-	signed, err := record.Sign(v.mgrKey)
+	signed, err := vault.Workspace.Sign(record, v.mgrKey)
 	if err != nil {
 		v.t.Fatal(err)
 	}
@@ -127,9 +127,9 @@ func (v *uploadVault) reroling(target, role string, ids map[string]*age.HybridId
 func (v *uploadVault) newVault() string {
 	v.t.Helper()
 	gen := mustAge(v.t)
-	r, err := (vault.Record{Org: drive.DefaultOrg, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_upmgr",
+	r, err := vault.Workspace.Sign(vault.Record{Org: drive.DefaultOrg, Vault: uuid.NewString(), Sequence: 1, Change: "create", Signer: "usr_upmgr",
 		State: vault.State{Generation: 1, Recipient: gen.Recipient().String(), NameIndex: v.wrap(gen, "index"),
-			Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, gen.String())}}}}).Sign(v.mgrKey)
+			Members: []vault.Member{{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, gen.String())}}}}, v.mgrKey)
 	if err != nil {
 		v.t.Fatal(err)
 	}

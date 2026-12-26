@@ -104,6 +104,13 @@ export class FakeVault {
   links = new Map<string, { link: Record<string, unknown>; parts: Uint8Array[] }>();
   private nextHandle = 1;
   private opened: Rec[] = [];
+  // kinds is what the founder's signature says each vault is for (createVault).
+  kinds = new Map<string, string>();
+  // As the adapter: the page says what it opens a vault as, and only that opens.
+  private isKind(vault: string, kind: unknown) {
+    if (kind !== 'workspace' && kind !== 'people') throw new Error('Pass the kind of vault this is');
+    return kind === (this.kinds.get(vault) ?? 'workspace');
+  }
   private active?: { vault: string; members: Member[]; sequence: number };
 
   bridge: Bridge = {
@@ -162,6 +169,7 @@ export class FakeVault {
   // an explicit first open.
   private pinned(action: string, input: Record<string, unknown>): Rec[] {
     const recs = input.Records as Rec[], pin = input.Pin as { sequence: number } | null;
+    if (!this.isKind(recs[0].vault, input.Kind)) throw new Error('The vault membership records did not verify');
     this.histories.push({ action, recovery: input.Recovery, keys: input.Keys, pin });
     if (!pin && input.FirstOpen !== true) throw new Error('Pass the vault head this device saw last, or FirstOpen if it never opened the vault');
     if (pin && pin.sequence > recs.length) throw new Error('The vault log is older than one this device has seen: it was rolled back or forked');
@@ -234,6 +242,7 @@ export class FakeVault {
     if (this.record) { await t.seenHeads('{"pin":null,"floor":0}'); await t.seenCheckpoint(seenLog); }
     if (this.recordCode) return { code: this.recordCode };
     await t.membership('');
+    if (!this.isKind(v, (input.Config as { kind?: string }).kind)) return { code: 'refused' };
     // As the adapter: it continues the feed its last check left, if the answer starts with that
     // feed's last entry, else it asks once more for all of it.
     const kept = input.Whole ? [] : this.keptOf(v), at0 = this.from(kept);
@@ -372,7 +381,8 @@ export class FakeVault {
       case 'closeVault': this.active = undefined; if (!input?.Keep || this.kept?.vault !== input.Keep) this.kept = null; return null;
       case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
-      case 'createVault': return { vault: crypto.randomUUID(), sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } };
+      case 'vaultKind': return this.active ? this.kinds.get(this.active.vault) ?? 'workspace' : '';
+      case 'createVault': { const vault = crypto.randomUUID(); this.isKind(vault, input?.Kind); this.kinds.set(vault, String(input!.Kind)); return { vault, sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } }; }
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
       case 'openVault': { const recs = this.pinned(action, input); this.dated(input.Checkpoint as { issued_ms: number }); this.opened = recs; this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
       // As the adapter: only a checkpoint of the head that was verified and opened.

@@ -27,6 +27,7 @@ type world struct {
 	mgrID, edID             *vaultclient.Identity
 	mgr, ed                 *vaultclient.Session
 	keys                    map[string]vaultclient.MemberKey
+	kind                    vault.Kind
 	records                 []vault.Record
 	membership              vault.Head
 	witness, seen, operator *hybridsig.PrivateKey
@@ -48,7 +49,7 @@ func (w *world) sign(key *hybridsig.PrivateKey, h vault.Head, issued time.Time, 
 }
 
 func (w *world) openSession(b *vaultclient.Session) error {
-	_, err := b.OpenHistory(vaultclient.HistoryInput{Invite: w.invite(), Records: w.records, Keys: w.keys, FirstOpen: true,
+	_, err := b.OpenHistory(vaultclient.HistoryInput{Kind: w.kind, Invite: w.invite(), Records: w.records, Keys: w.keys, FirstOpen: true,
 		WitnessKey: encodeKey(w.witness.Public().Bytes()), Checkpoint: w.sign(w.witness, w.head(), w.now, 0)})
 	return err
 }
@@ -62,8 +63,8 @@ func (w *world) invite() vaultclient.Invitation {
 	return vaultclient.Invitation{Vault: w.records[0].Vault, Owner: vaultclient.MemberPin{User: managerUser, Fingerprint: w.mgrID.PublicKey().Fingerprint()}}
 }
 
-func newWorld(now time.Time) (*world, error) {
-	w := &world{now: now, org: uuid.NewString()}
+func newWorld(now time.Time, kind vault.Kind) (*world, error) {
+	w := &world{now: now, kind: kind, org: uuid.NewString()}
 	var err error
 	for _, k := range []**hybridsig.PrivateKey{&w.witness, &w.seen, &w.operator} {
 		if *k, err = hybridsig.Generate(); err != nil {
@@ -83,7 +84,7 @@ func newWorld(now time.Time) (*world, error) {
 		return nil, err
 	}
 	w.keys = map[string]vaultclient.MemberKey{managerUser: w.mgrID.PublicKey(), editorUser: w.edID.PublicKey()}
-	create, err := w.mgr.CreateVault()
+	create, err := w.mgr.CreateVault(kind)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +93,7 @@ func newWorld(now time.Time) (*world, error) {
 		return nil, err
 	}
 	add, err := w.mgr.ChangeMembership(vaultclient.MembershipChange{Action: "add",
-		Target: vaultclient.MemberPin{User: editorUser, Fingerprint: w.edID.PublicKey().Fingerprint()}, Key: w.edID.PublicKey()})
+		Target: vaultclient.MemberPin{User: editorUser, Fingerprint: w.edID.PublicKey().Fingerprint()}, Key: w.edID.PublicKey(), Clicked: w.edID.PublicKey().Fingerprint()})
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +246,7 @@ func (w *world) secrets(user string) Secrets {
 }
 
 func (w *world) config(user string) Config {
-	return Config{Org: w.org, User: user, Device: uuid.NewString(), Identity: w.secrets(user), Invite: w.invite(), Keys: w.keys,
+	return Config{Org: w.org, User: user, Device: uuid.NewString(), Identity: w.secrets(user), Kind: w.kind, Invite: w.invite(), Keys: w.keys,
 		WitnessKey: encodeKey(w.witness.Public().Bytes()), SeenWitnessKey: encodeKey(w.seen.Public().Bytes()),
 		Deployment: deployment, NoticeKeys: []string{encodeKey(w.operator.Public().Bytes())}}
 }

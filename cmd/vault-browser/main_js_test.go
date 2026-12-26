@@ -85,8 +85,14 @@ func TestBrowserVaultActions(t *testing.T) {
 	var key vaultclient.MemberKey
 	must(t, "identity", nil, &pin)
 	must(t, "publicKey", nil, &key)
-	var create vault.Record
-	must(t, "createVault", nil, &create)
+	var create, people vault.Record
+	for _, in := range []map[string]any{{}, {"Kind": ""}, {"Kind": "group"}} {
+		if e := call(t, "createVault", in, nil); e == "" {
+			t.Fatalf("made a vault from %v", in)
+		}
+	}
+	must(t, "createVault", map[string]any{"Kind": vault.People}, &people)
+	must(t, "createVault", map[string]any{"Kind": vault.Workspace}, &create)
 	witness, _ := hybridsig.Generate()
 	head := vault.Head{Log: create.Link().Hash(), Sequence: 1, Hash: create.Link().Hash()}
 	cp := vault.Checkpoint{Head: head, IssuedMS: time.Now().UnixMilli()}
@@ -95,11 +101,11 @@ func TestBrowserVaultActions(t *testing.T) {
 		IssuedMS int64      `json:"issued_ms"`
 	}{cp.Head, cp.IssuedMS})
 	cp.Signature, _ = witness.Sign("kydrive-vault-checkpoint-v1", msg)
-	must(t, "openVault", vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: []vault.Record{create},
+	must(t, "openVault", vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: []vault.Record{create},
 		Keys: map[string]vaultclient.MemberKey{"usr_a": key}, Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}, nil)
 	// The web vaults' JSON reaches the pin checks: no pin needs FirstOpen, and a pin the history
 	// does not reach is a rollback, refused also by the Session's own floor.
-	history := map[string]any{"Invite": vaultclient.Invitation{Vault: create.Vault, Owner: pin}, "Records": []vault.Record{create},
+	history := map[string]any{"Kind": vault.Workspace, "Invite": vaultclient.Invitation{Vault: create.Vault, Owner: pin}, "Records": []vault.Record{create},
 		"Keys": map[string]vaultclient.MemberKey{"usr_a": key}, "Checkpoint": cp, "WitnessKey": base64.StdEncoding.EncodeToString(witness.Public().Bytes())}
 	if e := call(t, "verifyHistory", history, nil); !strings.Contains(e, "FirstOpen") {
 		t.Fatalf("verified without a pin or FirstOpen: %q", e)
@@ -109,7 +115,28 @@ func TestBrowserVaultActions(t *testing.T) {
 		t.Fatalf("opened behind its pin: %q", e)
 	}
 	history["Pin"] = head
+	// The page says what it opens the vault as; without that, or as the other kind, nothing opens.
+	for _, kind := range []any{nil, "", "group", vault.People} {
+		history["Kind"] = kind
+		for _, action := range []string{"verifyHistory", "openVault"} {
+			if e := call(t, action, history, nil); e == "" {
+				t.Fatalf("%s took a workspace's vault as %v", action, kind)
+			}
+		}
+	}
+	history["Kind"] = vault.Workspace
 	must(t, "openVault", history, nil)
+	var kind vault.Kind
+	if must(t, "vaultKind", nil, &kind); kind != vault.Workspace {
+		t.Fatalf("a workspace's vault is of kind %q", kind)
+	}
+	key1 := map[string]vaultclient.MemberKey{"usr_a": key}
+	folder := map[string]any{"Kind": vault.People, "FirstOpen": true, "Invite": vaultclient.Invitation{Vault: people.Vault, Owner: pin}, "Records": []vault.Record{people}, "Keys": key1}
+	must(t, "verifyHistory", folder, nil)
+	folder["Kind"] = vault.Workspace
+	if e := call(t, "verifyHistory", folder, nil); e == "" {
+		t.Fatal("a folder that people share passed as a workspace")
+	}
 
 	// confirm checks the verified feed against a witness checkpoint of its head, as the web
 	// vault does after reading the feed; nothing is listed or signed on an unconfirmed tree.
@@ -513,11 +540,11 @@ func TestBrowserReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	var create, add vault.Record
-	must(t, "createVault", nil, &create)
+	must(t, "createVault", map[string]any{"Kind": vault.Workspace}, &create)
 	witness, _ := hybridsig.Generate()
 	open := func(records ...vault.Record) vault.Head {
 		t.Helper()
-		in := vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: records,
+		in := vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: vaultclient.Invitation{Vault: create.Vault, Owner: pin}, Records: records,
 			Keys:       map[string]vaultclient.MemberKey{"usr_a": key, "usr_b": member.PublicKey()},
 			WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}
 		var head vault.Head

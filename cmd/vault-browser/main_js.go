@@ -84,7 +84,7 @@ type treeVersion struct {
 
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
-	case "createVault", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
+	case "createVault", "vaultKind", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
 		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeName", "treeChange", "signRevision", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "localSeal", "localOpen":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
@@ -166,7 +166,14 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		return b.identity.PublicKey(), nil
 	case "createVault":
-		return b.vault.CreateVault()
+		// The page says which kind it makes; without one nothing is signed.
+		var in struct{ Kind vault.Kind }
+		if err := json.Unmarshal(input, &in); err != nil {
+			return nil, err
+		}
+		return b.vault.CreateVault(in.Kind)
+	case "vaultKind":
+		return b.vault.Kind(), nil
 	case "identity":
 		if b.identity == nil {
 			return nil, errors.New("Unlock your vault key first")

@@ -932,7 +932,7 @@ export class VaultSession {
     this.making.add(workspace);
     try {
       this.close();
-      const rec = this.b.call<VaultRecord>('createVault');
+      const rec = this.b.call<VaultRecord>('createVault', { Kind: 'workspace' });
       const owner = this.b.call<Pin>('identity');
       await this.roomForVault(rec.vault, owner);
       await this.commit(rec.vault, rec);
@@ -1061,7 +1061,9 @@ export class VaultSession {
     // Pin: the WebAssembly refuses a history without the head this browser saw last, whatever
     // a restored or dishonest witness signs (docs/superpowers/specs/2026-12-06-vault-witness-rollback.md).
     const pinned = () => { const pin = this.headPin(vault); return { Pin: pin, FirstOpen: pin === null }; };
-    const input = { Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
+    // Kind: this page opens workspaces. A folder that people share, served in a workspace's place, is
+    // refused before anything is kept of it, whoever opens it.
+    const input = { Kind: 'workspace', Invite: { vault, owner }, Records: records, Keys: keys, Recovery: recovery, WitnessKey: this.config.witness_key };
     const verified = this.b.call<Head>('verifyHistory', { ...input, ...pinned() });
     if (verified.log !== head.log || !lost && (verified.hash !== head.hash || verified.sequence !== head.sequence)) throw new Error('The vault head does not match its verified history.');
     await this.forward(vault, head.log, receipts);
@@ -1276,6 +1278,9 @@ export class VaultSession {
   // Those are undecided until a manager confirms one (again), or the workspace's list no longer says so.
   async reconcile(again?: Entitled): Promise<{ waiting: Entitled[]; undecided: Undecided[] }> {
     const { vault } = this.need();
+    // The founder's signature says what the vault is for, never the server: into a folder that people
+    // share, nobody is ever added from a list.
+    if (this.b.call('vaultKind') !== 'workspace') throw new VaultRefused('The members of this folder are only changed by hand.');
     if (this.role() !== 'manager') return { waiting: [], undecided: [] };
     const v = await this.api('GET', `/api/vaults/${vault}/workspace-members`);
     if (!record(v) || !Array.isArray(v.members) || !v.members.every(m => record(m) && typeof m.user_id === 'string' && typeof m.role === 'string')) throw invalid();
@@ -1374,7 +1379,7 @@ export class VaultSession {
   // WebAssembly adds the account and its keys.
   private deviceConfig(vault: string) {
     const a = this.need(vault);
-    return { device: this.deviceId(), invite: { vault, owner: a.owner }, keys: a.keys, recovery: a.recovery, witness_key: this.config.witness_key,
+    return { device: this.deviceId(), kind: 'workspace', invite: { vault, owner: a.owner }, keys: a.keys, recovery: a.recovery, witness_key: this.config.witness_key,
       seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [], ...(this.config.read_only && { read_only: true }) };
   }
 

@@ -127,7 +127,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 	path := "/api/vaults/" + create.Vault
 	sign := func(record vault.Record, key *hybridsig.PrivateKey) vault.Record {
 		t.Helper()
-		signed, err := record.Sign(key)
+		signed, err := vault.Workspace.Sign(record, key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,6 +163,12 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 		t.Helper()
 		request(device, "POST", path+"/check", map[string]any{"checkpoint": cp, "edit": edit}, want)
 	}
+	// This server serves workspaces only: a record signed for a folder that people share is none.
+	shared, err := vault.People.Sign(create, memberKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(manager, "POST", path+"/records", shared, 400)
 	genesis := commit(create)
 	if retry := commit(create); retry.Link != genesis.Link || retry.Log != genesis.Log {
 		t.Fatal("retry returned a different head")

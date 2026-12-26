@@ -370,7 +370,7 @@ func TestMembershipRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := vault.VerifyRecord(&before, promote, v.mgr.signing.Public()); err != nil || promote.State.Generation != before.State.Generation+1 {
+	if err := vault.Workspace.Verify(&before, promote, v.mgr.signing.Public()); err != nil || promote.State.Generation != before.State.Generation+1 {
 		t.Fatalf("VerifyRecord: %v, generation %d", err, promote.State.Generation)
 	}
 	v.commit(promote)
