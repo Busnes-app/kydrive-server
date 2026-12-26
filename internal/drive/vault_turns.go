@@ -54,6 +54,9 @@ func (s *Store) TakeVaultTurn(ctx context.Context, user, device, id, turn string
 	err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		out = VaultTurn{}
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, true)
+		if err == nil {
+			err = vaultFeedOpen(ctx, tx, record.Org, id)
+		}
 		if err != nil {
 			return err
 		}

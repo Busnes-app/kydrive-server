@@ -318,14 +318,19 @@ func (s *Store) VaultFeed(ctx context.Context, user, id string, after int64, lim
 		}
 		// The feed names files and versions, and a restored list of members may still name someone
 		// removed since. Only a manager's device can open the vault again, so only it gets the feed,
-		// and not in an export-only sign-in, which opens nothing again.
+		// and not in an export-only sign-in, which opens nothing again. In a people folder any member
+		// can, for reading, once the list of members is confirmed.
 		if err := s.vaultReadable(ctx, tx, record.Org, id); errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored) {
 			member, _ := record.State.Member(user)
 			ceiling, cerr := vaultCeiling(ctx, tx, record.Org, id, user)
 			if cerr != nil {
 				return cerr
 			}
-			if Exporting(ctx) || min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] {
+			kind, cerr := vaultKind(ctx, tx, record.Org, id)
+			if cerr != nil {
+				return cerr
+			}
+			if Exporting(ctx) || min(roleRank[member.Role], ceiling) < roleRank[vault.Manager] && (kind != vault.People || errors.Is(err, vault.ErrRestored)) {
 				return err
 			}
 		} else if err != nil {

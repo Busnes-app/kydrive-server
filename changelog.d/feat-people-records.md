@@ -4,5 +4,4 @@ Changed
   takes 0.14 s instead of 0.8 s.
 - **`pkg/vaultclient`: a vault has a kind.** `CreateVault` takes `vault.Workspace` or `vault.People`,
   and `HistoryInput.Kind` (and `vaulttest.Config.Kind`) must say what a vault is opened as: one
-  signed for the other kind is refused. KyDrive serves `Workspace` vaults only, so nothing changes
-  for people. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.
+  signed for the other kind is refused. `vault.VerifyRecord` and `Record.Sign` are now methods of the kind.

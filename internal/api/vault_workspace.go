@@ -38,7 +38,8 @@ func (s *Server) vaultWebConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	identity := s.seenHeadsOrigin()
 	s.writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "witness_key": key, "origin": origin, "steward": false,
-		"deployment": v.Deployment, "notice_keys": notices, "seen_witness_key": seen, "identity_origin": identity})
+		"deployment": v.Deployment, "notice_keys": notices, "seen_witness_key": seen, "identity_origin": identity,
+		"people_folders": s.config.Database.PeopleFolders && s.store.Drive().Multi()})
 }
 
 func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user string) {

@@ -8,8 +8,10 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   hybrid signing key. KyDrive signs receipts only after the store commits the record.
 - A vault is of one `Kind` for good: `Workspace` or `People`, each with its own domain. Whoever
   checks a record says which kind it expects (`Kind.Verify`), so nothing a server says can turn one
-  into the other. The server commits and replays only
-  `Workspace` records.
+  into the other. The server stores the kind with the vault and with each record
+  (`internal/drive/people_folders.go`) and takes no record of another.
+- `FolderName` is a people folder's name, sealed by a manager and signed over the head it was
+  written at. The server checks the signature and reads nothing.
 - Witness checkpoints bind the exact log ID, sequence, hash and issue time. A delayed response
   must not renew a superseded head. The witness signs only extensions or the exact current head.
 - `Checkpoint.CheckAge` is the only copy of the time rule (less than `MaxCheckpointAge` old, at most

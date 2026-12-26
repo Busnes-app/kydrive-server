@@ -443,6 +443,13 @@ var noChange = map[string]string{
 	"LoadVaultNotices":           "operator restore notices; no file or folder changes",
 	"SettleVaultRestartReport":   "report outbox only",
 	"CommitVaultRecovery":        "vault identity",
+	"MakePeopleFolder":           "separate vault membership catalogue",
+	"PeopleFolders":              "read",
+	"PeopleFolderMembers":        "read",
+	"RenamePeopleFolder":         "separate vault catalogue; a people folder has no workspace",
+	"LeavePeopleFolder":          "separate vault catalogue; a people folder has no workspace",
+	"SetPeopleFolderDeleted":     "separate vault catalogue; a people folder has no workspace",
+	"PurgePeopleFolders":         "separate vault catalogue; a people folder has no workspace",
 	"VaultRecoveryCopy":          "read",
 	"VaultRecoveryHistory":       "read",
 }

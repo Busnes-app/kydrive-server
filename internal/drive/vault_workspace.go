@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -85,6 +86,9 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, user, id, workspace stri
 			return err
 		}
 		org := record.Org
+		if kind, err := vaultKind(ctx, tx, org, id); err != nil || kind != vault.Workspace {
+			return cmp.Or(err, vault.ErrConflict)
+		}
 		var live bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_workspaces WHERE id=? AND org_id=? AND deleted_at='')`, workspace, org).Scan(&live); err != nil {
 			return err

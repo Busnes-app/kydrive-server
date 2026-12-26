@@ -52,6 +52,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/editor/session", s.vaultDevice(s.vaultEditorSession))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/workspace", s.vaultDevice(s.bindVaultWorkspace))
 	s.mux.HandleFunc("GET /api/vaults/{id}/workspace-members", s.vaultDevice(s.vaultWorkspaceMembers))
+	s.peopleFolderRoutes()
 	s.mux.HandleFunc("POST /api/vault-recovery", s.vaultDevice(s.commitVaultRecovery))
 	s.mux.HandleFunc("GET /api/vault-recovery", s.vaultRead(s.vaultRecoveryCopy))
 	s.mux.HandleFunc("GET /api/vault-recovery/{user}/records", s.vaultRead(s.vaultRecoveryHistory))
@@ -210,6 +211,10 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusConflict, "Vault restored from a backup; replay its log")
 	case errors.Is(err, vault.ErrFeedRestored):
 		s.writeError(w, http.StatusConflict, "Vault files restored from a backup; open the workspace to check them")
+	case errors.Is(err, vault.ErrKeyChange):
+		s.writeJSON(w, http.StatusConflict, map[string]string{"code": "key_change", "error": "Someone is gone from this folder. Changes wait until a manager opens it"})
+	case errors.Is(err, drive.ErrLastManager):
+		s.writeJSON(w, http.StatusConflict, map[string]string{"code": "last_manager", "error": "Choose another person who can manage this folder first"})
 	case errors.Is(err, drive.ErrIntentCancelled):
 		s.writeError(w, http.StatusConflict, "Vault write cancelled")
 	case errors.Is(err, vault.ErrConflict), errors.Is(err, drive.ErrConflict):
@@ -282,6 +287,11 @@ func (s *Server) commitVaultRecord(w http.ResponseWriter, r *http.Request, user 
 		return
 	}
 	head, err := s.store.Drive().CommitVaultRecord(r.Context(), user, record)
+	s.vaultReceipt(w, head, record, err)
+}
+
+// vaultReceipt answers a committed record with the publisher's receipt, or with err.
+func (s *Server) vaultReceipt(w http.ResponseWriter, head vault.Head, record vault.Record, err error) {
 	if err != nil {
 		s.vaultError(w, err)
 		return

@@ -55,6 +55,7 @@ type uploadVault struct {
 	cp                vault.Checkpoint
 	mgrPrint, edPrint string
 	tree              vault.TreeHead
+	kind              vault.Kind
 	opened            sync.Map // each upload session's version, by ID
 }
 
@@ -65,21 +66,29 @@ func newUploadVault(t *testing.T) *uploadVault {
 }
 
 // newHostedUploadVault is newUploadVault on a multi-tenant server, in the staff's organization.
-func newHostedUploadVault(t *testing.T) *uploadVault {
+func newHostedUploadVault(t *testing.T) *uploadVault { return newHostedVault(t, vault.Workspace) }
+
+func newHostedVault(t *testing.T, kind vault.Kind) *uploadVault {
 	t.Helper()
 	cfg := newDefaultTestConfig(t, t.TempDir(), multiTestDB(t))
+	cfg.Database.PeopleFolders = kind == vault.People
 	cfg.Security.KeyInDataDir = false
 	st, err := store.Open(t.Context(), cfg.Database, cfg.Security.EncryptionKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	return newUploadVaultOn(t, st, cfg)
+	return newVaultOn(t, st, cfg, kind)
 }
 
 func newUploadVaultOn(t *testing.T, st store.Store, cfg *config.Config) *uploadVault {
 	t.Helper()
-	v := &uploadVault{t: t, org: st.Drive().LocalOrg(), st: st, cfg: cfg}
+	return newVaultOn(t, st, cfg, vault.Workspace)
+}
+
+func newVaultOn(t *testing.T, st store.Store, cfg *config.Config, kind vault.Kind) *uploadVault {
+	t.Helper()
+	v := &uploadVault{t: t, kind: kind, org: st.Drive().LocalOrg(), st: st, cfg: cfg}
 	v.configure()
 	v.srv = api.NewServer(cfg, st)
 	v.found(loginAs(t, v.srv, st, "upmgr", "user"), loginAs(t, v.srv, st, "upzed", "user"))
@@ -171,12 +180,16 @@ func (v *uploadVault) call(d *signer, method, path string, body []byte, want int
 // commit signs record as the manager, commits it and advances the witness to it.
 func (v *uploadVault) commit(record vault.Record) {
 	v.t.Helper()
-	signed, err := vault.Workspace.Sign(record, v.mgrKey)
+	signed, err := v.kind.Sign(record, v.mgrKey)
 	if err != nil {
 		v.t.Fatal(err)
 	}
+	path, body := "/api/vaults/"+signed.Vault+"/records", vaultJSON(signed)
+	if v.kind == vault.People && signed.Sequence == 1 {
+		path, body = "/api/drive/people-folders", vaultJSON(map[string]any{"record": signed, "name": v.folderName(signed, "Trip")})
+	}
 	var receipt vault.Receipt
-	if err := json.Unmarshal(v.call(v.mgrA, "POST", "/api/vaults/"+signed.Vault+"/records", vaultJSON(signed), 200).Body.Bytes(), &receipt); err != nil {
+	if err := json.Unmarshal(v.call(v.mgrA, "POST", path, body, 200).Body.Bytes(), &receipt); err != nil {
 		v.t.Fatal(err)
 	}
 	v.head, v.receipts = signed, append(v.receipts, receipt)
@@ -1055,7 +1068,7 @@ func newPoolVault(t *testing.T) *poolVault {
 			t.Fatal(err)
 		}
 	}
-	v := &uploadVault{t: t, org: org, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
+	v := &uploadVault{t: t, kind: vault.Workspace, org: org, st: m.st, cfg: m.cfg, publisher: mustHybrid(t), witnessKey: mustHybrid(t), mgrKey: mustHybrid(t), mgrAge: mustAge(t), gen: mustAge(t)}
 	var err error
 	if v.witness, err = vault.InitializeWitness(t.Context(), filepath.Join(t.TempDir(), "witness.db"), witnessMarker(t), v.witnessKey, v.publisher.Public()); err != nil {
 		t.Fatal(err)

@@ -67,7 +67,7 @@ func (d *signer) sign(r *http.Request, body []byte) {
 		panic(err)
 	}
 	r.Header.Set("Authorization", "Bearer "+d.token)
-	if _, set := r.Header[vaultFormat]; !set && strings.HasPrefix(r.URL.Path, "/api/vault") {
+	if _, set := r.Header[vaultFormat]; !set && (strings.HasPrefix(r.URL.Path, "/api/vault") || strings.HasPrefix(r.URL.Path, "/api/drive/people-folders")) {
 		r.Header.Set(vaultFormat, "2")
 	}
 	r.Header.Set("KyDrive-Date", date)

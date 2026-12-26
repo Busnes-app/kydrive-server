@@ -31,10 +31,12 @@ CREATE INDEX drive_vault_items_purged ON drive_vault_file_states(org_id,vault_id
 var unplacedPage = 500
 
 // unplacedHeld is true while no member can place the file of row s: its org is stopped, its folder is
-// closed after a restore, or its workspace is in the trash.
+// closed after a restore, its workspace or people folder is in the trash, or a people folder waits for a
+// new key.
 var unplacedHeld = `(NOT EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=s.org_id AND ` + orgServing("o") + `)
 OR EXISTS(SELECT 1 FROM drive_vaults va LEFT JOIN drive_workspaces w ON w.id=va.workspace
- WHERE va.org_id=s.org_id AND va.id=s.vault_id AND (va.restored<>0 OR va.feed_restored<>0 OR COALESCE(w.deleted_at,'')<>'')))`
+ WHERE va.org_id=s.org_id AND va.id=s.vault_id AND (va.restored<>0 OR va.feed_restored<>0 OR COALESCE(w.deleted_at,'')<>''))
+OR EXISTS(SELECT 1 FROM drive_people_folders f WHERE f.org_id=s.org_id AND f.vault_id=s.vault_id AND (f.deleted_at<>0 OR ` + keyChangeDue("f") + `)))`
 
 // unplacedDue selects the files to delete: not placed since the moment given, by whoever could.
 var unplacedDue = `FROM drive_vault_unplaced s WHERE s.purged=0 AND s.since<? AND ` + orgRetains("s") + ` AND NOT ` + unplacedHeld + `
@@ -125,12 +127,7 @@ func (s *Store) unplacedAfter(ctx context.Context, before int64, last vault.Docu
 func (s *Store) purgeUnplaced(ctx context.Context, at time.Time, f vault.Document) (blobs []string, err error) {
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
 		blobs = nil
-		// In a save's order: the quota lock, then the vault's row, so none of them runs beside this. A
-		// vault that nobody can be charged for has no quota to lock.
-		if err := s.lockVaultQuota(ctx, tx, f.Org, f.Vault); err != nil && !errors.Is(err, ErrQuota) {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET hash=hash WHERE org_id=? AND id=?`, f.Org, f.Vault); err != nil {
+		if err := s.lockVault(ctx, tx, f.Org, f.Vault); err != nil {
 			return err
 		}
 		var one int

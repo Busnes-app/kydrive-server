@@ -188,12 +188,13 @@ func (s *Server) vaultNotices(w http.ResponseWriter, r *http.Request, user strin
 func (s *Server) confirmVaultFeed(w http.ResponseWriter, r *http.Request, user string) {
 	var in struct {
 		Checkpoint vault.Checkpoint `json:"checkpoint"`
+		Members    string           `json:"members"` // in a people folder, the list a manager looked at
 	}
 	if !vault.ID(r.PathValue("id")) || vault.Decode(r.Body, &in) != nil {
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	if err := s.store.Drive().ConfirmVaultFeed(r.Context(), user, r.PathValue("id"), in.Checkpoint, s.config.Vault.Witness, s.now); err != nil {
+	if err := s.store.Drive().ConfirmVaultFeed(r.Context(), user, r.PathValue("id"), in.Members, in.Checkpoint, s.config.Vault.Witness, s.now); err != nil {
 		s.vaultError(w, err)
 		return
 	}

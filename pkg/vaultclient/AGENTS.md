@@ -199,6 +199,9 @@ and the WebAssembly adapter.
 - `CreateVault` takes the vault's kind; an open vault has that kind (`Session.Kind`), and `ChangeMembership` and `Rekey` sign for it. In a `People` vault `add` and
   a higher role need `Clicked`, the fingerprint of the key shown beside the person the manager
   chose: no code may fill it in from a server's list.
+- `CreatePeopleFolder` makes the first record of a people folder and its `vault.FolderName` together;
+  `RenamePeopleFolder` signs a new name against the open head, and `OpenFolderName` opens one only
+  when a manager in the verified history signed it (`foldername_test.go`).
 - `verifyHistory` looks up each pair of person and key once per call. Every record names all
   members, so doing it per record made 97 records of up to 49 members cost 0.8 s in WebAssembly,
   not 0.14 s.
