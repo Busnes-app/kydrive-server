@@ -225,7 +225,7 @@ Own drive schema and domain operations over the application's database and blob 
   staging reads, blob writes and SQL. `CompleteVaultUpload` gives its lease back after the re-seal (`free`): its
   commit can wait for a storage report. Cleanup attempts are bounded separately so a timeout
   can release the session claim without deleting staged data. Local filesystem calls are not
-  forcibly interrupted. `admission_test.go` covers fairness, busy retries, the budget and a noisy-org
+  forcibly interrupted. `admission_test.go` covers fairness (also across two servers, `TestManyWaitingUploadsLeaveAnotherOrgItsTurn`), a waiter gone away, busy retries, the budget and a noisy-org
   load run (`KYDRIVE_LOAD_MIB=<n>` for a measured run).
 - `vault_selfcheck.go` (rollback spec §6.2, advisory; drive schema 56): `CheckVaultFeeds`
   compares, per vault, the feed witness's checkpoint of each epoch KyDrive holds (current, and

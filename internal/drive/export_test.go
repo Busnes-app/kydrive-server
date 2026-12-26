@@ -632,3 +632,6 @@ func PurgeListedUnplaced(ctx context.Context, s *Store, at time.Time, org, id, f
 
 // NextPoll is how long a waiting completion waits before it asks again (admission.go).
 var NextPoll = nextPoll
+
+// WaiterLive is how long a waiting completion that stopped asking still counts (admission.go).
+const WaiterLive = waiterLive
