@@ -20,35 +20,40 @@ func (s *Store) EnrollVaultKey(ctx context.Context, user string, key VaultKey) e
 	if _, err := hybridsig.ParsePublicKey(key.Signing); err != nil || !vault.ValidRecipient(key.Recipient) {
 		return ErrInvalid
 	}
-	data, err := json.Marshal(key)
-	if err != nil {
-		return err
-	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		org, err := vaultPrincipal(ctx, tx, user)
 		if err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_user_keys(org_id,user_id,body) VALUES(?,?,?) ON CONFLICT DO NOTHING`, org, user, string(data))
-		if err != nil {
-			return err
-		}
-		inserted, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if inserted == 1 {
-			return event(WithOrg(ctx, org), tx, user, "vault.key_enrolled", user)
-		}
-		var existing string
-		if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_user_keys WHERE org_id=? AND user_id=?`, org, user).Scan(&existing); err != nil {
-			return err
-		}
-		if existing != string(data) {
-			return ErrConflict
-		}
-		return nil
+		return enrollVaultKey(ctx, tx, org, user, key)
 	})
+}
+
+// enrollVaultKey enrols a key its caller has checked. The same key again changes nothing.
+func enrollVaultKey(ctx context.Context, tx *sql.Tx, org, user string, key VaultKey) error {
+	data, err := json.Marshal(key)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_user_keys(org_id,user_id,body) VALUES(?,?,?) ON CONFLICT DO NOTHING`, org, user, string(data))
+	if err != nil {
+		return err
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if inserted == 1 {
+		return event(WithOrg(ctx, org), tx, user, "vault.key_enrolled", user)
+	}
+	var existing string
+	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_user_keys WHERE org_id=? AND user_id=?`, org, user).Scan(&existing); err != nil {
+		return err
+	}
+	if existing != string(data) {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (s *Store) VaultUserKey(ctx context.Context, user, target string) (VaultKey, error) {

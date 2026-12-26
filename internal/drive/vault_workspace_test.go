@@ -4,12 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -138,6 +143,116 @@ func TestBoundWorkspaceTakesOnlyCiphertext(t *testing.T) {
 	noErr(t, "ciphertext", drive.VaultFits(f.ctx, f.d, drive.DefaultOrg, id, 1))
 	if _, err := f.d.Publish(f.ctx, "wmgr", drive.File{Workspace: mine, Name: "d.txt"}, drive.Version{Blob: uuid.NewString(), Digest: strings.Repeat("d", 64)}, 0); err != nil {
 		t.Fatalf("an unbound workspace refused plaintext: %v", err)
+	}
+}
+
+// TestBindingEndsReadableUploads: a workspace that becomes encrypted takes its open upload sessions
+// with it, with the bytes the server can read. A session an older server left open takes no more,
+// and its owner can still cancel it.
+func TestBindingEndsReadableUploads(t *testing.T) {
+	t.Parallel()
+	f := newBoundFixture(t)
+	staging := t.TempDir()
+	open := func(user, name string) string {
+		u, err := f.d.StartUpload(f.ctx, user, drive.UploadSession{Workspace: f.ws, Name: name, Size: 6}, 1<<20)
+		noErr(t, "start", err)
+		_, err = appendChunk(f.d, staging, user, u.ID, 0, "abc")
+		noErr(t, "append", err)
+		return u.ID
+	}
+	sent, full := open("wed", "sent.txt"), open("wmgr", "full.txt")
+	_, err := appendChunk(f.d, staging, "wmgr", full, 3, "def")
+	noErr(t, "append", err)
+	mine, err := f.d.EnsurePersonalWorkspace(f.ctx, "wed")
+	noErr(t, "My files", err)
+	other, err := f.d.StartUpload(f.ctx, "wed", drive.UploadSession{Workspace: mine, Name: "other.txt", Size: 6}, 1<<20)
+	noErr(t, "start", err)
+	_, err = appendChunk(f.d, staging, "wed", other.ID, 0, "abc")
+	noErr(t, "append", err)
+
+	id := plantVault(t, f.db, drive.DefaultOrg, f.ws, [2]string{"wmgr", vault.Manager})
+	noErr(t, "bind", f.d.BindVaultWorkspace(f.ctx, objects.DirTree(staging), "wmgr", id, f.ws))
+	if _, err := appendChunk(f.d, staging, "wed", sent, 3, "def"); !errors.Is(err, drive.ErrDenied) {
+		t.Errorf("append after the binding: %v, want ErrDenied", err)
+	}
+	if _, err := f.d.CompleteUpload(f.ctx, objects.DirTree(staging), objects.Dir(t.TempDir()), "wmgr", full); !errors.Is(err, drive.ErrDenied) {
+		t.Errorf("completion after the binding: %v, want ErrDenied", err)
+	}
+	left, err := os.ReadDir(staging)
+	noErr(t, "staging", err)
+	if len(left) != 1 || left[0].Name() != other.ID {
+		t.Errorf("staging holds %v, want only the other workspace's upload", left)
+	}
+	_, err = appendChunk(f.d, staging, "wed", other.ID, 3, "def")
+	noErr(t, "another workspace's upload", err)
+
+	// As an older server left it: bound, with an open session.
+	old, err := f.d.StartUpload(f.ctx, "wed", drive.UploadSession{Workspace: mine, Name: "old.txt", Size: 6}, 1<<20)
+	noErr(t, "start", err)
+	if _, err := f.db.Exec(`UPDATE drive_upload_sessions SET workspace=?,received=6 WHERE id=?`, f.ws, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.d.CompleteUpload(f.ctx, objects.DirTree(staging), objects.Dir(t.TempDir()), "wed", old.ID)
+	wantEncrypted(t, "completion of an old session", err)
+	if _, err := f.db.Exec(`UPDATE drive_upload_sessions SET received=0 WHERE id=?`, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = appendChunk(f.d, staging, "wed", old.ID, 0, "abc")
+	wantEncrypted(t, "append to an old session", err)
+	if n := count(t, f.d, `SELECT COUNT(*) FROM drive_upload_segments WHERE session=?`, old.ID); n != 0 {
+		t.Errorf("%d pieces kept of an old session", n)
+	}
+}
+
+// TestBindingRacesReadableUploads: whichever of a binding and an upload's step comes first, no
+// session and no readable byte is left in the encrypted workspace.
+func TestBindingRacesReadableUploads(t *testing.T) {
+	t.Parallel()
+	for i := range 8 {
+		f := newBoundFixture(t)
+		staging, blobs := t.TempDir(), t.TempDir()
+		u, err := f.d.StartUpload(f.ctx, "wed", drive.UploadSession{Workspace: f.ws, Name: "a.txt", Size: 6}, 1<<20)
+		noErr(t, "start", err)
+		if i%2 == 1 {
+			_, err = appendChunk(f.d, staging, "wed", u.ID, 0, "abcdef")
+			noErr(t, "append", err)
+		}
+		id := plantVault(t, f.db, drive.DefaultOrg, f.ws, [2]string{"wmgr", vault.Manager})
+		var bind error
+		var wg sync.WaitGroup
+		wg.Go(func() { bind = f.d.BindVaultWorkspace(f.ctx, objects.DirTree(staging), "wmgr", id, f.ws) })
+		wg.Go(func() { // refused or not: only what is left counts
+			_, _ = f.d.StartUpload(f.ctx, "wed", drive.UploadSession{Workspace: f.ws, Name: "b.txt", Size: 6}, 1<<20)
+		})
+		wg.Go(func() {
+			if i%2 == 0 {
+				_, _ = appendChunk(f.d, staging, "wed", u.ID, 0, "abc")
+				return
+			}
+			_, _ = f.d.CompleteUpload(f.ctx, objects.DirTree(staging), objects.Dir(blobs), "wed", u.ID)
+		})
+		wg.Wait()
+		files := count(t, f.d, `SELECT COUNT(*) FROM drive_files WHERE workspace=?`, f.ws)
+		if files > 0 { // the upload was saved first: the workspace is not empty and stays as it was
+			if !errors.Is(bind, vault.ErrConflict) {
+				t.Errorf("binding a workspace with a file: %v", bind)
+			}
+			continue
+		}
+		noErr(t, "bind", bind)
+		if n := count(t, f.d, `SELECT COUNT(*) FROM drive_upload_sessions WHERE workspace=?`, f.ws); n != 0 {
+			t.Errorf("round %d: %d sessions left", i, n)
+		}
+		for _, dir := range []string{staging, blobs} {
+			if err := filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
+				if err == nil && !e.IsDir() {
+					t.Errorf("round %d: %s left", i, path)
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

@@ -115,7 +115,8 @@ func fillRecoveryEras(ctx context.Context, tx *sql.Tx) error {
 }
 
 // CommitVaultRecovery registers, rotates or (signed by the enrolled recovery key) replaces
-// the caller's account key. A retry of the newest record succeeds unchanged.
+// the caller's account key. The first registration also enrols the key it names, unless an
+// older client enrolled it before. A retry of the newest record succeeds unchanged.
 func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRecovery) error {
 	if !vault.ValidRecoveryCopy(in.Copy, in.Record.Copy) || !validKeyringEnvelope(in.Envelope) {
 		return vault.ErrInvalid
@@ -133,7 +134,8 @@ func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRe
 			return vault.ErrDenied
 		}
 		current, err := vaultUserKey(ctx, tx, org, user)
-		if err != nil {
+		first := errors.Is(err, vault.ErrMissing) && in.Record.Change == "register"
+		if err != nil && !first {
 			return err
 		}
 		before, size, err := vaultRecoveryHead(ctx, tx, org, user)
@@ -148,6 +150,12 @@ func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRe
 		}
 		if err := vault.VerifyRecovery(before, in.Record); err != nil {
 			return err
+		}
+		if first {
+			if err := enrollVaultKey(ctx, tx, org, user, in.Record.Key); err != nil {
+				return err
+			}
+			current = in.Record.Key
 		}
 		// The chain must start from, and a rotation keep, the enrolled key.
 		from := in.Record.Key

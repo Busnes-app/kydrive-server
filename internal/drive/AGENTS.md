@@ -193,7 +193,8 @@ Own drive schema and domain operations over the application's database and blob 
 - Schema 49 (`vault_recovery.go`) adds `drive_vault_recovery.keyring_envelope`: the recovery identity sealed under the hosted keyring key (`VaultRecovery.Envelope`, JSON `keyring_envelope`), kept beside the copy on the newest row, cleared with it by the next commit, bounded to `MaxKeyringEnvelope` and a leading `0x01`. The server cannot open it and the `hybridsig` chain does not cover it; its integrity is its AES-GCM tag.
 - Schema 36 (`vault_recovery.go`) keeps each account's recovery chain, derived from its user
   key row, with only the newest row holding the opaque copy. A recovery-signed replacement
-  updates the user key in the same transaction. Vault records and revisions need a signer
+  updates the user key in the same transaction, and a `register` for an account without a key
+  enrols the one it names (`TestRegisteringRecoveryEnrolsTheKey`). Vault records and revisions need a signer
   key the log pins, apart from a member's own `rekey`.
 - Schema 40 (DB-M2, `vault_recovery.go`) adds each recovery row's `key_fingerprint` (indexed, for
   era-scoped history reads from a pin) and `chain_bytes`, the chain's running total, which caps it
@@ -216,14 +217,16 @@ Own drive schema and domain operations over the application's database and blob 
   `CompleteVaultUpload` wait for a lease in `drive_completions`, shared by every replica (a
   PostgreSQL advisory lock per cell serializes the grant). `Admission` caps leases per cell
   (`home_region` of the org; '' single-tenant) and per org, and waiting requests per org;
-  defaults `DefaultAdmission` (64, 4, 32, 20 s wait; configurable via `KYDRIVE_COMPLETION_{CELL,ORG,QUEUE}_LIMIT`). A freed slot goes to the waiting org
-  holding the fewest leases, then the fewest waiting, its oldest live waiter first; a waiter keeps its place for a
-  minute across retries. Past the wait the call returns `ErrBusy` with the session intact. A
+  defaults `DefaultAdmission` (64, 4, 32, 20 s wait; configurable via `KYDRIVE_COMPLETION_{CELL,ORG,QUEUE}_LIMIT`). Free slots go one by one to the waiting org
+  holding the fewest leases, then the fewest waiting, its oldest live waiter first; every waiter whose turn that
+  makes it may take one, so a slot never waits for the oldest alone. A waiter asks again after about 40 ms when it
+  is next, later further back, and half as often each time nothing moved, up to twice a second (`nextPoll`,
+  `TestShortCompletionsDoNotStall`). It keeps its place for a minute across retries. Past the wait the call returns `ErrBusy` with the session intact. A
   lease ends with its completion or one minute after its budget. The work deadline reaches
   staging reads, blob writes and SQL. `CompleteVaultUpload` gives its lease back after the re-seal (`free`): its
   commit can wait for a storage report. Cleanup attempts are bounded separately so a timeout
   can release the session claim without deleting staged data. Local filesystem calls are not
-  forcibly interrupted. `admission_test.go` covers fairness, busy retries, the budget and a noisy-org
+  forcibly interrupted. `admission_test.go` covers fairness (also across two servers, `TestManyWaitingUploadsLeaveAnotherOrgItsTurn`), a waiter gone away, busy retries, the budget and a noisy-org
   load run (`KYDRIVE_LOAD_MIB=<n>` for a measured run).
 - `vault_selfcheck.go` (rollback spec §6.2, advisory; drive schema 56): `CheckVaultFeeds`
   compares, per vault, the feed witness's checkpoint of each epoch KyDrive holds (current, and
@@ -291,7 +294,10 @@ Own drive schema and domain operations over the application's database and blob 
   deleted with its vault (FK cascade) and by `removeWorkspace`. `BindVaultWorkspace` needs a
   vault manager who manages the live workspace of the same org, no file in the workspace (any
   state) and no version, upload or editor binding in the vault; it moves `drive_vaults.workspace`
-  and writes `vault.bind_workspace` in one transaction. `vaultCeiling` is the caller's workspace
+  and writes `vault.bind_workspace` in one transaction, which also ends the workspace's open
+  file upload sessions, claimed ones too (`upload.cancelled` each); their staging goes right after
+  it, and `AppendUpload` and `CompleteUpload` answer `ErrEncrypted` for a session left by an older
+  release (`TestBindingEndsReadableUploads`, `TestBindingRacesReadableUploads`). `vaultCeiling` is the caller's workspace
   rank (`rankSQL`) for a bound vault, else manager. `vaultAccess` (behind `vaultDocumentScope`,
   `CheckVaultAccess` and manager purges) is the one place vault access is resolved: role capped
   by the ceiling, so a member without workspace access is refused ciphertext, tree, upload,

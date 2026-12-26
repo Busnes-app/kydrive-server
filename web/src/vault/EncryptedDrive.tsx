@@ -15,7 +15,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { ClockWrong, loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, KEY_CHANGE, NotRecorded, OtherVaultShown, PinChanged, REMOVED, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, bindingKey, bindings, onDeviceWiped, openFolders, removedDevice, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, KEY_CHANGE, KeyHere, NotRecorded, OtherVaultShown, PinChanged, REMOVED, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, bindingKey, bindings, onDeviceWiped, openFolders, removedDevice, vaultSession } from './client';
 import { knownVault } from './known';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
@@ -136,6 +136,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const [passphrase, setPassphrase] = useState('');
   const [again, setAgain] = useState('');
   const [recoveryInput, setRecoveryInput] = useState('');
+  const [outrun, setOutrun] = useState(false); // another browser set up the account first
   const [recovery, setRecovery] = useState('');
   const [copied, setCopied] = useState(false);
   const [waiting, setWaiting] = useState<Entitled[]>([]);
@@ -385,14 +386,19 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         // A device the server no longer knows or revoked without a wipe (a rebuilt server, expiry,
         // sign-out) is linked again once per page; the keyring restores the key, so nothing only
         // this browser held is lost.
-        const relink = async (e: unknown) => { if (!staleDevice(e) || !s.relinkOnce()) throw e; await s.relinkHosted(approve); };
+        const relink = async (e: unknown) => { if (!staleDevice(e) || !s.relinkOnce()) throw e; await orTheirs(() => s.relinkHosted(approve)); };
+        const openKey = async () => {
+          if (s.hasKey()) await s.unlockHosted();
+          else if (await s.link(approve) === 'new') await s.createKeyHosted();
+          else await s.restoreHosted();
+        };
+        // orTheirs opens the account's key if another browser set it up while this one did.
+        const orTheirs = async (work: () => Promise<void>) => { try { await work(); } catch (e) { if (!await s.giveWay(e)) throw e; await openKey(); } };
         if (!s.isUnlocked()) {
           try {
-            if (s.isLinking() && s.hasKey()) await s.relinkHosted(approve); // cut short after it linked
+            if (s.isLinking() && s.hasKey()) await orTheirs(() => s.relinkHosted(approve)); // cut short after it linked
             else if (s.needsPassphrase()) { setPhase('unlock'); return; }
-            else if (s.hasKey()) await s.unlockHosted();
-            else if (await s.link(approve) === 'new') await s.createKeyHosted();
-            else await s.restoreHosted();
+            else await orTheirs(openKey);
           } catch (e) {
             if (staleDevice(e)) await relink(e);
             // A revoked or wiped device is told so: signing in again cannot bring it back.
@@ -405,10 +411,10 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
           restartDone();
         }
         if (!live) return;
-        try { await openAll(); } catch (e) { await relink(e); if (live) await openAll(); }
+        try { await openAll(); } catch (e) { if (await s.giveWay(e)) await openKey(); else await relink(e); if (live) await openAll(); }
         return;
       } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
-      await openAll();
+      try { await openAll(); } catch (e) { if (!await s.giveWay(e)) throw e; if (live) await takeTheirs(s); }
     }).catch(e => { if (live || e instanceof DeviceWiped) fail(e, at); }).finally(() => { void vaultSession(user, config).then(s => { if (live && s.isUnlocked()) unlocked.current?.(s); }, () => {}); });
     return () => { live = false; };
     // Only a change of workspace or vault, or Try again, reopens; open reads the rest when it runs.
@@ -586,15 +592,33 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // The key is the account's: what it opens is the workspace on the screen by then, a run of its own.
   const keyStep = async (work: (s: VaultSession) => Promise<string | null | void>) => {
     if (!session) return;
-    let key: string | null | void = null;
-    if (!await run(async () => { key = await work(session); setPassphrase(''); setAgain(''); setRecoveryInput(''); onUnlocked?.(session); })) return;
+    let key: string | null | void = null, other = false;
+    if (!await run(async () => {
+      try { key = await work(session); } catch (e) {
+        if (e instanceof KeyHere) setPhase('unlock');
+        if (!await session.giveWay(e)) throw e;
+        other = true;
+      }
+      setPassphrase(''); setAgain(''); setRecoveryInput('');
+      if (!other) onUnlocked?.(session);
+    })) return;
+    if (other) { if (keyringScope()) setTries(n => n + 1); else await run(() => takeTheirs(session)); return; }
     if (typeof key === 'string') { setRecovery(key); setPhase('recovery'); } else await run(() => open(session));
   };
   const approve = (body: Record<string, string>) => stepUp(() => change('/api/devices/approve', 'POST', body));
-  const link = () => session && run(async left => {
-    const kind = await session.link(approve);
+  const linkTo = async (s: VaultSession, left: () => boolean) => {
+    const kind = await s.link(approve);
     if (!left()) setPhase(kind === 'new' ? 'new-key' : 'restore');
-  });
+  };
+  const link = () => session && run(left => linkTo(session, left));
+  // takeTheirs goes on without this browser's key once it gave way to the account's (giveWay): the
+  // person opens the one another tab saved here, or restores it.
+  async function takeTheirs(s: VaultSession) {
+    const at = now();
+    if (s.hasKey()) { setPhase('unlock'); return; }
+    setOutrun(true); setPhase('link');
+    await linkTo(s, () => gone(at));
+  }
 
   const go = (id: string, name?: string) => {
     if (!session) return;
@@ -859,7 +883,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       {passphraseFields(true)}
       <div className="button-row"><button disabled={busy || !newOk}>Create encryption key</button></div></form>)
     : phase === 'restore' ? keyPanel('Restore your encryption key', <form className="form" onSubmit={e => { e.preventDefault(); if (newOk && recoveryInput.trim()) void keyStep(s => s.restore(recoveryInput, passphrase)); }}>
-      <p>Your account already has an encryption key. Enter the recovery key you saved when you set it up, then choose a passphrase for this browser.</p>
+      <p>{outrun ? 'Another browser set up encryption for your account first, so this one uses the same key.' : 'Your account already has an encryption key.'} Enter the recovery key you saved when you set it up, then choose a passphrase for this browser.</p>
       <label className="field">Recovery key<input autoFocus required autoComplete="off" spellCheck={false} value={recoveryInput} onChange={e => setRecoveryInput(e.target.value)} /></label>
       {passphraseFields(true)}
       <div className="button-row"><button disabled={busy || !newOk || !recoveryInput.trim()}>Restore key</button></div></form>)

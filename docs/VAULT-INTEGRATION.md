@@ -342,17 +342,23 @@ everybody else with 409, as only a manager's device can confirm or restart it.
 
 ### Recovery key and key replacement
 
-Each account registers a recovery key after enrolling (decision D12, 12A + 12C). The format
+Each account registers a recovery key when it enrols (decision D12, 12A + 12C). The format
 and rules are in the vault design's "Recovery key" section; `pkg/vaultclient` builds and
 verifies every record (`RegisterRecovery`, `ReplaceIdentity`, `RotateRecovery`,
 `OpenRecovery`, `VerifyRecoveryChain`, `Session.Rekey`). The routes accept native signed
 devices only: any `Origin` header, the staging browser origin included, is refused.
 
 - `POST /api/vault-recovery` commits the next record of the caller's recovery chain with its
-  copy: `register` (sequence 1, the enrolled key), `rotate` (a new recovery key, signed by the
+  copy: `register` (sequence 1, the account key), `rotate` (a new recovery key, signed by the
   old one) or `replace` (a new account key, signed by the enrolled recovery key). Each
   record also carries signatures by its new account and recovery keys. A replacement updates
   the enrolled key in the same transaction; `PUT /api/vault-keys` still refuses any other change.
+- Enrol a new account with `register` alone: if it has no key yet, the server enrols the
+  record's key in the same transaction, so it holds the key and its recovery, or neither. The
+  same request again answers `204`; another key answers `409`. `PUT /api/vault-keys` first and
+  `register` after still works. After a `409`, compare `GET /api/vault-keys/{user}` with your key:
+  if another client set up the account first, keep yours aside, link again and restore the
+  account's key. A client with several windows makes the key in one of them at a time.
 - `GET /api/vault-recovery` returns the caller's newest record and copy. Only the newest copy
   is kept, so a rotation deletes the copy the old recovery key opens.
 - `GET /api/vault-recovery/{user}/records` returns an account's signed chain, without copies,
@@ -408,6 +414,7 @@ own origin is the vault browser origin: the browser links with the PKCE approval
 - `PUT /api/vaults/{id}/workspace` `{"workspace": "<id>"}`: binds a vault with no versions,
   uploads or editor bindings to a workspace with no files that the caller manages, in the same
   org, for good. The vault's quota moves to the workspace. Audited `vault.bind_workspace`.
+  Unfinished uploads of files that are not encrypted are cancelled, and what was sent of them is deleted.
 - `GET /api/vaults/{id}/workspace-members`: the workspace's entitled accounts, groups expanded,
   with workspace roles. `gone` names the vault's members whose account was
   erased or, on a self-hosted server, deleted. A record with a new vault key is answered 409 while it wraps that key for one of them, unless it removes one:
@@ -418,7 +425,7 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   restore the list is that of the backup.
 - In a bound vault a membership record never adds someone without workspace access or gives a
   vault role above the workspace role, and only a workspace manager signs one. A member who
-  loses access keeps only the records. The workspace refuses plaintext with 409.
+  loses access keeps only the records. The workspace refuses plaintext with 409 and the code `workspace_encrypted`.
 - Deleting a bound workspace is always recoverable; purging it deletes the vault.
 
 ### People folders

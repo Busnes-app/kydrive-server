@@ -55,7 +55,7 @@ func (s *Server) driveRoutes() {
 	s.mux.HandleFunc("GET /api/drive/deleted-workspaces", s.orgAdmin(s.driveDeletedWorkspaces))
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/restore", s.orgAdmin(s.driveRestoreWorkspace))
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/folders", s.requireAuthenticated(s.driveFolders))
-	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/folders", s.requireAuthenticated(s.driveAddFolder))
+	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/folders", s.plaintext(s.requireAuthenticated(s.driveAddFolder)))
 	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/files", s.requireAuthenticated(s.driveFiles))
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/uploads", s.plaintext(s.requireAuthenticated(s.driveUpload)))
 	s.shareRoutes()
@@ -68,17 +68,17 @@ func (s *Server) driveRoutes() {
 	s.mux.HandleFunc("PUT /api/drive/upload-sessions/{sid}", s.plaintext(s.requireAuthenticated(s.driveAppendUpload)))
 	// Completion ignores a dropped connection, so shutdown waits for it (WaitDetached) before closing the store.
 	s.mux.HandleFunc("POST /api/drive/upload-sessions/{sid}/complete", s.plaintext(s.tracked(s.requireAuthenticated(s.driveCompleteUpload))))
-	s.mux.HandleFunc("DELETE /api/drive/upload-sessions/{sid}", s.plaintext(s.requireAuthenticated(s.driveCancelUpload)))
+	s.mux.HandleFunc("DELETE /api/drive/upload-sessions/{sid}", s.requireAuthenticated(s.driveCancelUpload))
 	s.mux.HandleFunc("GET /api/drive/files/{id}", s.requireAuthenticated(s.driveFileInfo))
 	s.mux.HandleFunc("GET /api/drive/files/{id}/download", s.plaintext(s.requireAuthenticated(s.driveDownload)))
 	s.mux.HandleFunc("GET /api/drive/files/{id}/versions", s.requireAuthenticated(s.driveVersions))
 	s.mux.HandleFunc("PUT /api/drive/files/{id}/trash", s.requireAuthenticated(s.driveTrash))
 	s.mux.HandleFunc("POST /api/drive/files/{id}/restore", s.requireAuthenticated(s.driveRestore))
-	s.mux.HandleFunc("PUT /api/drive/files/{id}/location", s.requireAuthenticated(s.driveMoveFile))
-	s.mux.HandleFunc("POST /api/drive/files/{id}/copy", s.requireAuthenticated(s.driveCopyFile))
+	s.mux.HandleFunc("PUT /api/drive/files/{id}/location", s.plaintext(s.requireAuthenticated(s.driveMoveFile)))
+	s.mux.HandleFunc("POST /api/drive/files/{id}/copy", s.plaintext(s.requireAuthenticated(s.driveCopyFile)))
 	s.mux.HandleFunc("DELETE /api/drive/files/{id}", s.requireAuthenticated(s.drivePurgeFile))
 	s.mux.HandleFunc("DELETE /api/drive/files/{id}/versions/{revision}", s.requireAuthenticated(s.drivePurgeVersion))
-	s.mux.HandleFunc("PUT /api/drive/folders/{id}/location", s.requireAuthenticated(s.driveMoveFolder))
+	s.mux.HandleFunc("PUT /api/drive/folders/{id}/location", s.plaintext(s.requireAuthenticated(s.driveMoveFolder)))
 	s.mux.HandleFunc("PUT /api/drive/folders/{id}/trash", s.requireAuthenticated(s.driveFolderTrash))
 	s.mux.HandleFunc("DELETE /api/drive/folders/{id}", s.requireAuthenticated(s.drivePurgeFolder))
 	s.mux.HandleFunc("PUT /api/drive/workspaces/{id}/retention", s.singleTenantAdmin(s.driveRetention))
@@ -125,7 +125,8 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		status = 400
 		message = "Invalid drive input"
 	case errors.Is(err, drive.ErrEncrypted):
-		status, message = 409, "This workspace is end-to-end encrypted"
+		s.writeJSON(w, http.StatusConflict, map[string]string{"error": "This workspace is end-to-end encrypted", "code": "workspace_encrypted"})
+		return
 	case errors.Is(err, drive.ErrWriteTooLate):
 		status, message = 408, "The upload took too long; send it again"
 	case errors.Is(err, drive.ErrConflict):
@@ -458,6 +459,12 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 	// Check before writing the blob; Publish checks again. A new version is checked on its file.
 	if f.ID == "" {
 		err = s.store.Drive().AuthorizeItem(r.Context(), user, f.Workspace, f.Parent, "", 2)
+		if err == nil {
+			var id string
+			if id, err = s.store.Drive().WorkspaceVault(r.Context(), f.Workspace); id != "" {
+				err = drive.ErrEncrypted
+			}
+		}
 	}
 	if err != nil {
 		s.driveError(w, err)

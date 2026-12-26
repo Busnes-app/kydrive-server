@@ -180,6 +180,9 @@ func (s *Store) AppendUpload(ctx context.Context, staging objects.Tree, user, id
 	if err != nil {
 		return u, err
 	}
+	if err = plaintextOK(ctx, s.db, u.Workspace); err != nil {
+		return u, err
+	}
 	if start != u.Received {
 		return u, ErrConflict
 	}
@@ -191,7 +194,7 @@ func (s *Store) AppendUpload(ctx context.Context, staging objects.Tree, user, id
 		return u, err
 	}
 	if err = s.appendSegment(ctx, fileUploads, staging, k, user, id, start, length, r); err != nil {
-		return u, err
+		return u, s.encryptedNow(ctx, u.Workspace, err)
 	}
 	u.Received += length
 	return u, nil
@@ -258,6 +261,9 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	if err != nil {
 		return File{}, admissionLookupErr(lookup, err)
 	}
+	if err := plaintextOK(lookup, s.db, u.Workspace); err != nil {
+		return File{}, admissionLookupErr(lookup, err)
+	}
 	key, err := s.KeysFor(lookup, u.Workspace)
 	if err != nil {
 		return File{}, admissionLookupErr(lookup, err)
@@ -282,7 +288,7 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 		DiscardUnsaved(ctx, objects.Scope(blobs, key.org), v.Blob, err)
 	}
 	if err != nil {
-		return File{}, err
+		return File{}, s.encryptedNow(ctx, u.Workspace, err)
 	}
 	v.Mtime = u.Mtime
 	var f File
@@ -293,7 +299,7 @@ func (s *Store) CompleteUpload(ctx context.Context, staging objects.Tree, blobs 
 	})
 	if err != nil {
 		DiscardUnsaved(ctx, objects.Scope(blobs, key.org), v.Blob, err)
-		return f, err
+		return f, s.encryptedNow(ctx, u.Workspace, err)
 	}
 	published = true
 	// The file is published: a failed cleanup must not tell the client otherwise, or its
