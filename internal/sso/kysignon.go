@@ -95,14 +95,20 @@ type directoryUser struct {
 	} `json:"meta"`
 }
 
-// happened is when a two-step reset happened: EventAt, or signed, when this delivery was signed, if
-// there is none that can be read. An event is never later than its delivery.
-func (u *directoryUser) happened(signed time.Time) time.Time {
+// clockDifference is how far the clocks of KyIdentity's servers may be apart (its contract for
+// ky_event_at): the one that signed somebody in need not be the one that handled the reset, nor the
+// one that signs the message.
+const clockDifference = 10 * time.Second
+
+// endsUpTo is the last moment whose sign-ins a two-step reset ends: clockDifference after EventAt. If
+// there is none that can be read, or one later than this delivery can be, it is signed, when this
+// delivery was signed.
+func (u *directoryUser) endsUpTo(signed time.Time) time.Time {
 	var at int64
-	if json.Unmarshal(u.EventAt, &at) != nil || at <= 0 || at > signed.Unix() {
+	if json.Unmarshal(u.EventAt, &at) != nil || at <= 0 || at > signed.Add(clockDifference).Unix() {
 		return signed
 	}
-	return time.Unix(at, 0).UTC()
+	return time.Unix(at, 0).UTC().Add(clockDifference)
 }
 
 // revisionPattern is the weak ETag carrying KyIdentity's per-account revision. Zero would turn
@@ -224,7 +230,7 @@ func (k *KySignOnClient) HandleSyncWebhook(ctx context.Context, headers syncauth
 		// The person's second factor may have been lost or taken. Whatever was signed in or
 		// minted with it ends, whatever the revision, also a first login still in flight. What was
 		// made since stays, also when the message comes late.
-		err = k.store.Users().RevokeDirectoryCredentials(ctx, user.ID, user.happened(event.At), event.ID)
+		err = k.store.Users().RevokeDirectoryCredentials(ctx, user.ID, user.endsUpTo(event.At), event.ID)
 	default:
 		return nil // acknowledge events this version does not consume
 	}
