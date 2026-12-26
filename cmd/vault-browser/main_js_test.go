@@ -436,6 +436,24 @@ func TestBrowserVaultActions(t *testing.T) {
 	if e := call(t, "recoveryCreate", map[string]any{"Sealed": tampered}, nil); e == "" {
 		t.Fatal("resumed a tampered pending recovery")
 	}
+	// A rotation follows that registration with a new recovery key, and resumes like it.
+	rotated, resumed := again, again
+	must(t, "recoveryCreate", map[string]any{"Sealed": recovery.Sealed, "Rotate": true}, &rotated)
+	must(t, "recoveryCreate", map[string]any{"Sealed": rotated.Sealed}, &resumed)
+	if err := vault.VerifyRecovery(&recovery.Upload.Record, rotated.Upload.Record); err != nil || rotated.Upload.Record.Change != "rotate" || rotated.Recovery == recovery.Recovery {
+		t.Fatalf("the rotation does not follow the registration: %v", err)
+	}
+	if resumed.Recovery != rotated.Recovery || resumed.Upload.Record.Hash() != rotated.Upload.Record.Hash() {
+		t.Fatal("the pending rotation did not resume as the same record")
+	}
+	if key, err := vaultclient.ParseRecoveryKey(rotated.Recovery); err != nil {
+		t.Fatal(err)
+	} else if _, err := vaultclient.OpenRecovery(rotated.Upload, key); err != nil {
+		t.Fatalf("the new recovery key does not open the rotated copy: %v", err)
+	}
+	if call(t, "recoveryCreate", map[string]any{"Rotate": true}, nil) == "" || call(t, "recoveryCreate", map[string]any{"Sealed": tampered, "Rotate": true}, nil) == "" {
+		t.Fatal("rotated without a pending recovery that opens")
+	}
 	restore := func(b2 *browser, text string) error {
 		raw, _ := json.Marshal(map[string]any{"Recovery": text, "Upload": recovery.Upload, "Passphrase": "another good passphrase"})
 		_, err := b2.invoke("recoveryRestore", raw)

@@ -1029,9 +1029,12 @@ func TestLeavingWaitsForASave(t *testing.T) {
 	}
 	c := newPeopleVault(t)
 	d, db := c.st.Drive(), testdb.Open(t, c.cfg.Database)
-	for what, change := range map[string]func() error{
-		"leaving":  func() error { _, err := d.LeavePeopleFolder(t.Context(), "usr_upzed", c.head.Vault); return err },
-		"deleting": func() error { return d.SetPeopleFolderDeleted(t.Context(), "usr_upmgr", c.head.Vault, true) },
+	for _, step := range []struct { // in this order: nobody leaves a deleted folder
+		what   string
+		change func() error
+	}{
+		{"leaving", func() error { _, err := d.LeavePeopleFolder(t.Context(), "usr_upzed", c.head.Vault); return err }},
+		{"deleting", func() error { return d.SetPeopleFolderDeleted(t.Context(), "usr_upmgr", c.head.Vault, true) }},
 	} {
 		tx, err := db.BeginTx(t.Context(), nil)
 		if err != nil {
@@ -1042,17 +1045,17 @@ func TestLeavingWaitsForASave(t *testing.T) {
 			t.Fatal(err)
 		}
 		done := make(chan error, 1)
-		go func() { done <- change() }()
+		go func() { done <- step.change() }()
 		select {
 		case err := <-done:
-			t.Fatalf("%s beside a save: %v", what, err)
+			t.Fatalf("%s beside a save: %v", step.what, err)
 		case <-time.After(300 * time.Millisecond):
 		}
 		if err := tx.Rollback(); err != nil {
 			t.Fatal(err)
 		}
 		if err := <-done; err != nil {
-			t.Fatalf("%s: %v", what, err)
+			t.Fatalf("%s: %v", step.what, err)
 		}
 	}
 }
