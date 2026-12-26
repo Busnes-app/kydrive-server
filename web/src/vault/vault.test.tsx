@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { FakeLocks, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
-import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, openFolders, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
+import { Bucket, FakeLocks, FakeRecord, FakeVault, RECOVERY, SECRET_KEY, keptFor, seal } from './fake.test-support';
+import { ACCOUNT_TOO_MANY, AckRequired, CANCELLED_DAMAGED, AGAIN, CHECKING, CHUNK, CROWDED, FeedRolledBack, FILE_CHANGED, MAYBE_SAVED, NO_RECORD_CONFIG, NO_RESERVE_CONFIG, NOT_SAVED, PinChanged, SeenRefused, SignInAgain, TOO_MANY, VAULT_HELD, VaultChanged, VaultRefused, VaultSession, fingerprint, openFolders, recordFull, tooManyVaults, lockVaultSession, resetVaultSession, vaultSession } from './client';
 import type { Item, Kept } from './client';
 import { ClockWrong, toBase64, wrap } from './bridge';
 import type { Transport } from './bridge';
@@ -169,19 +169,172 @@ describe('vault client', () => {
     expect(s.busy - before).toBeGreaterThan(5);
   });
 
-  it('sends the record pin without holding up the write, its counter saved under the record lock first', async () => {
+  it('sends the record pin without holding up the write, its counter saved under the record lock first, and only the newest', async () => {
     const { s, vault } = await readyVault();
     localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
     const counters: number[] = [];
-    // KyIdentity never answers the pin reports.
-    const report = vi.spyOn(SeenRecord.prototype, 'reportPin').mockImplementation((_device, counter) => { counters.push(counter); return new Promise<void>(() => {}); });
+    // KyIdentity does not answer the first pin report for now.
+    let answer!: () => void;
+    const report = vi.spyOn(SeenRecord.prototype, 'reportPin').mockImplementation((_device, counter) => { counters.push(counter); return new Promise<void>(done => { answer = done; }); });
     try {
       await s.upload(vault, '', new File(['hello'], 'a.txt'), 'a.txt', () => {});
       expect(s.list('').map(i => i.name)).toEqual(['a.txt']);
-      expect(counters.length).toBe(3);
-      expect(counters).toEqual([...counters].sort((a, b) => a - b)); // each counter saved before it is sent, so they rise
-      expect(Number(localStorage.getItem('kydrive-vault-seen-counter:u1'))).toBe(counters.at(-1));
+      const saved = Number(localStorage.getItem('kydrive-vault-seen-counter:u1'));
+      expect(counters).toEqual([saved]); // one for the upload's three checks, whose counters were saved before
+      await s.upload(vault, '', new File(['hello'], 'b.txt'), 'b.txt', () => {});
+      await s.upload(vault, '', new File(['hello'], 'c.txt'), 'c.txt', () => {});
+      expect(counters).toEqual([saved]); // the first still waits
+      answer();
+      await vi.waitFor(() => expect(counters).toEqual([saved, saved + 6]));
     } finally { report.mockRestore(); }
+  });
+
+  // A server that limits as KyDrive (a minute's requests of one device) and KyIdentity (writes of one
+  // person) do. run advances the time only by what the page waits.
+  const minute = (limit: number) => {
+    let until = 0, n = 0;
+    const count = { asked: 0, refused: 0 };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (Date.now() >= until) { until = Date.now() + 60_000; n = 0; }
+      count.asked++;
+      if (++n > limit) { count.refused++; return Response.json({ error: 'Too many vault requests' }, { status: 429, headers: { 'Retry-After': '15' } }); }
+      return fake.fetch(input, init);
+    });
+    return count;
+  };
+  const run = async (work: () => Promise<unknown>) => {
+    const serve = globalThis.fetch;
+    let settled = false, asked = 0;
+    vi.stubGlobal('fetch', (...a: Parameters<typeof fetch>) => { asked++; return serve(...a); });
+    const done = work();
+    done.catch(() => {}).finally(() => { settled = true; });
+    // Nothing asked for a moment: the page waits. Until then hashing and other real work goes on.
+    for (let quiet = 0, before = 0; !settled; before = asked) {
+      quiet = asked === before ? quiet + 1 : 0;
+      if (quiet > 20) await vi.advanceTimersToNextTimerAsync(); else await new Promise(r => setImmediate(r));
+    }
+    vi.stubGlobal('fetch', serve);
+    return done;
+  };
+  const clock = () => { fake.resigned = true; vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] }); };
+
+  for (const tabs of [1, 2]) it(`saves every one of 200 small files without a word when the servers limit it, ${tabs} tab${tabs > 1 ? 's' : ''}`, async () => {
+    const { s, vault } = await readyVault();
+    const pages = [s];
+    clock();
+    try {
+      const kept = fake.account = new FakeRecord(new Bucket(3, 60)); // both limits lower than the real ones, so that each meets the uploads
+      let pin = 0;
+      kept.refuse = what => what === 'pin' && ++pin % 5 === 0; // whether or not the limit meets one
+      for (let i = 1; i < tabs; i++) {
+        const other = new VaultSession('u1', config, fake.tab().bridge);
+        await other.unlock(PASSPHRASE);
+        await other.open(vault);
+        pages.push(other);
+      }
+      const count = minute(3000), words: unknown[] = [], names: string[] = [];
+      await run(() => Promise.all(pages.map(async (page, tab) => {
+        for (let i = 0; i < 200 / tabs; i++) {
+          names.push(`${tab}-${i}.txt`);
+          await page.upload(vault, '', new File(['private ' + i], names.at(-1)!), `${tab}-${i}.txt`, () => {}, undefined, (on, why) => { words.push(why ?? on); });
+          const { notRecorded, held } = page.assurance();
+          if (notRecorded || held) words.push(`${tab}-${i}.txt`);
+        }
+      })));
+      await run(() => s.loadTree());
+      expect(words).toEqual([]);
+      expect(s.list('').map(i => i.name).sort()).toEqual(names.sort());
+      expect(fake.uploads.size).toBe(200);
+      expect(kept.refused.append).toBeGreaterThan(0);
+      expect(kept.refused.pin).toBeGreaterThan(0);
+      expect(count.refused).toBeGreaterThan(0);
+      expect(count.asked / 200).toBeLessThan(55); // the server's budgets are set from this (internal/api VaultBudget)
+    } finally { vi.useRealTimers(); }
+  }, 60_000);
+
+  // KyIdentity takes no append for longer than a request waits: the upload's row says so, and it
+  // goes on where it was, whichever of its two writes was cut short.
+  for (const cut of [1, 2]) it(`goes on by itself after its write ${cut} could not be recorded for long, and saves nothing twice`, async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      fake.account = new FakeRecord();
+      await s.loadTree();
+      let until = 0;
+      const before = fake.account.entries.length;
+      fake.account.refuse = write => {
+        if (write === 'append' && !until && fake.account!.entries.length === before + cut - 1) until = Date.now() + 300_000;
+        return write === 'append' && Date.now() < until;
+      };
+      const heard: [boolean, string?][] = [];
+      await run(() => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (...word) => heard.push(word)));
+      expect(heard[0]).toEqual([true, CROWDED]);
+      expect(heard.at(-1)).toEqual([false]);
+      expect(heard.filter(([on]) => !on)).toHaveLength(1);
+      expect(Date.now()).toBeGreaterThan(until);
+      expect(s.assurance()).toMatchObject({ notRecorded: false, held: false });
+      expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+    } finally { vi.useRealTimers(); }
+    expect(fake.requests.filter(r => r.url.endsWith('/complete'))).toHaveLength(1);
+    expect(fake.requests.filter(r => r.method === 'POST' && r.url.includes('/items/'))).toHaveLength(1);
+  });
+
+  // KyDrive's own limit may last that long too, at any step of an upload.
+  for (const step of [/\/uploads$/, /^\/api\/vault-uploads\/[^/]+$/, /\/complete$/, /\/items\//, /\/feed\?/]) it(`goes on by itself after KyDrive refused ${step} for long`, async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      let until = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (step.test(String(input))) until ||= Date.now() + 300_000;
+        return step.test(String(input)) && Date.now() < until ? Response.json({ error: 'Too many vault requests' }, { status: 429 }) : fake.fetch(input, init);
+      });
+      const heard: [boolean, string?][] = [];
+      await run(() => s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, (...word) => heard.push(word)));
+      expect([heard[0], heard.at(-1)]).toEqual([[true, CROWDED], [false]]);
+      expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+      expect(fake.uploads.size).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('waits as often as it takes in one check while something is saved, and only so often when a workspace opens', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      fake.account = new FakeRecord();
+      await s.loadTree();
+      let n = 0;
+      fake.account.refuse = what => what !== 'pin' && ++n % 3 !== 0; // two refusals before each answer
+      await run(() => s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault));
+      expect(s.assurance()).toMatchObject({ notRecorded: false, held: false });
+      expect(fake.account.refused).toMatchObject({ append: 2, read: 6 });
+      fake.commitElsewhere(vault); // another device's change: this open must record it
+      await expect(run(() => s.sync())).rejects.toThrow('Can\'t record this workspace');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('repeats a request the server refused for its rate while something is saved, and gives up after a while', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      let refused = 1;
+      const statuses: number[] = [];
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const r = refused-- > 0 ? Response.json({ error: 'Too many vault requests' }, { status: 429 }) : await fake.fetch(input, init);
+        statuses.push(r.status);
+        return r;
+      });
+      await run(() => s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault));
+      expect(statuses.filter(x => x === 429)).toHaveLength(1);
+      refused = Infinity;
+      let began = Date.now();
+      await expect(run(() => s.sync())).rejects.toMatchObject({ status: 429, message: 'Too many vault requests' });
+      expect(Date.now() - began).toBeLessThan(1_000); // nothing is being saved: whoever reads is told at once
+      began = Date.now();
+      await expect(run(() => s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'two' }, vault))).rejects.toMatchObject({ status: 429 });
+      expect(Date.now() - began).toBeGreaterThan(30_000);
+      expect(Date.now() - began).toBeLessThan(300_000);
+    } finally { vi.useRealTimers(); }
   });
 
   it('says it is saving from an upload\'s start until its item is placed', async () => {
@@ -3514,6 +3667,34 @@ describe('EncryptedDrive', () => {
       expect(await screen.findByRole('button', { name: 'one.txt' }, { timeout: 5000 })).toBeTruthy();
       await waitFor(() => expect(screen.queryByText(/saving in this folder|Still saving/)).toBeNull());
     } finally { clock.mockRestore(); }
+  });
+
+  it('says which file is not safely saved while its write can not be recorded, without a warning, and goes on by itself', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    const kept = fake.account = new FakeRecord();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    await screen.findByText('No files here yet');
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      let left = Infinity; // refusals still to come
+      const before = kept.entries.length;
+      kept.refuse = write => write === 'append' && kept.entries.length >= before + 3 && left-- > 0; // one.txt is saved, then two.txt's version
+      fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['1'], 'one.txt'), new File(['2'], 'two.txt')] } });
+      await act(async () => { for (let i = 0; i < 500 && !screen.queryByText(CROWDED); i++) await vi.advanceTimersByTimeAsync(200); });
+      const row = screen.getByText(CROWDED).closest('li')!;
+      expect(within(row).getByText('two.txt')).toBeTruthy();
+      expect(screen.getByText('Uploading 1 of 2')).toBeTruthy();
+      for (const word of [/Not yet recorded/, /still being checked/, /Retry/, /Can't record/]) expect(screen.queryByText(word)).toBeNull();
+      left = 2;
+      await act(async () => { for (let i = 0; i < 500 && screen.queryByText(CROWDED); i++) await vi.advanceTimersByTimeAsync(200); });
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: 'two.txt' })).toBeTruthy());
+    } finally { vi.useRealTimers(); }
+    expect(screen.getByText('2 files uploaded')).toBeTruthy();
+    for (const word of [/Not yet recorded/, /still being checked/]) expect(screen.queryByText(word)).toBeNull();
   });
 
   it('asks before the page unloads while an upload is still saving, and says so', async () => {

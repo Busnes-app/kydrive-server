@@ -6,7 +6,7 @@ import type { Wrap } from './keyring';
 import { histories } from './history';
 import type { Histories, History } from './history';
 import { fitName, freeName } from '../pages/drive/upload';
-import { SeenRecord } from './seen';
+import { Patience, SeenRecord } from './seen';
 import { forget, forgetAll, isMark, mark, store, stored } from './stored';
 import type { SeenPin, SeenToken } from './seen';
 
@@ -210,6 +210,8 @@ export const MAYBE_SAVED = 'This file may already be saved, but the connection w
 // AGAIN is shown while a file that is known not to be saved waits to be sent again, and NOT_SAVED once
 // the page stops trying by itself. Neither encrypts nor uploads it again.
 export const AGAIN = 'This file is not saved yet. Trying again…';
+// CROWDED is shown while a server that has too much to do takes nothing more of a file.
+export const CROWDED = 'Not safely saved yet: the server is busy. It goes on by itself; keep this page open.';
 export const NOT_SAVED = 'The connection was lost while this file was being saved, so it is not saved. Try again.';
 // NOT_THERE: the answer said saved, and the checked history does not have it, as when a proxy answers by itself.
 const NOT_THERE = 'The server said this was saved, but the workspace does not have it. Try again.';
@@ -527,9 +529,20 @@ export class VaultSession {
   // busy counts the answers of a KyDrive or KyIdentity that is away or has too much to do, and those
   // that never came, whatever a check made of them: the download of all files (export.ts) waits and goes on after one.
   busy = 0;
+  // crowded counts the requests given up after they were refused for their rate, or by a KyIdentity
+  // that is not available, for as long as a Patience lasts.
+  private crowded = 0;
 
-  // request signs method, path and body with the device key and sends them without cookies.
+  // request signs method, path and body with the device key and sends them without cookies. A 429
+  // refused it before anything was done: while something is being saved, whatever it is, it is signed
+  // and sent again after a wait. The download of all files waits by itself, and says so (export.ts).
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
+    const patience = new Patience([429], () => this.saving > 0, () => { this.crowded++; });
+    let r: Response;
+    do r = await this.ask(method, path, body, extra, stop); while (await patience.paused(r, stop));
+    return r;
+  }
+  private async ask(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
     const r = await this.requestOnce(method, path, body, extra, stop).catch(e => { if (e instanceof TypeError) this.busy++; throw e; });
     if (await orgStopped(r)) this.stops++;
     if (r.status === 429 || r.status >= 500) this.busy++;
@@ -1546,7 +1559,7 @@ export class VaultSession {
   onSaving(listener: (saving: boolean, ahead: number) => void): () => void { this.savingListeners.add(listener); return () => { this.savingListeners.delete(listener); }; }
   private async saved<T>(work: () => Promise<T>): Promise<T> {
     if (this.saving++ === 0) this.tell(0);
-    try { return await work(); } finally { if (--this.saving === 0) this.tell(0); }
+    try { return await work(); } finally { if (--this.saving === 0) { this.tell(0); void this.sendPins(); } }
   }
   private tell(ahead: number) { for (const l of this.savingListeners) l(this.saving > 0, ahead); }
 
@@ -1740,9 +1753,11 @@ export class VaultSession {
   }
 
   // seenRecord is the account's record through KyDrive's relay. The seen-heads witness is optional.
+  // While something is being saved it waits out a 429 or 503 itself, so its requests go through ask.
   private seenRecord(): SeenRecord {
-    return new SeenRecord(this.b, this.identityOrigin(), (method, path, body, extra) => this.request(method, path, body, extra),
-      this.config.seen_witness_key ? (method, log, body) => this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body) : null, this.seenToken);
+    return new SeenRecord(this.b, this.identityOrigin(), (method, path, body, extra) => this.ask(method, path, body, extra),
+      this.config.seen_witness_key ? (method, log, body) => this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body) : null, this.seenToken,
+      new Patience(undefined, () => this.saving > 0, () => { this.crowded++; }));
   }
 
   // deviceConfig is the device's own configuration (pkg/vaultclient/vaulttest Config); the
@@ -2094,13 +2109,24 @@ export class VaultSession {
   // pins): the pin and its counter are read and the counter saved under the record lock, before
   // it is sent, so it only rises. The report goes on without holding up the check: KyIdentity
   // refuses a counter that does not rise (412), so a late or reordered report never lowers the
-  // pin, and a lost one leaves the older pin, which keeps more entries, never fewer.
+  // pin, and a lost one leaves the older pin, which keeps more entries, never fewer. Only the
+  // newest is sent, once what is being saved is, and one at a time.
+  private pinning = false;
+  private nextPin: (() => Promise<void>) | null = null;
   private reportPin(seen: SeenRecord) {
     const raw = localStorage.getItem(seenName(this.user));
     if (!raw) return;
     const counter = Number(localStorage.getItem(counterName(this.user)) ?? '0') + 1;
     localStorage.setItem(counterName(this.user), String(counter));
-    void seen.reportPin(this.deviceId(), counter, JSON.parse(raw) as SeenPin).catch(() => {});
+    const device = this.deviceId(), pin = JSON.parse(raw) as SeenPin;
+    this.nextPin = () => seen.reportPin(device, counter, pin);
+    void this.sendPins();
+  }
+  private async sendPins() {
+    if (this.pinning || this.saving) return;
+    this.pinning = true;
+    for (let next; (next = this.nextPin);) { this.nextPin = null; await next().catch(() => {}); }
+    this.pinning = false;
   }
 
   // acknowledge opens the vault after the user chose to open the restored copy they were shown
@@ -2391,7 +2417,9 @@ export class VaultSession {
   // upload seals the file in slices into ciphertext held as Blob parts, sends it through a
   // resumable session and places it (a new file) or adds it as the next version (replace).
   // A stopped org pauses it (paused hears): it asks again every ORG_PAUSE and goes on where it
-  // was. turn runs its work among the page's other work; while it waits it holds neither a turn
+  // was. So does a server too busy for longer than a request waits (CROWDED); the upload is not done
+  // either while that left its last write unrecorded for the user's other devices.
+  // turn runs its work among the page's other work; while it waits it holds neither a turn
   // nor a lock, so whatever else the user does gets the server's refusal at once.
   // Its version is signed for the one place it can stand at, so once sent it may be saved, whatever
   // the answer was: a proxy's can come in place of the server's. A check tells. Not saved, the same
@@ -2414,7 +2442,7 @@ export class VaultSession {
     const told = () => { localStorage.removeItem(kept.note!); if (kept.sending) kept.sending.reminded = false; };
     return this.saved(() => this.noted(target, kept, async () => {
       for (;;) {
-        const stops = this.stops;
+        const stops = this.stops, crowded = this.crowded;
         try {
           return await turn(async () => {
             if (this.active) { this.need(target); if (this.unconfirmed()) throw new Error(RESTORE_READING); }
@@ -2423,6 +2451,7 @@ export class VaultSession {
             const sending = kept.sending ??= await this.seal(target, file, progress, replace, kept);
             this.asking.add(asking = sending.intents);
             await this.send(target, sending, done => { went(); progress(0.5 + done / sending.manifest.size / 2); }, replace ? undefined : { parent, name }, replace ?? { parent, name });
+            if (this.crowded !== crowded && this.assured.notRecorded) throw new Held();
             this.saidSaved(sending.intents);
             kept.sending = undefined;
           });
@@ -2456,7 +2485,7 @@ export class VaultSession {
             await pause(Math.random() * RACE_MS * races);
             continue;
           }
-          if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops) {
+          if (e instanceof DeviceWiped || e instanceof VaultChanged || this.stops === stops && this.crowded === crowded) {
             // What was sent and is known not to be saved is kept too: it only needs another place.
             if (!unanswered(e) || !maybe && !s?.sent) {
               if (!maybe) await drop();
@@ -2474,7 +2503,7 @@ export class VaultSession {
           }
         }
         waiting = true;
-        paused(true);
+        paused(true, this.stops === stops ? CROWDED : undefined);
         await pause(ORG_PAUSE);
       }
     })).finally(() => { this.asking.delete(asking!); went(); });

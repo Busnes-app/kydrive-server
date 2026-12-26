@@ -40,6 +40,9 @@ type seenRelay struct {
 	mu     sync.Mutex
 	hits   []seenHit
 	answer string
+	// status and retry are the upstream's answer when status is set.
+	status int
+	retry  string
 }
 
 func newSeenRelay(t *testing.T, tokens ...map[string]any) *seenRelay {
@@ -54,6 +57,10 @@ func newSeenRelay(t *testing.T, tokens ...map[string]any) *seenRelay {
 		x.mu.Lock()
 		x.hits = append(x.hits, seenHit{r.Method, r.RequestURI, r.Header.Clone(), body})
 		x.mu.Unlock()
+		if x.status != 0 {
+			w.Header().Set("Retry-After", x.retry)
+			w.WriteHeader(x.status)
+		}
 		_, _ = io.WriteString(w, x.answer)
 	}
 	f.tokens = tokens
@@ -232,6 +239,23 @@ func TestSeenHeadsRelay(t *testing.T) {
 	}
 	if code, _ := x.send(x.d, "GET", "/api/vault-seen-heads?log=0&after=0", nil); code/100 == 2 || len(x.taken()) != 0 {
 		t.Errorf("relay for an expired sign-in: %d", code)
+	}
+}
+
+// TestSeenHeadsRelayPassesRetryAfter: how long to wait after a 429 or 503 crosses the relay as a
+// number of seconds, and nothing else does.
+func TestSeenHeadsRelayPassesRetryAfter(t *testing.T) {
+	x := newSeenRelay(t, map[string]any{"access_token": "access-one", "refresh_token": "refresh-one", "expires_in": 3600})
+	for _, c := range []struct {
+		status     int
+		sent, want string
+	}{{429, "7", "7"}, {503, "5", "5"}, {429, "", ""}, {429, "Wed, 21 Oct 2026 07:28:00 GMT", ""}, {429, "7\t8", ""}, {429, "12345", ""}, {200, "7", ""}} {
+		x.status, x.retry = c.status, c.sent
+		out := serve(x.srv, x.d.request("GET", "/api/vault-seen-heads?log=0&after=0", nil, "Origin", x.app,
+			"KyIdentity-Device-Key", "key", "KyIdentity-Date", "1", "KyIdentity-Nonce", "nonce", "KyIdentity-Signature", "sig"))
+		if out.Code != c.status || out.Header().Get("Retry-After") != c.want {
+			t.Errorf("%d with Retry-After %q relayed as %d %q, want %q", c.status, c.sent, out.Code, out.Header().Get("Retry-After"), c.want)
+		}
 	}
 }
 
