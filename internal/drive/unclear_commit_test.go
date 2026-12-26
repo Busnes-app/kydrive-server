@@ -593,6 +593,7 @@ var mayRemove = map[string]string{
 	"drive.CompleteUpload":       "staged bytes, after the file is saved",
 	"drive.CompletePublicLink":   "staged bytes, after the link is saved",
 	"drive.CompleteVaultUpload":  "staged bytes, after the version is saved",
+	"drive.BindVaultWorkspace":   "staged bytes, after the commit that dropped their sessions",
 	"drive.dropIn":               "staged bytes, after the commit that dropped their session",
 	"drive.expireIn":             "staged bytes, after the commit that dropped their session",
 	"drive.ExpireUploads":        "staged bytes an hour old without a session",

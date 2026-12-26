@@ -109,7 +109,7 @@ describe('hosted (e2e_only) web client', () => {
     expect(await screen.findByRole('menuitem', { name: 'New whiteboard' })).toBeTruthy();
   });
 
-  it('shared with me: no download, editor, upload or new document on hosted', async () => {
+  it('shared with me: no download, editor, upload, new item or rename on hosted', async () => {
     const urls = server(true);
     render(<SharedView hosted openInNewTab={false} />);
     expect(await screen.findByText('draft.txt')).toBeTruthy();
@@ -121,9 +121,10 @@ describe('hosted (e2e_only) web client', () => {
     expect(await screen.findByText('q1.excalidraw')).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'q1.excalidraw' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
-    expect(await screen.findByRole('menuitem', { name: 'New folder' })).toBeTruthy();
-    expect(screen.queryByRole('menuitem', { name: 'New whiteboard' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'New' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for q1.excalidraw' }));
+    expect(await screen.findByRole('menuitem', { name: 'Move to trash' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Rename' })).toBeNull();
     noRefusedLinks();
     expect(urls.filter(isRefused)).toEqual([]);
   });

@@ -699,7 +699,9 @@ WHERE id = ? AND ` + caseVariantFree)
 	return nil
 }
 
-var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,128}$`)
+// directoryUsername allows as much as users.username holds. KyIdentity's usernames can be mail addresses,
+// which have up to 254 characters.
+var directoryUsername = regexp.MustCompile(`^[A-Za-z0-9._@+\-]{1,254}$`)
 
 func (u *userStore) ApplyDirectoryUser(ctx context.Context, d *DirectoryUser) (applied *User, err error) {
 	if d.ID != "" && d.Revision != 0 && !d.KeepStatus && !d.Paused {

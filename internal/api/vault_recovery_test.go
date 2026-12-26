@@ -133,11 +133,20 @@ func TestVaultRecoveryKeyReplacement(t *testing.T) {
 		identity *vaultclient.Identity
 		recovery *vaultclient.RecoveryKey
 	}{{alice, aliceID, aliceKey, aliceRecovery}, {bob, bobID, bobKey, bobRecovery}, {carol, carolID, carolKey, carolRecovery}} {
-		f.do(enrol.device, "PUT", "/api/vault-keys", enrol.identity.PublicKey(), 204)
+		if enrol.user != carolID { // an older client enrols the key first; the registration alone does both
+			f.do(enrol.device, "PUT", "/api/vault-keys", enrol.identity.PublicKey(), 204)
+		}
 		upload := must(vaultclient.RegisterRecovery(org, enrol.user, enrol.identity, enrol.recovery))
 		f.do(enrol.device, "POST", "/api/vault-recovery", upload, 204)
 		f.do(enrol.device, "POST", "/api/vault-recovery", upload, 204) // an exact retry
 	}
+	var enrolled drive.VaultKey
+	f.decode(f.do(alice, "GET", "/api/vault-keys/"+carolID, nil, 200), &enrolled)
+	if enrolled.Fingerprint() != carolKey.PublicKey().Fingerprint() {
+		t.Fatal("the registration did not enrol its key")
+	}
+	// Another browser that set up at the same time learns that the account has a key.
+	f.do(carol, "POST", "/api/vault-recovery", must(vaultclient.RegisterRecovery(org, carolID, must(vaultclient.GenerateIdentity()), carolRecovery)), 409)
 	// Registration cannot be repeated with another recovery key.
 	f.do(carol, "POST", "/api/vault-recovery", must(vaultclient.RegisterRecovery(org, carolID, carolKey, aliceRecovery)), 409)
 

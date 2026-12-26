@@ -291,7 +291,7 @@ describe('hosted EncryptedDrive', () => {
   const tryAgain = async () => fireEvent.click(await screen.findByRole('button', { name: 'Try again' }));
 
   it.each([
-    ['enrolling the key', (url: string, method: string) => method === 'PUT' && url === '/api/vault-keys'],
+    ['looking up its key', (url: string, method: string) => method === 'GET' && url === '/api/vault-keys/u1'],
     ['registering the recovery key', (url: string, method: string) => method === 'POST' && url === '/api/vault-recovery'],
   ])('finishes a setup that the clock stopped at %s, with the same key and no prompt', async (_, at) => {
     const kek = await hostedKek();
@@ -559,7 +559,7 @@ describe('hosted EncryptedDrive', () => {
   });
 
   it('keeps the key saved here when registering it again fails', async () => {
-    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; fake.failKeyPut = true; });
+    const { calls, bound, before } = await staleBrowser(untilRelinked(invalid), () => { fake.keys.clear(); fake.recoveryBody = null; fake.failRecoveryPost = true; });
     expect(await screen.findByText('network')).toBeTruthy();
     expect(calls).toMatchObject({ approve: 1, create: 0 });
     expect(atob(localStorage.getItem('kydrive-vault-key:u1')!)).toBe(atob(before.key!).replace('sealed-under:', 'kept-under:'));
