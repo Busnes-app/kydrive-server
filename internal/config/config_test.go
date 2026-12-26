@@ -392,6 +392,24 @@ func TestRateLimitExemptNetworksAreValidatedAtStartup(t *testing.T) {
 	}
 }
 
+// Audit records are kept for good unless a period of at least an hour is set.
+func TestAuditRetentionIsOffOrAtLeastAnHour(t *testing.T) {
+	config.HostedBase(t)
+	t.Setenv("KY_DATA_DIR", t.TempDir())
+	for v, want := range map[string]time.Duration{"": 0, "0": 0, "1h": time.Hour, "24h": 24 * time.Hour} {
+		t.Setenv("KYDRIVE_AUDIT_RETENTION", v)
+		if cfg, err := config.LoadFromEnv(); err != nil || cfg.Drive.AuditRetention != want {
+			t.Errorf("%q: %v", v, err)
+		}
+	}
+	for _, bad := range []string{"59m", "-24h", "24", "a day"} {
+		t.Setenv("KYDRIVE_AUDIT_RETENTION", bad)
+		if _, err := config.LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "KYDRIVE_AUDIT_RETENTION") {
+			t.Errorf("%q: err = %v, want a startup failure naming the variable", bad, err)
+		}
+	}
+}
+
 // The sign-on start budget defaults to an office behind one address and must be positive; only a
 // changed value enters the replica fingerprint, so existing records keep theirs.
 func TestSSOStartPerMinute(t *testing.T) {

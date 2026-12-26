@@ -80,7 +80,7 @@ func (s *Server) RunSpoolSweep(ctx context.Context) {
 }
 
 // RunRetention applies retention, releases spent public links, sweeps orphaned blobs, expires
-// upload sessions and prunes the change log now and then hourly. Blobs are
+// upload sessions and prunes the change log and, when a period is set, the audit records now and then hourly. Blobs are
 // removed after their metadata commits; a failed removal leaves an unreferenced file, never a
 // dangling version.
 func (s *Server) RunRetention(ctx context.Context) {
@@ -163,6 +163,13 @@ func (s *Server) RunRetention(ctx context.Context) {
 		}
 		if err := s.store.Drive().PruneVaultIntents(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			log.Printf("vault intent prune: %s", qmark.LogText(err))
+		}
+		if keep := s.config.Drive.AuditRetention; keep > 0 {
+			if n, err := s.store.Drive().PruneAudit(ctx, time.Now().Add(-keep)); err != nil && ctx.Err() == nil {
+				log.Printf("audit prune: %s", qmark.LogText(err))
+			} else if n > 0 {
+				log.Printf("audit prune: removed %d records", n)
+			}
 		}
 		select {
 		case <-ctx.Done():

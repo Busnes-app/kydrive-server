@@ -172,7 +172,7 @@ than the account's strikes of the last twelve months that no counter-notice remo
    credentials (`account.closed`). Multi-tenant: KyDrive cannot close a KyIdentity account; it
    records `account.close_required account= strike= notice=` in the customer org's audit log
    and blocks sharing. **KyIdentity must act on that event** (it has no feed for it yet: an
-   operator reads the staff audit).
+   operator reads the staff audit). `KYDRIVE_AUDIT_RETENTION` never deletes it.
 
 Restore after a valid counter-notice removes the strike (it stops counting) and, unless another
 strike still keeps sharing off, restores the unexpired links that strike revoked, except those
