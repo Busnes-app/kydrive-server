@@ -1692,10 +1692,12 @@ export class VaultSession {
     // given: it has the turn. placed: the server has it in the line; undefined while nobody can say,
     // as after a lost answer. A server that refused the first request has nothing to give back.
     let given = false, placed: boolean | undefined;
-    // ahead is how many save before this page: 0 once it is its turn, or nobody can say.
-    const ask = async () => {
+    // ahead is how many save before this page: 0 once it is its turn, or nobody can say. A refused
+    // renewal is not repeated: the next one comes soon.
+    const ask = async (renewal = false) => {
       try {
-        const r = await this.request('PUT', path, undefined, {}, AbortSignal.timeout(LINE_ANSWER));
+        const stop = AbortSignal.timeout(LINE_ANSWER);
+        const r = await (renewal ? this.ask('PUT', path, undefined, {}, stop) : this.request('PUT', path, undefined, {}, stop));
         if (!r.ok) { placed ??= false; return 0; }
         const v: unknown = await r.json();
         placed = true;
@@ -1717,12 +1719,12 @@ export class VaultSession {
       if (shown) { shown = false; this.tell(0); }
       if (this.isWiped()) throw wiped();
       this.need(vault);
-      if (given) renew = setInterval(() => { asking = ask(); }, LINE_RENEW);
+      if (given) renew = setInterval(() => { asking = Promise.all([asking, ask(true)]); }, LINE_RENEW);
       return await work();
     } finally {
       if (shown) this.tell(0);
       clearInterval(renew);
-      // Not before the last renewal, which would take the turn again; nobody waits for the answer.
+      // Not before every renewal is answered: one that comes later would take the turn again. Nobody waits for it.
       void Promise.resolve(asking).then(back);
       removeEventListener('pagehide', back);
     }

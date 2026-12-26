@@ -139,6 +139,33 @@ it('keeps a turn it needs for long, and gives it back only after the last reques
   expect(fake.turnAsks.map(a => a.split(' ')[0])).toEqual(['PUT', 'PUT', 'PUT', 'DELETE']);
 });
 
+it('gives a turn back only after an earlier renewal that takes longer than the last, and repeats no refused one', async () => {
+  const { add } = await ready();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  let go = () => {}, renewed = () => {};
+  const held = new Promise<void>(r => { go = r; }), late = new Promise<void>(r => { renewed = r; });
+  const asks: string[] = [];
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes('/items/')) await held;
+    if (!isTurn(String(input))) return fake.fetch(input, init);
+    const n = asks.push(init!.method!);
+    if (n === 2) await late;
+    return n === 3 ? Response.json({ error: 'busy' }, { status: 429 }) : fake.fetch(input, init);
+  });
+  const saving = add();
+  await vi.advanceTimersByTimeAsync(14_900); // the renewals at 5 s, which hangs, and at 10 s, which is refused
+  expect(asks).toEqual(['PUT', 'PUT', 'PUT']);
+  go();
+  await vi.advanceTimersByTimeAsync(0);
+  await saving;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(asks).toEqual(['PUT', 'PUT', 'PUT']);
+  renewed();
+  await vi.advanceTimersByTimeAsync(0);
+  await settle();
+  expect(asks).toEqual(['PUT', 'PUT', 'PUT', 'DELETE']);
+});
+
 it('gives the turn back when the page is closed, with a request that outlives it', async () => {
   const { add } = await ready();
   let go = () => {}, kept: unknown;
