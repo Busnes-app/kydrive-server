@@ -87,6 +87,7 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, staging objects.Tree, us
 	var org string
 	var ended []string
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		org, ended = "", nil
 		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Manager])
 		if err != nil {
 			return err
@@ -154,11 +155,6 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, staging objects.Tree, us
 		}
 	}
 	return nil
-}
-
-// PlaintextOK refuses plaintext into a workspace bound to a vault, before any of it is written.
-func (s *Store) PlaintextOK(ctx context.Context, workspace string) error {
-	return plaintextOK(ctx, s.db, workspace)
 }
 
 // encryptedNow is err, or ErrEncrypted if the workspace became encrypted meanwhile, which took the

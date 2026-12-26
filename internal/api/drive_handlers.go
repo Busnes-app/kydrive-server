@@ -460,7 +460,10 @@ func (s *Server) driveUpload(w http.ResponseWriter, r *http.Request) {
 	if f.ID == "" {
 		err = s.store.Drive().AuthorizeItem(r.Context(), user, f.Workspace, f.Parent, "", 2)
 		if err == nil {
-			err = s.store.Drive().PlaintextOK(r.Context(), f.Workspace)
+			var id string
+			if id, err = s.store.Drive().WorkspaceVault(r.Context(), f.Workspace); id != "" {
+				err = drive.ErrEncrypted
+			}
 		}
 	}
 	if err != nil {
