@@ -216,9 +216,11 @@ Own drive schema and domain operations over the application's database and blob 
   `CompleteVaultUpload` wait for a lease in `drive_completions`, shared by every replica (a
   PostgreSQL advisory lock per cell serializes the grant). `Admission` caps leases per cell
   (`home_region` of the org; '' single-tenant) and per org, and waiting requests per org;
-  defaults `DefaultAdmission` (64, 4, 32, 20 s wait; configurable via `KYDRIVE_COMPLETION_{CELL,ORG,QUEUE}_LIMIT`). A freed slot goes to the waiting org
-  holding the fewest leases, then the fewest waiting, its oldest live waiter first; a waiter keeps its place for a
-  minute across retries. Past the wait the call returns `ErrBusy` with the session intact. A
+  defaults `DefaultAdmission` (64, 4, 32, 20 s wait; configurable via `KYDRIVE_COMPLETION_{CELL,ORG,QUEUE}_LIMIT`). Free slots go one by one to the waiting org
+  holding the fewest leases, then the fewest waiting, its oldest live waiter first; every waiter whose turn that
+  makes it may take one, so a slot never waits for the oldest alone. A waiter asks again after about 40 ms when it
+  is next, later further back, and half as often each time nothing moved, up to twice a second (`nextPoll`,
+  `TestShortCompletionsDoNotStall`). It keeps its place for a minute across retries. Past the wait the call returns `ErrBusy` with the session intact. A
   lease ends with its completion or one minute after its budget. The work deadline reaches
   staging reads, blob writes and SQL. `CompleteVaultUpload` gives its lease back after the re-seal (`free`): its
   commit can wait for a storage report. Cleanup attempts are bounded separately so a timeout

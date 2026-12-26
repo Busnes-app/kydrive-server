@@ -17,10 +17,12 @@ import (
 // Completion admission (Daybreak DB-H3). A completion re-reads and re-seals a whole file, so a
 // cell runs at most Admission.Cell of them at once and an org at most Admission.Org, through
 // leases in drive_completions that every replica shares. A waiter keeps its place in the queue
-// across retries; a free slot goes to the waiting org holding the fewest leases, then the one
-// with the fewest waiting, oldest waiter first, so one org's many completions cannot starve
-// another's. A slot stays free until the chosen waiter's next poll (under a second). A lease ends with its
-// completion, or at its deadline if the replica running it died.
+// across retries; free slots go, one by one, to the waiting org holding the fewest leases, then the
+// one with the fewest waiting, oldest waiter first, so one org's many completions cannot starve
+// another's. Each waiter whose turn that makes it takes its slot at its next poll, whether or not
+// those before it have asked yet; that is soon while the queue moves, and under a second when it
+// doesn't (nextPoll). A lease ends with its completion, or at its deadline if the replica running
+// it died.
 const completionsSchema = `CREATE TABLE drive_completions(session TEXT PRIMARY KEY,cell TEXT NOT NULL,org TEXT NOT NULL,queued BIGINT NOT NULL,seen BIGINT NOT NULL,lease BIGINT NOT NULL DEFAULT 0);
 CREATE INDEX drive_completions_cell ON drive_completions(cell,lease);`
 
@@ -44,6 +46,8 @@ var ErrBusy = errors.New("drive: completions busy")
 
 const (
 	admitPoll = 500 * time.Millisecond
+	// admitSoon is the first poll's wait of a waiter that is next.
+	admitSoon = 40 * time.Millisecond
 	// A waiter that stopped asking is passed over at once and loses its place after waiterTTL.
 	waiterLive, waiterTTL = 3 * admitPoll, time.Minute
 	// minCompletionRate is the throughput a completion must sustain to finish in its budget.
@@ -116,10 +120,13 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (wor
 	waitCtx, ctx := ctx, context.WithoutCancel(ctx)
 	budget, giveUp := completionBudget(size), time.Now().Add(s.admission.Wait)
 	var lease int64
+	var poll time.Duration
+	last := 0
 	for attempt := ctx; ; attempt = waitCtx {
 		bounded, cancel := context.WithDeadline(attempt, giveUp)
 		var err error
-		lease, err = s.tryAdmit(bounded, org, session, budget)
+		var behind int
+		lease, behind, err = s.tryAdmit(bounded, org, session, budget)
 		timedOut := errors.Is(bounded.Err(), context.DeadlineExceeded) && waitCtx.Err() == nil
 		cancel()
 		if err != nil && !HasDomainRefusal(err) && (timedOut || time.Now().After(giveUp)) {
@@ -135,7 +142,9 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (wor
 		if remaining <= 0 {
 			return nil, nil, nil, ErrBusy
 		}
-		if err := s.waitAdmission(waitCtx, remaining, admitPoll/2+rand.N(admitPoll)); err != nil {
+		poll = nextPoll(poll, last, behind, s.admission.Org)
+		last = behind
+		if err := s.waitAdmission(waitCtx, remaining, poll/2+rand.N(poll)); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -146,6 +155,17 @@ func (s *Store) admit(ctx context.Context, org, session string, size int64) (wor
 		_, _ = s.db.ExecContext(cleanup, `DELETE FROM drive_completions WHERE session=? AND lease=?`, session, lease)
 	})
 	return work, func() { cancel(); free() }, free, nil
+}
+
+// nextPoll is how long a waiter with behind slots to come free before its own waits on average,
+// after it waited poll with last to come. Short completions free a slot every few milliseconds, so
+// it asks again about when its turn comes; it asks half as often each time nothing moved, so that
+// long ones cost few queries.
+func nextPoll(poll time.Duration, last, behind, slots int) time.Duration {
+	if last > 0 && behind >= last {
+		return min(2*poll, admitPoll)
+	}
+	return min(admitSoon*time.Duration(slots+behind-1)/time.Duration(max(slots, 1)), admitPoll)
 }
 
 func (s *Store) waitAdmission(ctx context.Context, remaining, poll time.Duration) error {
@@ -169,11 +189,12 @@ func completionCleanup(ctx context.Context) (context.Context, context.CancelFunc
 	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
 
-// tryAdmit queues session (or marks it still waiting) and grants it the lease if it is next.
-func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.Duration) (expires int64, err error) {
+// tryAdmit queues session (or marks it still waiting) and grants it the lease if a free slot is
+// its own. Otherwise behind says how many slots must come free first.
+func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.Duration) (expires int64, behind int, err error) {
 	a := s.admission
 	err = s.admissionTx(ctx, func(tx *sql.Tx) error {
-		expires = 0
+		expires, behind = 0, 0
 		var cell string
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT home_region FROM drive_orgs WHERE id=?),'')`, org).Scan(&cell); err != nil {
 			return err
@@ -209,28 +230,33 @@ func (s *Store) tryAdmit(ctx context.Context, org, session string, budget time.D
 				return err
 			}
 		}
-		// Next: nothing while the cell is full; else, of the orgs under their cap, the one
-		// holding the fewest leases, then the one with the fewest waiting, its oldest live waiter.
-		var next string
-		err := tx.QueryRowContext(ctx, `SELECT w.session FROM drive_completions w
- WHERE w.cell=?1 AND w.lease=0 AND w.seen>?2
- AND (SELECT COUNT(*) FROM drive_completions c WHERE c.cell=?1 AND c.lease>0)<?3
- AND (SELECT COUNT(*) FROM drive_completions h WHERE h.org=w.org AND h.lease>0)<?4
- ORDER BY (SELECT COUNT(*) FROM drive_completions h WHERE h.org=w.org AND h.lease>0),
- (SELECT COUNT(*) FROM drive_completions q WHERE q.org=w.org AND q.lease=0),w.queued,w.session LIMIT 1`,
-			cell, now-waiterLive.Milliseconds(), a.Cell, a.Org).Scan(&next)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && next != session {
-			return nil
-		}
-		if err != nil {
+		// Handing out the free slots one by one, each to the org holding the fewest leases, then the
+		// one with the fewest waiting, its oldest live waiter, gives a waiter that is nth in its org
+		// its slot when the org holds n-1 more and has n-1 fewer waiting. Those numbers only grow
+		// along an org's queue, so sorting everybody by them is the order of the handing out. A
+		// waiter past its org's cap stands behind all others.
+		var held, place int // the org's leases with this one, and the place among all waiters
+		var leased int
+		if err := tx.QueryRowContext(ctx, `WITH held AS (SELECT org,COUNT(*) AS n FROM drive_completions WHERE lease>0 GROUP BY org),
+ waiters AS (SELECT session,org,queued,seen,COUNT(*) OVER (PARTITION BY org) AS waiting,
+  SUM(CASE WHEN seen>?2 THEN 1 ELSE 0 END) OVER (PARTITION BY org ORDER BY queued,session) AS nth
+  FROM drive_completions WHERE cell=?1 AND lease=0),
+ turns AS (SELECT w.session,w.queued,COALESCE(h.n,0)+w.nth AS held,w.waiting-w.nth AS waiting
+  FROM waiters w LEFT JOIN held h ON h.org=w.org WHERE w.seen>?2),
+ places AS (SELECT session,held,ROW_NUMBER() OVER (ORDER BY CASE WHEN held<=?3 THEN 0 ELSE 1 END,held,waiting,queued,session) AS place FROM turns)
+ SELECT held,place,(SELECT COUNT(*) FROM drive_completions WHERE cell=?1 AND lease>0) FROM places WHERE session=?4`,
+			cell, now-waiterLive.Milliseconds(), a.Org, session).Scan(&held, &place, &leased); err != nil {
 			return err
+		}
+		if behind = max(held-a.Org, place-(a.Cell-leased), 0); behind > 0 {
+			return nil
 		}
 		// The lease outlasts the budget a little, so only a dead replica's lapses.
 		expires = now + (budget + time.Minute).Milliseconds()
 		_, err = tx.ExecContext(ctx, `UPDATE drive_completions SET lease=? WHERE session=?`, expires, session)
 		return err
 	})
-	return expires, err
+	return expires, behind, err
 }
 
 // admissionTx runs f in a transaction. On PostgreSQL it is READ COMMITTED: the per-cell

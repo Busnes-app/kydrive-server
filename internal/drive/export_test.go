@@ -629,3 +629,6 @@ func SetUnplacedPage(t interface{ Cleanup(func()) }, n int) {
 func PurgeListedUnplaced(ctx context.Context, s *Store, at time.Time, org, id, file string) ([]string, error) {
 	return s.purgeUnplaced(ctx, at, vault.Document{Org: org, Vault: id, File: file})
 }
+
+// NextPoll is how long a waiting completion waits before it asks again (admission.go).
+var NextPoll = nextPoll
