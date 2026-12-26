@@ -100,7 +100,7 @@ describe('vault client', () => {
       for (const f of forms) expect(seen.includes(f), `${r.method} ${r.url} carries ${f}`).toBe(false);
     }
     // The flow really used the routes that carry ciphertext, names and keys.
-    for (const k of ['PUT /api/vault-keys', 'POST /api/vault-recovery', 'POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id',
+    for (const k of ['POST /api/vault-recovery', 'POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id',
       'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id', 'GET /api/vaults/:id/files/:id/versions/1']) expect(kinds).toContain(k);
   });
 
@@ -958,12 +958,38 @@ describe('vault client', () => {
   it('finishes an enrollment cut short at the next unlock', async () => {
     const s = new VaultSession('u1', config, fake.bridge);
     await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
-    fake.failKeyPut = true;
+    fake.failRecoveryPost = true;
     await expect(s.createKey(PASSPHRASE)).rejects.toThrow();
     expect(fake.keys.has('u1')).toBe(false);
     const reloaded = new VaultSession('u1', config, fake.bridge);
     expect(await reloaded.unlock(PASSPHRASE)).toBe(RECOVERY);
     expect(fake.keys.get('u1')).toEqual({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+  });
+
+  it('gets a recovery key for a key that an earlier version enrolled alone', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    fake.failRecoveryPost = true;
+    await expect(s.createKey(PASSPHRASE)).rejects.toThrow();
+    fake.keys.set('u1', { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+    expect(await new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE)).toBe(RECOVERY);
+    expect(fake.recoveryPosts).toHaveLength(1);
+  });
+
+  // Two browsers set up at once: the second learns that the account's key is another one, also when
+  // the first was quicker only after it had looked.
+  it.each([['before it looks', true], ['after it looked', false]])('refuses its key when another browser set up first, %s', async (_, before) => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    const theirs = { recipient: 'age1pqother', signing: 'b3RoZXI=' };
+    if (before) fake.keys.set('u1', theirs);
+    else vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/vault-recovery') fake.keys.set('u1', theirs);
+      return fake.fetch(input, init);
+    });
+    await expect(s.createKey(PASSPHRASE)).rejects.toThrow('does not match this browser');
+    expect(fake.keys.get('u1')).toEqual(theirs);
+    expect(fake.recoveryPosts).toHaveLength(0);
   });
 
   it('shows a recovery key again after a reload, until the person says it is saved', async () => {
@@ -2615,9 +2641,10 @@ describe('vault client', () => {
     await s.restore(RECOVERY, PASSPHRASE);
     expect(s.isUnlocked() && s.hasKey()).toBe(true);
     expect(await new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE)).toBeNull();
-    const other = new VaultSession('u1', config, fake.bridge);
-    localStorage.clear();
+    localStorage.clear(); fake.newPage();
     fake.keys.set('u1', { recipient: 'age1pqsomeoneelse', signing: 'c2lnbmluZw==' });
+    const other = new VaultSession('u1', config, fake.bridge);
+    await other.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
     await expect(other.restore(RECOVERY, PASSPHRASE)).rejects.toThrow('does not match');
     expect(other.hasKey()).toBe(false);
   });
@@ -2739,7 +2766,10 @@ describe('EncryptedDrive', () => {
     await expect(s.createKey(PASSPHRASE)).rejects.toThrow('full');
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBeNull();
     full.mockRestore();
-    expect(await s.createKey(PASSPHRASE)).toBe(RECOVERY);
+    fake.newPage(); // the WebAssembly makes one key for a link
+    const reloaded = new VaultSession('u1', config, fake.bridge);
+    await reloaded.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    expect(await reloaded.createKey(PASSPHRASE)).toBe(RECOVERY);
   });
 
   it('saves no key without the mark that it must reach the server, when storage is full', async () => {
@@ -3203,7 +3233,7 @@ describe('EncryptedDrive', () => {
 
   it('tells a new account that its first workspace is ready, opens it with Start, and refuses another in its place', async () => {
     const { vault: other } = await readyVault();
-    localStorage.clear(); fake.keys.clear(); resetVaultSession();
+    localStorage.clear(); fake.keys.clear(); resetVaultSession(); fake.newPage();
     fake.reduceUnfloored = true;
     const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), onBound = vi.fn();
     const page = (vault?: string) => <EncryptedDrive workspace={ws({ id: 'w2', vault })} user="u1" config={config} onBound={onBound} onPlaintext={() => {}} />;

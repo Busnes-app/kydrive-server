@@ -128,7 +128,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   public authority proofs under the signed-device JSON limit. Proofs authorize replay only.
 - Vault recovery routes (`vault_recovery.go`) are `vaultDevice` routes: they take the vault
   browser device from the vault origin and refuse every other `Origin`; they limit commits and
-  fetches per account and audit every attempt.
+  fetches per account and audit every attempt. A `register` also enrols the account's key, so
+  the web page sends no `PUT /api/vault-keys`; the route stays for clients that enrol first.
 - Workspace vaults (`vault_workspace.go`, spec `2026-12-04-workspace-vaults.md`): `vaultOrigin`
   is the staging `KYDRIVE_VAULT_BROWSER_ORIGIN` or, with both vault keys, the app's own origin;
   it gates the token route, the approval redirect `<origin>/` and `vaultDevice`. A same-origin

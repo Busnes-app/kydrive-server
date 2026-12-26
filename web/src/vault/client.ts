@@ -142,6 +142,8 @@ const lockName = (user: string, vault: string) => `kydrive-vault-write:${user}:$
 // recordLock serialises the account's seen record across vaults and tabs: one device run reads
 // it, then saves and reports its pin, and another vault's run must not save an older pin over it.
 const recordLock = (user: string) => `kydrive-vault-seen-lock:${user}`;
+// setupLock lets one tab at a time make the account's key and register it (setUpLocked).
+const setupLock = (user: string) => `kydrive-vault-setup:${user}`;
 // archiveName holds a sealed key replaced while the server held no key for the account (relinkHosted):
 // kept, never read by the app, in case it was the only copy.
 const archives = (user: string) => `kydrive-vault-archive:${user}:`;
@@ -178,8 +180,11 @@ const sameCheckpoint = (a: Checkpoint | null, b: Checkpoint | null) => a?.head.h
 const invalid = () => new Error('Invalid vault response');
 const digest = async (data: string | ArrayBuffer) => toBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', typeof data === 'string' ? new TextEncoder().encode(data) : data)));
 
-// OtherKey: the account has another key by now than this browser.
-class OtherKey extends Error { constructor() { super('The enrolled encryption key does not match this browser.'); } }
+// OtherKey: the account has another key by now than this browser. made: this page made or opened one, so
+// its link takes no other (giveWay).
+export class OtherKey extends Error { constructor(readonly made = true) { super('The enrolled encryption key does not match this browser.'); } }
+// KeyHere: a key made in another tab, or before, is saved here under another passphrase than the typed one.
+export class KeyHere extends Error { constructor() { super('This browser already has an encryption key. Enter the passphrase you chose for it.'); } }
 // Anew is an upload that has to be sealed and sent again: the workspace has another key by now, or the
 // server's session with the parts is gone (why is its answer).
 class Anew extends Error { constructor(readonly why?: unknown) { super('The encrypted workspace changed while this was prepared. Try again.'); } }
@@ -599,10 +604,7 @@ export class VaultSession {
     // A wiped account never links again on this page: no approval, no device key in the WebAssembly.
     if (this.isWiped()) throw wiped();
     if (!this.linking) await this.linkDevice(approve);
-    const existing = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
-    if (existing.status === 404) return 'new';
-    await response(existing);
-    return 'existing';
+    return await this.hasEnrolled() ? 'existing' : 'new';
   }
   // linkDevice links it through the PKCE approval (approve posts /api/devices/approve, with step-up).
   private async linkDevice(approve: (request: Record<string, string>) => Promise<unknown>) {
@@ -623,35 +625,90 @@ export class VaultSession {
     await this.held.allow(this.user).catch(() => {});
   }
 
+  // setUpLocked runs one step of the account's setup, while no other tab of this browser runs one: they
+  // save one key between them. Only requests are made under it: no other lock is taken inside, and
+  // it is never asked for inside one.
+  private setUpLocked<T>(work: () => Promise<T>): Promise<T> {
+    if (!navigator.locks) return Promise.reject(new VaultRefused(NO_LOCKS));
+    return navigator.locks.request(setupLock(this.user), { mode: 'exclusive' }, async () => {
+      if (this.isWiped()) throw wiped();
+      return work();
+    });
+  }
+
   // createKey makes the account's key, keeps it sealed under the passphrase in this browser,
-  // enrolls its public half and registers a recovery key, which it returns to show once.
+  // and registers it with a recovery key, which it returns to show once. A key that another tab saved
+  // here meanwhile is opened instead, and one that another browser registered is an OtherKey.
   async createKey(passphrase: string): Promise<string | null> {
     if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
+    return this.setUpLocked(async () => {
+      if (this.hasKey()) {
+        try { this.openKey(passphrase); } catch { throw new KeyHere(); }
+        return this.register();
+      }
+      if (await this.hasEnrolled()) throw new OtherKey(false);
+      return this.makeKey(passphrase);
+    });
+  }
+  // makeKey runs under the setup lock, once nothing is saved here and the server has no key.
+  private makeKey(passphrase: string): Promise<string | null> {
     const sealed = this.b.call<string>('createKey', passphrase);
     localStorage.setItem(pendingName(this.user), '1'); // first: a key without it would never get a recovery key
     localStorage.setItem(keyName(this.user), sealed);
-    this.enter();
-    return this.finish();
+    this.enter(sealed);
+    return this.register();
+  }
+  // register finishes the setup of the key this page has open, under the setup lock. Another tab may
+  // have done it by now, or have put another key in this one's place.
+  private async register(): Promise<string | null> {
+    if (localStorage.getItem(keyName(this.user)) !== this.opened) throw new OtherKey();
+    return localStorage.getItem(pendingName(this.user)) === null ? null : this.registerRecovery();
   }
 
-  // enroll publishes the key's public half unless the server already holds it, so an
-  // enrollment cut short is finished by the next unlock.
-  private async enroll() {
-    const key = this.b.call<Key>('publicKey');
+  // giveWay lets go of this page's key after e, once per page, and says whether it did: another browser
+  // set up the account first, or another tab has put the account's key in its place. A key whose
+  // setup never finished is archived, never deleted. The page then opens the key saved here,
+  // or links and restores the account's.
+  private gaveWay = false;
+  async giveWay(e: unknown): Promise<boolean> {
+    if (!(e instanceof OtherKey) || this.gaveWay) return false;
+    return this.setUpLocked(async () => {
+      if (e.made && localStorage.getItem(keyName(this.user)) === this.opened) {
+        if (localStorage.getItem(pendingName(this.user)) === null) return false;
+        this.archiveDevice();
+      }
+      this.gaveWay = true;
+      if (e.made) this.lock(); // the WebAssembly takes another key only on a new link
+      return true;
+    });
+  }
+
+  // hasEnrolled: the server has a key for this account.
+  private async hasEnrolled(): Promise<boolean> {
     const current = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
-    if (current.status === 404) await this.api('PUT', '/api/vault-keys', key);
-    else await response(current);
-    await this.checkEnrolled(key);
+    if (current.status === 404) return false;
+    await response(current);
+    return true;
+  }
+  // isEnrolled: the server has this browser's key; it throws for another one.
+  private async isEnrolled(): Promise<boolean> {
+    const current = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
+    if (current.status === 404) return false;
+    this.matches(await response(current), this.b.call<Key>('publicKey'));
+    return true;
   }
 
-  // registerRecovery keeps the new recovery key and its exact registration, sealed to the
-  // account's key, until the server acknowledges it: a reply lost after the commit resumes with
-  // the same key on the next unlock (the server takes the same registration again). Without a keyring,
-  // which holds it, it stays here until the person confirms that they saved it (recoverySaved), so a
-  // reload before that shows it again. null: another device has registered a newer one since,
-  // or the server can't take it now and may not have it any more, so there is nothing to confirm yet.
-  // Also null with a keyring: it holds the key, so there is nothing to save.
+  // registerRecovery sends the account's key and its recovery key in one request, so the server has
+  // both or neither; a key that an earlier version enrolled alone gets its recovery key. It keeps the
+  // new recovery key and its exact registration, sealed to the account's key, until the server
+  // acknowledges it: a reply lost after the commit resumes with the same key on the next unlock (the
+  // server takes the same registration again). Without a keyring, which holds it, it stays here until
+  // the person confirms that they saved it (recoverySaved), so a reload before that shows it again.
+  // null: another device has registered a newer one since, or the server can't take it now and may not
+  // have it any more, so there is nothing to confirm yet. Also null with a keyring: it holds the key,
+  // so there is nothing to save. It runs under the setup lock (register).
   private async registerRecovery(): Promise<string | null> {
+    const enrolled = await this.isEnrolled();
     const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
     const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
     const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: sealed });
@@ -659,8 +716,10 @@ export class VaultSession {
     if (!sent) localStorage.setItem(pendingName(this.user), made.sealed);
     const upload = this.keys ? { ...(made.upload as object), keyring_envelope: toBase64(await this.keys.seal('recovery', new TextEncoder().encode(made.recovery))) } : made.upload;
     try { await this.api('POST', '/api/vault-recovery', upload); } catch (e) {
+      // Refused: the account's key may be another one by now, also if it was this one a moment ago.
+      if (e instanceof HttpError && e.status === 409) await this.checkEnrolled(this.b.call<Key>('publicKey'));
       if (!sent || !(e instanceof HttpError)) throw e;
-      if (e.status === 429) return !this.keys && await this.serverHasRecovery(made.upload) ? made.recovery : null; // too many reloads
+      if (e.status === 429 && enrolled) return !this.keys && await this.serverHasRecovery(made.upload) ? made.recovery : null; // too many reloads
       if (e.status !== 409) throw e;
       this.recoverySaved();
       return null;
@@ -678,8 +737,8 @@ export class VaultSession {
   // recoverySaved forgets the recovery key here once the person has it.
   recoverySaved() { localStorage.removeItem(pendingName(this.user)); }
 
-  private async checkEnrolled(key: Key) {
-    const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
+  private async checkEnrolled(key: Key) { this.matches(await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`), key); }
+  private matches(enrolled: unknown, key: Key) {
     if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new OtherKey();
   }
 
@@ -689,20 +748,19 @@ export class VaultSession {
     this.openKey(passphrase);
     return this.isUnfinished() ? this.finish() : null;
   }
-  private openKey(passphrase: string) {
-    const sealed = localStorage.getItem(keyName(this.user));
+  private openKey(passphrase: string, sealed = localStorage.getItem(keyName(this.user))) {
     if (!sealed) throw new Error('This browser has no encryption key.');
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser key belongs to another account.');
-    this.enter();
+    this.enter(sealed);
   }
   // isUnfinished: the key is open here, but its setup was cut short, or the person has not confirmed
   // the recovery key yet.
   isUnfinished(): boolean { return !this.config.read_only && this.unlocked && localStorage.getItem(pendingName(this.user)) !== null; }
   // finish enrols this browser's key, unless the server has it, and its recovery key, which it returns
-  // to show without a keyring (registerRecovery). Asked twice at once, it runs once.
+  // to show without a keyring (registerRecovery). Asked twice at once, it runs once; tabs take turns.
   private finishing?: Promise<string | null>;
   finish(): Promise<string | null> {
-    return this.finishing ??= this.enroll().then(() => this.registerRecovery()).finally(() => { this.finishing = undefined; });
+    return this.finishing ??= this.setUpLocked(() => this.register()).finally(() => { this.finishing = undefined; });
   }
 
   // unlockReading opens the account's key for an export-only sign-in. This browser's link belongs to
@@ -737,9 +795,10 @@ export class VaultSession {
   }
 
   private async restoreFrom(copy: unknown, recovery: string, passphrase: string): Promise<void> {
-    localStorage.setItem(keyName(this.user), await this.restoreSealed(copy, recovery, passphrase));
+    const sealed = await this.restoreSealed(copy, recovery, passphrase);
+    localStorage.setItem(keyName(this.user), sealed);
     this.recoverySaved(); // they just used it
-    this.enter();
+    this.enter(sealed);
   }
   // restoreSealed opens the recovery copy, checks the account and the enrolled key, and returns the
   // sealed key without storing anything.
@@ -747,7 +806,8 @@ export class VaultSession {
     if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
     const sealed = this.b.call<string>('recoveryRestore', { Recovery: recovery.trim(), Upload: copy, Passphrase: passphrase });
     if (this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('The recovery key belongs to another account.');
-    await this.checkEnrolled(this.b.call<Key>('publicKey'));
+    // Not this browser's own key: nothing saved here gives way to it (giveWay).
+    await this.checkEnrolled(this.b.call<Key>('publicKey')).catch(e => { throw e instanceof OtherKey ? new Error(e.message) : e; });
     return sealed;
   }
 
@@ -760,8 +820,18 @@ export class VaultSession {
   }
   private wrap(): Wrap { if (!this.keys) throw new Error('The keyring key is not available.'); return this.keys; }
 
-  // createKeyHosted makes the account's key and registers its recovery identity under the keyring key.
-  async createKeyHosted(): Promise<void> { await this.createKey(await this.localSecret()); }
+  // createKeyHosted makes the account's key and registers its recovery identity under the keyring key,
+  // or opens the one that another tab saved here, or another browser registered, meanwhile.
+  async createKeyHosted(): Promise<void> {
+    await this.setUpLocked(async () => {
+      if (this.hasKey()) {
+        // Opening it again would close what this page has open.
+        if (!this.unlocked || localStorage.getItem(keyName(this.user)) !== this.opened) await this.openHosted();
+        await this.register();
+      } else if (await this.hasEnrolled()) await this.restoreHosted();
+      else await this.makeKey(await this.localSecret());
+    });
+  }
 
   // A browser set up before the keyring has a passphrase-sealed key and no envelope: it opens once
   // with that passphrase, which the keyring then keeps (adoptPassphrase) so it is asked for no more.
@@ -774,9 +844,15 @@ export class VaultSession {
 
   // unlockHosted opens this browser's sealed key with the secret its keyring envelope holds.
   async unlockHosted(): Promise<void> {
-    const env = localStorage.getItem(localName(this.user));
+    await this.openHosted();
+    // Another tab may have put another key in its place while it opened (register).
+    if (this.isUnfinished() || localStorage.getItem(keyName(this.user)) !== this.opened) await this.finish();
+  }
+  private async openHosted(): Promise<void> {
+    // Read together: another tab may put a new pair in their place (replaceDevice).
+    const env = localStorage.getItem(localName(this.user)), sealed = localStorage.getItem(keyName(this.user));
     if (!env) throw new Error('This browser has no encryption key.');
-    await this.unlock(new TextDecoder().decode(await this.wrap().open('local', fromBase64(env))));
+    this.openKey(new TextDecoder().decode(await this.wrap().open('local', fromBase64(env))), sealed);
   }
 
   // restoreHosted opens the recovery identity from the server's copy with the keyring key alone.
@@ -793,7 +869,7 @@ export class VaultSession {
     const envelope = toBase64(await this.wrap().seal('local', new TextEncoder().encode(secret)));
     const sealed = await this.restoreSealed(copy, recovery, secret);
     this.replaceDevice(sealed, envelope);
-    this.enter();
+    this.enter(sealed);
   }
 
   // replaceDevice stores a new key and envelope and drops the pending recovery, all or none: a
@@ -823,6 +899,7 @@ export class VaultSession {
   async relinkKept(approve: (request: Record<string, string>) => Promise<unknown>, passphrase: string): Promise<string | null> {
     const sealed = localStorage.getItem(keyName(this.user));
     if (!sealed || this.b.call<string>('unlock', { Passphrase: passphrase, Sealed: sealed }) !== this.user) throw new Error('This browser has no encryption key.');
+    this.opened = sealed;
     this.lock();
     const enrolled = await this.link(approve);
     return this.keep(enrolled, this.b.call<string>('keepKey', { Passphrase: passphrase, Sealed: sealed }));
@@ -832,7 +909,7 @@ export class VaultSession {
     // The mark first: with full storage, a key saved without it would never reach the server.
     if (enrolled === 'new' && !localStorage.getItem(pendingName(this.user))) localStorage.setItem(pendingName(this.user), '1');
     localStorage.setItem(keyName(this.user), kept);
-    this.enter();
+    this.enter(kept);
     return this.isUnfinished() ? this.finish() : null;
   }
 
@@ -1502,7 +1579,9 @@ export class VaultSession {
   // lock forgets the account, its keys and the open vault on this page (sign-out).
   lock() { this.linking = false; this.names.clear(); this.removed = []; this.made.clear(); this.mine.clear(); this.given.clear(); this.place = null; this.mark = ''; this.unlocked = false; this.active = undefined; this.verified = this.checked = ''; this.seenToken.tokenSHA256 = ''; this.seenToken.sub = ''; this.b.call('lock'); }
 
-  private enter() { this.unlocked = true; this.linking = false; this.mark = mark(); }
+  // opened is the sealed key this page has open, as it was saved here.
+  private opened = '';
+  private enter(sealed: string) { this.opened = sealed; this.unlocked = true; this.linking = false; this.mark = mark(); }
 
   // recall gives the WebAssembly the history this browser stored of the open vault, for the next
   // check to continue. One it can't use is dropped, and that check reads all of the feed.

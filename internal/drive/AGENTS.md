@@ -193,7 +193,8 @@ Own drive schema and domain operations over the application's database and blob 
 - Schema 49 (`vault_recovery.go`) adds `drive_vault_recovery.keyring_envelope`: the recovery identity sealed under the hosted keyring key (`VaultRecovery.Envelope`, JSON `keyring_envelope`), kept beside the copy on the newest row, cleared with it by the next commit, bounded to `MaxKeyringEnvelope` and a leading `0x01`. The server cannot open it and the `hybridsig` chain does not cover it; its integrity is its AES-GCM tag.
 - Schema 36 (`vault_recovery.go`) keeps each account's recovery chain, derived from its user
   key row, with only the newest row holding the opaque copy. A recovery-signed replacement
-  updates the user key in the same transaction. Vault records and revisions need a signer
+  updates the user key in the same transaction, and a `register` for an account without a key
+  enrols the one it names (`TestRegisteringRecoveryEnrolsTheKey`). Vault records and revisions need a signer
   key the log pins, apart from a member's own `rekey`.
 - Schema 40 (DB-M2, `vault_recovery.go`) adds each recovery row's `key_fingerprint` (indexed, for
   era-scoped history reads from a pin) and `chain_bytes`, the chain's running total, which caps it

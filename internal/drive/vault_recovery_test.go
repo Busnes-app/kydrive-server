@@ -227,3 +227,103 @@ func TestRecoveryKeyringEnvelopeLivesOnTheNewestRow(t *testing.T) {
 		t.Fatalf("%d envelopes survive the rotation (%v)", kept, err)
 	}
 }
+
+// The first registration enrols the account key it names: the server holds both or neither, also
+// when it is cut off between the two. A key enrolled before by an older client still registers.
+func TestRegisteringRecoveryEnrolsTheKey(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	cfg := testdb.Config(t)
+	st, err := store.Open(ctx, cfg, testdb.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	for _, id := range []string{"once", "older", "reader"} {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, Email: id + "@local.test", Role: "user", Status: "active", SSOProvider: "local"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, db := st.Drive(), testdb.Open(t, cfg)
+	identity, other := recoveryMust(vaultclient.GenerateIdentity()), recoveryMust(vaultclient.GenerateIdentity())
+	first, second := recoveryMust(vaultclient.GenerateRecoveryKey()), recoveryMust(vaultclient.GenerateRecoveryKey())
+	commit := func(user string, up vaultclient.RecoveryUpload) error {
+		return d.CommitVaultRecovery(ctx, user, drive.VaultRecovery{Record: up.Record, Copy: up.Copy})
+	}
+	holds := func(user string, key *vaultclient.Identity, events string) {
+		t.Helper()
+		got, err := d.VaultUserKey(ctx, "reader", user)
+		_, cerr := d.VaultRecoveryCopy(ctx, user)
+		var log string
+		for _, e := range strs(t, db, `SELECT action FROM drive_events WHERE user_id=? ORDER BY action`, user) {
+			log += e + " "
+		}
+		if key == nil {
+			if !errors.Is(err, vault.ErrMissing) || !errors.Is(cerr, vault.ErrMissing) || log != "" {
+				t.Fatalf("%s: want nothing, key %v, recovery %v, events %q", user, err, cerr, log)
+			}
+			return
+		}
+		if err != nil || cerr != nil || got.Fingerprint() != key.PublicKey().Fingerprint() || log != events {
+			t.Fatalf("%s: key %v, recovery %v, events %q", user, err, cerr, log)
+		}
+	}
+	up := recoveryMust(vaultclient.RegisterRecovery(drive.DefaultOrg, "once", identity, first))
+
+	// Only a registration enrols, and only one that its own keys signed.
+	replaced := recoveryMust(vaultclient.ReplaceIdentity(up.Record, first, other))
+	if err := commit("once", replaced); !errors.Is(err, vault.ErrMissing) {
+		t.Fatalf("a replacement without a key: %v", err)
+	}
+	forged := up
+	forged.Record.Key = vault.Key(other.PublicKey())
+	if err := commit("once", forged); !errors.Is(err, vault.ErrInvalid) {
+		t.Fatalf("a registration the key did not sign: %v", err)
+	}
+	if err := commit("reader", up); !errors.Is(err, vault.ErrDenied) {
+		t.Fatalf("another account's registration: %v", err)
+	}
+	holds("once", nil, "")
+
+	// The key's row is written, then the recovery row fails.
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`ALTER TABLE drive_vault_recovery RENAME COLUMN chain_bytes TO cut`)
+	if err := commit("once", up); err == nil {
+		t.Fatal("committed without the recovery row")
+	}
+	exec(`ALTER TABLE drive_vault_recovery RENAME COLUMN cut TO chain_bytes`)
+	holds("once", nil, "")
+
+	const both = "vault.key_enrolled vault.recovery_register "
+	for range 2 { // and an exact retry
+		if err := commit("once", up); err != nil {
+			t.Fatal(err)
+		}
+		holds("once", identity, both)
+	}
+	// Another browser that set up at the same time: refused, nothing changes.
+	if err := commit("once", recoveryMust(vaultclient.RegisterRecovery(drive.DefaultOrg, "once", other, second))); !errors.Is(err, vault.ErrConflict) {
+		t.Fatalf("a second first setup: %v", err)
+	}
+	if err := d.EnrollVaultKey(ctx, "once", drive.VaultKey(identity.PublicKey())); err != nil {
+		t.Fatalf("an older client's enrolment after it: %v", err)
+	}
+	holds("once", identity, both)
+
+	// An older client enrols first and registers after.
+	if err := d.EnrollVaultKey(ctx, "older", drive.VaultKey(identity.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	if err := commit("older", recoveryMust(vaultclient.RegisterRecovery(drive.DefaultOrg, "older", other, second))); !errors.Is(err, vault.ErrConflict) {
+		t.Fatalf("a registration of another key: %v", err)
+	}
+	if err := commit("older", recoveryMust(vaultclient.RegisterRecovery(drive.DefaultOrg, "older", identity, first))); err != nil {
+		t.Fatal(err)
+	}
+	holds("older", identity, both)
+}

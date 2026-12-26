@@ -804,19 +804,22 @@ async function setUp(id: string) {
 }
 const passphrase = (...labels: string[]) => { for (const l of labels) fireEvent.change(screen.getByLabelText(l), { target: { value: PASSPHRASE } }); };
 it.each([
-  ['enrolling the key', (url: string, method: string) => method === 'PUT' && url === '/api/vault-keys'],
+  ['looking up its key', (url: string, method: string) => method === 'GET' && url === '/api/vault-keys/u1'],
   ['registering the recovery key', (url: string, method: string) => method === 'POST' && url === '/api/vault-recovery'],
 ])('finishes a setup that the clock stopped at %s, and shows the recovery key', async (_, at) => {
   await setUp(at.toString());
   answering(at);
   passphrase('Passphrase', 'Passphrase again');
-  fireEvent.click(screen.getByRole('button', { name: 'Create encryption key' }));
+  const create = async () => fireEvent.click(await screen.findByRole('button', { name: 'Create encryption key' }));
+  // Stopped before it made a key, the page gives the form back as it was.
+  const goOn = async () => { await again(); if (!localStorage.getItem('kydrive-vault-key:u1')) await create(); };
+  await create();
   expect(await alert()).toBeTruthy();
-  await again();
+  await goOn();
   expect(await alert()).toBeTruthy(); // still wrong
   expect(screen.queryByRole('heading', { name: 'Save your recovery key' })).toBeNull();
   right();
-  await again();
+  await goOn();
   expect(await screen.findByRole('heading', { name: 'Save your recovery key' })).toBeTruthy();
   expect(screen.getByLabelText('Recovery key').textContent).not.toBe('');
   expect(fake.keys.has('u1')).toBe(true);
@@ -824,7 +827,7 @@ it.each([
   expect(approvals()).toBe(1);
   fireEvent.click(screen.getByRole('button', { name: 'I saved my recovery key' }));
   await waitFor(() => expect(fake.records.size).toBe(1));
-  expect(fake.requests.filter(r => r.method === 'PUT' && r.url === '/api/vault-keys')).toHaveLength(1);
+  expect(new Set(fake.recoveryPosts).size).toBe(1); // the same registration, however often it is asked
 });
 
 it('gives a form back as it was filled in when the key did not open yet', async () => {

@@ -6,7 +6,7 @@ import { test, expect } from '@playwright/test';
 // --vault). One account gets one My files vault, so it runs in one project only.
 test.use({ baseURL: 'http://127.0.0.1:5394' });
 
-const PASSPHRASE = 'browser vault passphrase 42';
+const PASSPHRASE = 'browser vault passphrase 42', LATE_PASSPHRASE = 'late browser passphrase 42';
 // keyed is the browser state of the test that set up the key and the vault, recoveryKey what it saved, for the tests after it.
 let keyed, recoveryKey;
 const NOTICE = "Code not verified: you're trusting Ky's server for this page.";
@@ -50,6 +50,23 @@ async function signIn(page) {
   expect((await api.post('/api/auth/login', { data: { username: 'admin', password: 'BrowserUpdated456!' } })).ok()).toBe(true);
 }
 
+// toPassphrase begins the setup of encryption in a browser or tab, up to its passphrase.
+async function toPassphrase(page, passphrase) {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Set up encryption' }).click();
+  const confirm = page.getByRole('dialog', { name: "Confirm it's you" });
+  await expect(page.getByLabel('Passphrase', { exact: true }).or(confirm)).toBeVisible({ timeout: 20000 });
+  if (await confirm.isVisible()) {
+    await confirm.getByLabel('Password').fill('BrowserUpdated456!');
+    await confirm.getByRole('button', { name: 'Confirm' }).click();
+  }
+  await page.getByLabel('Passphrase', { exact: true }).fill(passphrase);
+  await page.getByLabel('Passphrase again').fill(passphrase);
+}
+// late is another browser that sets up the account while the first test does: its key is on its way
+// when the first one's is registered. sendLate lets it go on.
+let late, sendLate;
+
 test('set up a key, see the recovery key once, create My files vault, upload and download, share a public link, leaking nothing', async ({ page, browser }, info) => {
   test.skip(info.project.name !== 'light-1280', 'one account, one vault');
   test.setTimeout(120000);
@@ -63,16 +80,28 @@ test('set up a key, see the recovery key once, create My files vault, upload and
 
   await page.goto('/');
   await expect(page.getByText(NOTICE)).toBeVisible();
-  await page.getByRole('button', { name: 'Set up encryption' }).click();
-  const confirm = page.getByRole('dialog', { name: "Confirm it's you" });
-  await expect(page.getByLabel('Passphrase', { exact: true }).or(confirm)).toBeVisible({ timeout: 20000 });
-  if (await confirm.isVisible()) {
-    await confirm.getByLabel('Password').fill('BrowserUpdated456!');
-    await confirm.getByRole('button', { name: 'Confirm' }).click();
-  }
-  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE);
-  await page.getByLabel('Passphrase again').fill(PASSPHRASE);
+  await toPassphrase(page, PASSPHRASE);
+  // Another browser and another tab of this one are as far.
+  const context = await browser.newContext({ baseURL: 'http://127.0.0.1:5394' });
+  await withRecord(context);
+  late = await context.newPage();
+  await signIn(late);
+  await toPassphrase(late, LATE_PASSPHRASE);
+  const sending = new Promise(sent => late.route('**/api/vault-recovery', async route => {
+    if (route.request().method() === 'POST') { sent(); await new Promise(go => { sendLate = go; }); }
+    await route.continue();
+  }));
+  await late.getByRole('button', { name: 'Create encryption key' }).click();
+  await sending;
+  const tab = await page.context().newPage();
+  await toPassphrase(tab, 'another passphrase of the second tab');
   await page.getByRole('button', { name: 'Create encryption key' }).click();
+  await expect(page.getByLabel('Recovery key', { exact: true })).toBeVisible({ timeout: 20000 });
+  // The tab makes no second key: it asks for the passphrase of the one this browser has.
+  await tab.getByRole('button', { name: 'Create encryption key' }).click();
+  await expect(tab.getByRole('heading', { name: 'Unlock encrypted files' })).toBeVisible({ timeout: 20000 });
+  await expect(tab.getByText('This browser already has an encryption key.')).toBeVisible();
+  await tab.close();
   const shown = page.getByLabel('Recovery key', { exact: true });
   await expect(shown).toBeVisible({ timeout: 20000 });
   const recovery = (await shown.textContent()).trim();
@@ -165,6 +194,7 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   await expect(dialog.getByLabel('Expires after (days)')).toHaveValue('7');
   await expect(dialog.getByLabel('Download limit')).toHaveValue('100');
   await dialog.getByRole('button', { name: 'Create link' }).click();
+  const confirm = page.getByRole('dialog', { name: "Confirm it's you" });
   const linkField = dialog.getByLabel('Public link', { exact: true });
   await expect(linkField.or(confirm)).toBeVisible({ timeout: 20000 });
   if (await confirm.isVisible()) {
@@ -244,6 +274,34 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   }
   recoveryKey = recovery;
   keyed = await page.context().storageState({ indexedDB: true });
+});
+
+test('a browser whose key came second keeps it aside and opens the account\'s with the recovery key', async ({ page: _ }, info) => {
+  test.skip(info.project.name !== 'light-1280', 'the account the test above set up');
+  test.setTimeout(120000);
+  expect(sendLate, 'the vault test above ran').toBeTruthy();
+  sendLate();
+  const confirm = late.getByRole('dialog', { name: "Confirm it's you" }), restore = late.getByRole('heading', { name: 'Restore your encryption key' });
+  await expect(restore.or(confirm)).toBeVisible({ timeout: 20000 });
+  if (await confirm.isVisible()) {
+    await confirm.getByLabel('Password').fill('BrowserUpdated456!');
+    await confirm.getByRole('button', { name: 'Confirm' }).click();
+  }
+  await expect(late.getByText('Another browser set up encryption for your account first')).toBeVisible({ timeout: 20000 });
+  const saved = prefix => late.evaluate(p => Object.keys(localStorage).filter(k => k.startsWith(p)).length, prefix);
+  expect([await saved('kydrive-vault-archive:'), await saved('kydrive-vault-key:')]).toEqual([1, 0]);
+  await late.getByLabel('Recovery key').fill(recoveryKey);
+  await late.getByLabel('Passphrase', { exact: true }).fill(LATE_PASSPHRASE);
+  await late.getByLabel('Passphrase again').fill(LATE_PASSPHRASE);
+  await late.getByRole('button', { name: 'Restore key' }).click();
+  const opened = late.getByRole('button', { name: 'New', exact: true }), first = late.getByRole('button', { name: 'Open', exact: true });
+  await expect(opened.or(first)).toBeVisible({ timeout: 20000 });
+  await late.reload();
+  await late.getByLabel('Passphrase', { exact: true }).fill(LATE_PASSPHRASE);
+  await late.getByRole('button', { name: 'Unlock' }).click();
+  await expect(opened.or(first)).toBeVisible({ timeout: 20000 });
+  expect(await saved('kydrive-vault-archive:')).toBe(1);
+  await late.context().close();
 });
 
 // Two tabs of one browser share the vault's storage and its Web Lock (rollback spec §4.4).
