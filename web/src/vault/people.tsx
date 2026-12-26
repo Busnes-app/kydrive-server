@@ -31,9 +31,11 @@ export const removedNews = (out: FolderMember[]) => {
 
 // loadFolders lists the folders and then reads the names that this page has not read yet.
 export async function loadFolders(session: VaultSession, show: (folders: PeopleFolder[]) => void): Promise<void> {
-  const folders = await session.peopleFolders();
-  show(folders);
-  for (const f of folders) if (f.name === null) { f.name = await session.folderName(f); show([...folders]); }
+  await session.patiently(async () => {
+    const folders = await session.peopleFolders();
+    show(folders);
+    for (const f of folders) if (f.name === null) { f.name = await session.folderName(f); show([...folders]); }
+  });
 }
 
 function Line({ name, address, fingerprint, safety, off, children, actions }: { name: string; address: string; fingerprint?: string; safety?: string; off?: boolean; children?: ReactNode; actions?: ReactNode }) {
@@ -69,7 +71,7 @@ function Choose({ session, without, first = [], onFound, warn, action }: { sessi
     const timer = setTimeout(() => void (async () => {
       const people = await list(`/api/drive/people?q=${encodeURIComponent(text)}`, person);
       const missing = text ? [] : chosenFirst.current.filter(i => !people.some(p => p.id === i.user)).map(i => ({ id: i.user, name: i.name, username: '', key: true }));
-      const all = [...missing, ...people], keys = await session.candidates(all.filter(p => p.key));
+      const all = [...missing, ...people], keys = await session.patiently(() => session.candidates(all.filter(p => p.key)));
       if (!live) return;
       const found = all.map(p => ({ person: p, who: keys.find(k => k.user === p.id) ?? null }));
       setFound(found); setError(''); heard.current?.(new Map(found.map(f => [f.person.id, f.who])));
@@ -126,7 +128,7 @@ export function NewFolder({ session, onClose, onMade }: { session: VaultSession;
     const joined: string[] = [];
     let made = '', missing = '';
     try {
-      await serial(async () => {
+      await serial(() => session.patiently(async () => {
         made = await session.createPeopleFolder(name.trim(), kept.current);
         session.expectVault(made, made, 'people');
         // Kept first: whoever can't be added is still named, whatever goes wrong from here on.
@@ -135,7 +137,7 @@ export function NewFolder({ session, onClose, onMade }: { session: VaultSession;
         for (const i of invites) { setStep(`Adding ${i.name}…`); await session.letIn(i, false); joined.push(i.name); }
         await session.openAgain(made);
         session.confirmReduced(); // this page made it a moment ago: there is nothing earlier to compare with
-      });
+      }));
     } catch (e) {
       if (e instanceof DeviceWiped) return; // the page closes this dialog
       // The folder is there; its page says who is missing, and why.

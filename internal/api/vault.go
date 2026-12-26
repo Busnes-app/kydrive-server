@@ -203,7 +203,7 @@ func (s *Server) vaultRequest(handle func(http.ResponseWriter, *http.Request, st
 // budget's minute may be nearly over, so Retry-After is a part of it.
 func (s *Server) vaultBusy(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "15")
-	s.writeError(w, http.StatusTooManyRequests, "Too many vault requests")
+	s.writeError(w, http.StatusTooManyRequests, "The server is busy. Wait a minute and try again.")
 }
 
 func (s *Server) vaultError(w http.ResponseWriter, err error) {

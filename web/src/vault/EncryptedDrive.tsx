@@ -367,7 +367,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       return;
     }
     setPhase('loading');
-    vaultSession(user, config).then(async s => {
+    vaultSession(user, config).then(s => s.patiently(async () => {
       if (!live) return;
       setSession(s);
       // openAll finishes a setup that was cut short, which may have a recovery key to show first (a
@@ -417,7 +417,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         return;
       } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
       await openAll();
-    }).catch(e => { if (live || e instanceof DeviceWiped) fail(e, at); }).finally(() => { void vaultSession(user, config).then(s => { if (live && s.isUnlocked()) unlocked.current?.(s); }, () => {}); });
+    })).catch(e => { if (live || e instanceof DeviceWiped) fail(e, at); }).finally(() => { void vaultSession(user, config).then(s => { if (live && s.isUnlocked()) unlocked.current?.(s); }, () => {}); });
     return () => { live = false; };
     // Only a change of workspace or vault, or Try again, reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role, tries]);
@@ -430,7 +430,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   async function run(action: (left: () => boolean) => Promise<unknown>): Promise<boolean> {
     const at = now();
     setBusy(true); setMessage('');
-    try { await action(() => gone(at)); } catch (e) { fail(e, at); return false; } finally { setBusy(false); }
+    const go = () => action(() => gone(at));
+    try { await (session ? session.patiently(go) : go()); } catch (e) { fail(e, at); return false; } finally { setBusy(false); }
     if (gone(at)) return true;
     // In an open workspace only a check that passed tells that the clock is right.
     if (phase !== 'ready' || !session) setClock('');
@@ -461,7 +462,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (!rolled?.canAccept || !session) return;
     let live = true;
     const at = now();
-    serial(() => session.restoreOffer()).then(o => { if (live) setOffer(o ?? 'none'); }, e => { if (live) { setOffer('none'); fail(e, at); } });
+    serial(() => session.patiently(() => session.restoreOffer())).then(o => { if (live) setOffer(o ?? 'none'); }, e => { if (live) { setOffer('none'); fail(e, at); } });
     return () => { live = false; };
   }, [rolled, session, fail]);
   // accept posts a restart the manager confirmed; the panel, and its button, stay until it is
@@ -532,13 +533,13 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setBusy(true); setMessage(''); setNews('');
     const look = async () => { setInside({ folder: vault, members: await session.folderMembers() }); setInvited(session.invited()); show(session); };
     try {
-      await serial(async () => {
+      await serial(() => session.patiently(async () => {
         if (shown.current.vault !== vault) throw new VaultChanged();
         // The last change may have closed it: it is saved, and only the witness did not answer.
         if (!session.role(vault)) await session.renew(id, vault, kind);
         try { await work(); } catch (e) { if (!closes(e)) await look().catch(() => {}); throw e; }
         await look();
-      });
+      }));
       if (shown.current.vault === vault) setNews(done);
       void shared.reload().catch(() => {});
     } catch (e) {
@@ -1066,7 +1067,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       note={!canPurge ? 'Only a manager can delete them.' : canEdit ? '' : 'They can be deleted once an earlier change from this browser is checked.'} onClose={() => setHistory(null)}
       onDownload={v => void saveFile({ ...history.item, latest: v.number })} onDelete={v => void deleteVersion(history, v)} />}
     {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={e => fail(e, now())}
-      seal={() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item)))} />}
+      seal={() => serial(() => session.patiently(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item))))} />}
     {peopleOpen && session && shared && ready && <People session={session} folder={workspace.name} members={who} checked={people} user={user} manager={manager} unconfirmed={!!unconfirmed} invited={invited}
       act={changePeople} onVerify={p => void verify(p, who.find(m => m.user_id === p.user)?.name)} onClose={() => setPeopleOpen(false)} />}
     {renaming !== null && shared && <Dialog title={`Rename ${workspace.name}`} onClose={() => setRenaming(null)}

@@ -501,6 +501,8 @@ export class VaultSession {
   // saving: writes and uploads under way; onSaving's listeners hear when it starts and stops, and
   // while it waits long for its turn (inLine), how many others save before it.
   private saving = 0;
+  // asked: what a person waits for that is no save (patiently).
+  private asked = 0;
   private readonly savingListeners = new Set<(saving: boolean, ahead: number) => void>();
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin, private readonly held: Histories = histories) {}
 
@@ -535,9 +537,11 @@ export class VaultSession {
 
   // request signs method, path and body with the device key and sends them without cookies. A 429
   // refused it before anything was done: while something is being saved, whatever it is, it is signed
-  // and sent again after a wait. The download of all files waits by itself, and says so (export.ts).
+  // and sent again after a wait. So it is for what else a person waits for (patiently) when the answer
+  // says when to come back: a refusal that lasts longer doesn't. The download of all files waits by
+  // itself, and says so (export.ts).
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
-    const patience = new Patience([429], () => this.saving > 0, () => { this.crowded++; });
+    const patience = new Patience([429], r => this.saving > 0 || this.asked > 0 && r.headers.has('Retry-After'), () => { this.crowded++; });
     let r: Response;
     do r = await this.ask(method, path, body, extra, stop); while (await patience.paused(r, stop));
     return r;
@@ -1561,6 +1565,12 @@ export class VaultSession {
     if (this.saving++ === 0) this.tell(0);
     try { return await work(); } finally { if (--this.saving === 0) { this.tell(0); void this.sendPins(); } }
   }
+  // patiently does what a person asked for and waits for, such as opening a workspace or a file: what a
+  // server refuses meanwhile for its rate is sent again for about a minute (request).
+  async patiently<T>(work: () => Promise<T>): Promise<T> {
+    this.asked++;
+    try { return await work(); } finally { this.asked--; }
+  }
   private tell(ahead: number) { for (const l of this.savingListeners) l(this.saving > 0, ahead); }
 
   // inLine runs a save in this page's turn among everybody who saves in the vault, so that nobody
@@ -1754,10 +1764,11 @@ export class VaultSession {
 
   // seenRecord is the account's record through KyDrive's relay. The seen-heads witness is optional.
   // While something is being saved it waits out a 429 or 503 itself, so its requests go through ask.
+  // Whoever only opens a workspace waits out a 429, and hears at once that KyIdentity is away.
   private seenRecord(): SeenRecord {
     return new SeenRecord(this.b, this.identityOrigin(), (method, path, body, extra) => this.ask(method, path, body, extra),
       this.config.seen_witness_key ? (method, log, body) => this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body) : null, this.seenToken,
-      new Patience(undefined, () => this.saving > 0, () => { this.crowded++; }));
+      new Patience(undefined, r => this.saving > 0 || this.asked > 0 && r.status === 429, () => { this.crowded++; }));
   }
 
   // deviceConfig is the device's own configuration (pkg/vaultclient/vaulttest Config); the

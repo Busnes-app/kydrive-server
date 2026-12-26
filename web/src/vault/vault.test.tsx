@@ -337,6 +337,54 @@ describe('vault client', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('waits out a refusal for the rate while somebody waits for a workspace, but none that says nothing about when it ends', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      let refused = 2, headers: Record<string, string> = { 'Retry-After': '15' };
+      const statuses: number[] = [];
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const r = refused-- > 0 ? Response.json({ error: 'busy' }, { status: 429, headers }) : await fake.fetch(input, init);
+        statuses.push(r.status);
+        return r;
+      });
+      const open = () => run(() => s.patiently(async () => { await s.open(vault); await s.loadTree(); }));
+      let began = Date.now();
+      await open();
+      expect(statuses.filter(x => x === 429)).toHaveLength(2);
+      expect(Date.now() - began).toBeGreaterThanOrEqual(30_000);
+      refused = Infinity;
+      began = Date.now();
+      await expect(open()).rejects.toMatchObject({ status: 429 });
+      expect(Date.now() - began).toBeGreaterThan(45_000);
+      expect(Date.now() - began).toBeLessThan(150_000);
+      headers = {}; // as too many attempts to restore a key
+      began = Date.now();
+      await expect(open()).rejects.toMatchObject({ status: 429 });
+      expect(Date.now() - began).toBeLessThan(1_000);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('waits out KyIdentity\'s limit when a workspace opens, and says at once when KyIdentity is away', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      const kept = fake.account = new FakeRecord();
+      await s.loadTree();
+      const open = () => run(() => s.patiently(async () => { await s.open(vault); await s.loadTree(); }));
+      let n = 0;
+      kept.refuse = what => what === 'read' && ++n <= 3;
+      await open();
+      expect(kept.refused.read).toBe(3);
+      expect(s.assurance()).toMatchObject({ notRecorded: false, held: false });
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('/api/vault-seen-heads') ? Response.json({ error: 'unavailable' }, { status: 503, headers: { 'Retry-After': '5' } }) : fake.fetch(input, init));
+      const began = Date.now();
+      const said = await open().then(() => '', (e: Error) => e.message);
+      expect(said).toContain('Can\'t record this workspace');
+      expect(Date.now() - began).toBeLessThan(1_000);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('says it is saving from an upload\'s start until its item is placed', async () => {
     const { s, vault } = await readyVault();
     const heard: boolean[] = [];
@@ -2959,6 +3007,27 @@ describe('EncryptedDrive', () => {
       expect(said()).toBe('Still connecting…');
     } finally { end(); vi.useRealTimers(); } // the opens end, or the next test's would wait for them
     await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+  });
+
+  it('opens a workspace by itself after the server was too busy for a while', async () => {
+    const { vault } = await readyVault();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fake.resigned = true;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      let refused = 2;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => refused-- > 0 ? Response.json({ error: 'busy' }, { status: 429, headers: { 'Retry-After': '15' } }) : fake.fetch(input, init));
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+      const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await vi.waitFor(() => expect(refused).toBe(1));
+      await wait(6000);
+      expect(screen.getByText('Still connecting…')).toBeTruthy();
+      for (let i = 0; i < 60 && !screen.queryByRole('button', { name: 'New' }); i++) { await wait(1000); await new Promise(r => setImmediate(r)); }
+      expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it('tells a non-manager that a manager must open the workspace first', async () => {
