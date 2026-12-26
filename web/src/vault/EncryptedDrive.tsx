@@ -88,6 +88,14 @@ export type Shared = { folder: PeopleFolder; joined: () => { names: string[]; mi
 const counts = (who: FolderMember[]) => [who.some(isGone), who.filter(m => m.state !== 'left').length, who.filter(m => m.role === 'manager' && m.state === 'active').length].join();
 const LOST = 'This folder was restored from a backup that is missing its newest changes. Only someone who manages it could confirm that, and nobody can any more.';
 
+// Opening says what the page is doing until files show, and after 5 seconds that it still is: a
+// busy sign-on server can hold an open for a minute (seen.ts WAITS).
+function Opening({ children }: { children: string }) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setSlow(true), 5000); return () => clearTimeout(t); }, []);
+  return <p role="status">{slow ? 'Still connecting…' : children}</p>;
+}
+
 // EncryptedDrive is the drive page of a workspace whose files live in a vault: names and bytes
 // are sealed and opened in this browser, and the tree is the verified feed's. onBound reads the list of
 // workspaces again, and fails when that did.
@@ -843,7 +851,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       <div className="button-row"><button className="btn-secondary" onClick={() => { stopped.current = []; setPhase('declined'); }}>Cancel</button><button onClick={start}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>{say('This workspace was not opened on this device. Open it again from the workspace list when you are ready.')}</p></div>
-    : phase === 'loading' || phase === 'opening' ? (message ? null : <p role="status">{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</p>)
+    : phase === 'loading' || phase === 'opening' ? (message ? null : <Opening key={workspace.id}>{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</Opening>)
     : phase === 'locked' ? keyPanel(`Unlock with ${names.account}`, <>
       <p>{lockedBy === 'downgrade_refused' || lockedBy === 'decrypt_failed'
         ? `${names.account} did not deliver a valid key, so nothing was opened. Sign in again to retry.`
