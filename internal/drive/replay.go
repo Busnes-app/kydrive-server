@@ -23,7 +23,9 @@ const vaultWitnessRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN witness_
 
 // vaultReplayedSchema is drive schema 60: 1 for a record that a restore lost and a device gave
 // back. A manager's browser compares the members with the workspace's permissions, which are still
-// those of the backup: it must not undo such a change by itself (VaultWorkspaceMembers).
+// those of the backup: it must not undo such a change by itself (VaultWorkspaceMembers). 2 is such a
+// record past the head of a witness that lost heads too: that it was ever stored here is only the word
+// of the manager who confirmed it.
 const vaultReplayedSchema = `ALTER TABLE drive_vault_records ADD COLUMN replayed BIGINT NOT NULL DEFAULT 0;`
 
 // vaultWritable refuses a write to a restored vault.
@@ -47,21 +49,21 @@ func vaultRestored(ctx context.Context, q queryer, org, id string) (int64, error
 // vaultReadable refuses the content of a restored vault on a multi-tenant server. Its list of
 // members may be older than a removal, so nobody reads before a member's device has shown that
 // nothing is lost, or given back what was: ReplayVault for the members, ConfirmVaultFeed or
-// RestartVaultFeed for the files. What those devices need stays readable: records, feed, receipts
+// RestartVaultFeed for the files, or ConfirmVaultFeed by any member for reading only. What those devices need stays readable: records, feed, receipts
 // and notices. A self-hosted vault stays readable: one without a manager would never open again,
 // and its administrator checks accounts and members before the server goes back into use.
 func (s *Store) vaultReadable(ctx context.Context, q queryer, org, id string) error {
 	if !s.Multi() {
 		return nil
 	}
-	var restored, feed int64
-	if err := q.QueryRowContext(ctx, `SELECT restored,feed_restored FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&restored, &feed); err != nil {
+	var restored, feed, read int64
+	if err := q.QueryRowContext(ctx, `SELECT restored,feed_restored,feed_read FROM drive_vaults WHERE org_id=? AND id=?`, org, id).Scan(&restored, &feed, &read); err != nil {
 		return err
 	}
 	if restored != 0 {
 		return vault.ErrRestored
 	}
-	if feed != 0 {
+	if feed != 0 && feed != read {
 		return vault.ErrFeedRestored
 	}
 	return nil
@@ -101,6 +103,13 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			return err
 		}
 		current, _, err := vaultHead(ctx, tx, org, id)
+		if err != nil {
+			return err
+		}
+		if _, err := peopleMember(ctx, tx, org, id, user); err != nil {
+			return err
+		}
+		kind, err := vaultKind(ctx, tx, org, id)
 		if err != nil {
 			return err
 		}
@@ -171,7 +180,7 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 					return err
 				}
 			}
-			if err := vault.VerifyRecord(&before, record, signer); err != nil {
+			if err := kind.Verify(&before, record, signer); err != nil {
 				return err
 			}
 			if _, ok := record.State.Member(user); ok {
@@ -258,7 +267,7 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 			if prev.State.Generation != record.State.Generation {
 				recipient = &record.State.Recipient
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,new_recipient,replayed) VALUES(?,?,?,?,?,1)`, org, id, record.Sequence, string(data), recipient); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,new_recipient,kind,replayed) VALUES(?,?,?,?,?,?,1)`, org, id, record.Sequence, string(data), recipient, kind); err != nil {
 				if uniqueViolation(err) {
 					return vault.ErrConflict
 				}
@@ -279,6 +288,19 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				return err
 			}
 			head = end
+			if lost {
+				if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_records SET replayed=2 WHERE org_id=? AND vault_id=? AND sequence>? AND replayed=1`, org, id, max(current.Sequence, cp.Head.Sequence)); err != nil {
+					return err
+				}
+			}
+			if kind == vault.People {
+				if err := forgetRemoved(ctx, tx, org, id, current.Sequence); err != nil {
+					return err
+				}
+				if err := followHead(ctx, tx, before, true); err != nil {
+					return err
+				}
+			}
 			if err := noteGoneKeys(ctx, tx, org); err != nil {
 				return err
 			}

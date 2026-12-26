@@ -121,7 +121,7 @@ func TestHistoryPinsForks(t *testing.T) {
 	v := newTreeVault(t)
 	in := func(pins ...vault.Head) HistoryInput {
 		owner := MemberPin{User: v.records[0].Signer, Fingerprint: v.records[0].State.Members[0].Fingerprint}
-		return HistoryInput{Invite: Invitation{Vault: v.records[0].Vault, Owner: owner}, Records: v.records, Keys: v.keys, Pins: pins}
+		return HistoryInput{Kind: vault.Workspace, Invite: Invitation{Vault: v.records[0].Vault, Owner: owner}, Records: v.records, Keys: v.keys, Pins: pins}
 	}
 	first := vault.Head{Log: v.records[0].Link().Hash(), Sequence: 1, Hash: v.records[0].Link().Hash()}
 	head := vault.Head{Log: first.Log, Sequence: 2, Hash: v.records[1].Link().Hash()}

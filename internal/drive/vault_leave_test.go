@@ -199,7 +199,7 @@ func (p *vaultPeople) open(user, id string, me *vaultclient.Identity, founder va
 	if err != nil {
 		return nil, err
 	}
-	in := vaultclient.HistoryInput{FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: founder}, Records: history.Records,
+	in := vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: vaultclient.Invitation{Vault: id, Owner: founder}, Records: history.Records,
 		Keys: map[string]vaultclient.MemberKey{}, Recovery: map[string][]vaultclient.RecoveryRecord{},
 		WitnessKey: base64.StdEncoding.EncodeToString(p.witness.Public().Bytes()),
 		Checkpoint: recoveryMust(vault.SignCheckpoint(p.witness, history.Head, time.Now(), 0))}
@@ -245,7 +245,7 @@ func (p *vaultPeople) add(t *testing.T, s *vaultclient.Session, by, user, role s
 // create makes a vault of user's, with the members the others are added as.
 func (p *vaultPeople) create(t *testing.T, user string, others ...[2]string) string {
 	t.Helper()
-	r, err := recoveryMust(vaultclient.NewSession(user, p.org, p.id[user])).CreateVault()
+	r, err := recoveryMust(vaultclient.NewSession(user, p.org, p.id[user])).CreateVault(vault.Workspace)
 	p.commit(t, user, r, err)
 	for _, m := range others {
 		p.add(t, recoveryMust(p.open(user, r.Vault, p.id[user], p.pin(user))), user, m[0], m[1])
@@ -481,7 +481,7 @@ func TestNewKeysWithAGoneOrAPausedMember(t *testing.T) {
 			}
 		}
 		r.Change, r.Target, r.Signature = "rotate", "", nil
-		return recoveryMust(r.Sign(key))
+		return recoveryMust(vault.Workspace.Sign(r, key))
 	}
 	rekey := func() vault.Record {
 		return recoveryMust(recoveryMust(p.open("m_1", id, me, founder)).Rekey(vaultclient.MemberPin{User: "m_2", Fingerprint: replaced.PublicKey().Fingerprint()}, replaced.PublicKey(), nil))

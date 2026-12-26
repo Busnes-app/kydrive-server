@@ -33,10 +33,11 @@ var (
 		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetPauseHook", "SetVaultMeter",
 		// Vault routes require a signed device, which a KyPost peer never holds.
 		"BrowserLoginTokens", "SetLoginTokens", "RefreshLoginTokens",
-		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault",
+		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault", "GiveVaultKeys",
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
 		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault",
+		"MakePeopleFolder", "PeopleFolders", "PeopleFolderMembers", "RenamePeopleFolder", "LeavePeopleFolder", "SetPeopleFolderDeleted", "PurgePeopleFolders",
 		"ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed", "CancelVaultIntent", "ApplyVaultRetention", "PurgeUnplaced", "VaultWitnessLog", "TakeVaultTurn", "EndVaultTurn", "VaultPurged",

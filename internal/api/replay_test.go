@@ -94,7 +94,7 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 		return out.Bytes()
 	}
 	sign := func(r vault.Record, key *hybridsig.PrivateKey) vault.Record {
-		signed, err := r.Sign(key)
+		signed, err := vault.Workspace.Sign(r, key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,6 +228,11 @@ func TestVaultReplayAfterRestore(t *testing.T) {
 	unsigned := remove
 	unsigned.Signature = sign(remove, memberSigning).Signature
 	replay(manager, []vault.Record{unsigned}, latest, 400)
+	people, err := vault.People.Sign(remove, mgrSigning) // for a folder of the other kind
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay(manager, []vault.Record{people}, latest, 400)
 	replay(manager, []vault.Record{rotate2}, latest, 409)     // a gap
 	replay(manager, []vault.Record{add, remove}, latest, 409) // rewrites the snapshot's own record
 	// Dropping the lost records does not reach the witness's head.
@@ -360,7 +365,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 	f.do(mgr, "PUT", "/api/vault-keys", mgrKey.PublicKey(), 204)
 	f.do(late, "PUT", "/api/vault-keys", lateKey.PublicKey(), 204)
 
-	create := must(mgrSession.CreateVault())
+	create := must(mgrSession.CreateVault(vault.Workspace))
 	d := st.Drive()
 	snapshot := must(d.CommitVaultRecord(t.Context(), manager, create))
 	records := []vault.Record{create}
@@ -390,7 +395,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 		r.State.NameIndex = wrap(next.Recipient(), index)
 		r.State.Members = slices.Clone(r.State.Members)
 		r.State.Members[0].Wrap = wrap(mgrRecipient, []byte(next.String()))
-		r = must(r.Sign(signing))
+		r = must(vault.Workspace.Sign(r, signing))
 		must(d.CommitVaultRecord(t.Context(), manager, r))
 		records = append(records, r)
 		generationKey = next
@@ -400,7 +405,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 	lateRecipient := must(age.ParseHybridRecipient(lateKey.PublicKey().Recipient))
 	add.State.Members = append(slices.Clone(add.State.Members), vault.Member{User: member, Role: vault.Editor,
 		Fingerprint: lateKey.PublicKey().Fingerprint(), Wrap: wrap(lateRecipient, []byte(generationKey.String()))})
-	add = must(add.Sign(signing))
+	add = must(vault.Workspace.Sign(add, signing))
 	latest := must(d.CommitVaultRecord(t.Context(), manager, add))
 	records = append(records, add)
 	for chunk := range slices.Chunk(records, vault.MaxReceipts) {
@@ -411,7 +416,7 @@ func TestVaultReplayLateMember(t *testing.T) {
 		must(witness.Advance(t.Context(), latest.Log, receipts))
 	}
 	cp := rewindVaultForReplay(t, testdb.Open(t, cfg.Database), create.Vault, snapshot, witness)
-	if _, err := lateSession.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
+	if _, err := lateSession.OpenHistory(vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true,
 		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: pin(manager, mgrKey.PublicKey())},
 		Records: records, Keys: map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), member: lateKey.PublicKey()},
 		Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()),
@@ -500,7 +505,7 @@ func TestVaultReplayErasedRekey(t *testing.T) {
 	era := must(vaultclient.ReplaceIdentity(register.Record, authority, old))
 	f.do(member, "POST", "/api/vault-recovery", era, 204)
 
-	create := must(session.CreateVault())
+	create := must(session.CreateVault(vault.Workspace))
 	path := "/api/vaults/" + create.Vault
 	f.do(mgr, "POST", path+"/records", create, 200)
 	owner := pin(manager, mgrKey.PublicKey())
@@ -528,7 +533,7 @@ func TestVaultReplayErasedRekey(t *testing.T) {
 	}
 	db := testdb.Open(t, cfg.Database)
 	cp := rewindVaultForReplay(t, db, create.Vault, snapshot, witness)
-	if _, err := session.OpenHistory(vaultclient.HistoryInput{FirstOpen: true,
+	if _, err := session.OpenHistory(vaultclient.HistoryInput{Kind: vault.Workspace, FirstOpen: true,
 		Invite:  vaultclient.Invitation{Vault: create.Vault, Owner: owner},
 		Records: []vault.Record{create, add, rekey}, Keys: keys, Recovery: chains,
 		Checkpoint: cp, WitnessKey: f.wkey,

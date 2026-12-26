@@ -44,7 +44,7 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	var records []vault.Record
 	input := func(cp vault.Checkpoint) vaultclient.HistoryInput {
 		head, seen := device.Head()
-		in := vaultclient.HistoryInput{Invite: vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
+		in := vaultclient.HistoryInput{Kind: vault.Workspace, Invite: vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
 			Records: records, Keys: map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), eve: eveKey.PublicKey()},
 			Checkpoint: cp, WitnessKey: base64.StdEncoding.EncodeToString(witnessKey.Public().Bytes()), FirstOpen: !seen}
 		if seen {
@@ -63,7 +63,7 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 		must(device.OpenHistory(input(must(witness.Advance(ctx, head.Log, receipts)))))
 		return head
 	}
-	commit(must(device.CreateVault()))
+	commit(must(device.CreateVault(vault.Workspace)))
 	before := commit(must(device.ChangeMembership(vaultclient.MembershipChange{Action: "add",
 		Target: vaultclient.MemberPin{User: eve, Fingerprint: eveKey.PublicKey().Fingerprint()}, Key: eveKey.PublicKey()})))
 	if err := witness.Close(); err != nil {
@@ -127,6 +127,14 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	if got := replay(mgr, batches[0], 200); got.Restored || got.Head != removed {
 		t.Fatalf("confirmed replay = %+v, want %+v", got, removed)
 	}
+	given := func(want string) { // which records came back, and on whose word
+		t.Helper()
+		var got string
+		if err := db.QueryRowContext(ctx, `SELECT MAX(CASE WHEN sequence=1 THEN replayed END)||' '||MAX(CASE WHEN sequence=2 THEN replayed END)||' '||MAX(CASE WHEN sequence=3 THEN replayed END) FROM drive_vault_records`).Scan(&got); err != nil || got != want {
+			t.Fatalf("records given back: %q (%v), want %q", got, err, want)
+		}
+	}
+	given("0 0 2") // the witness doesn't know the third
 
 	// KyDrive serves the removal with its receipt again; forwarding it brings the witness up.
 	var history struct {
@@ -186,13 +194,14 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	fork := records[2]
 	fork.State.NameIndex = append([]byte("another index "), fork.State.NameIndex...)
 	forked := batches[0]
-	forked.Records = []vault.Record{must(fork.Sign(signingKey(t, mgrKey)))}
+	forked.Records = []vault.Record{must(vault.Workspace.Sign(fork, signingKey(t, mgrKey)))}
 	forkHead := vault.Head{Log: removed.Log, Sequence: fork.Sequence, Hash: forked.Records[0].Link().Hash()}
 	forked.ConfirmHead = &forkHead
 	replay(mgr, forked, 409)
 	if got := replay(mgr, batches[0], 200); got.Restored || got.Head != removed {
 		t.Fatalf("confirmed replay to the witness's head = %+v", got)
 	}
+	given("0 0 1")
 }
 
 // High #1 (review r2): ConfirmHead binds confirmation to an explicit target head. An empty
@@ -227,6 +236,7 @@ func TestVaultConfirmHeadBindsTargetAndManagerStages(t *testing.T) {
 	historyFor := func(sess *vaultclient.Session, recs []vault.Record, cp vault.Checkpoint) vaultclient.HistoryInput {
 		head, seen := sess.Head()
 		in := vaultclient.HistoryInput{
+			Kind:       vault.Workspace,
 			Invite:     vaultclient.Invitation{Vault: recs[0].Vault, Owner: pin(mgrAUser, mgrAKey.PublicKey())},
 			Records:    recs,
 			Keys:       keys,
@@ -252,7 +262,7 @@ func TestVaultConfirmHeadBindsTargetAndManagerStages(t *testing.T) {
 		return head
 	}
 	// Seq 1: create (mgrA), Seq 2: add mgrB (manager), Seq 3: add eve (editor).
-	commit(must(sessA.CreateVault()))
+	commit(must(sessA.CreateVault(vault.Workspace)))
 	commit(must(sessA.ChangeMembership(vaultclient.MembershipChange{
 		Action: "add", Role: vault.Manager,
 		Target: vaultclient.MemberPin{User: mgrBUser, Fingerprint: mgrBKey.PublicKey().Fingerprint()}, Key: mgrBKey.PublicKey(),
@@ -431,6 +441,7 @@ func TestVaultReplayAfterKeyRotationAndCapsuleRestore(t *testing.T) {
 		}
 		cp := must(oldWitness.Advance(ctx, head.Log, receipts))
 		must(device.OpenHistory(vaultclient.HistoryInput{
+			Kind:       vault.Workspace,
 			Invite:     vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
 			Records:    records,
 			Keys:       map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), eve: eveKey.PublicKey()},
@@ -440,7 +451,7 @@ func TestVaultReplayAfterKeyRotationAndCapsuleRestore(t *testing.T) {
 		}))
 		return head
 	}
-	commit(must(device.CreateVault()))
+	commit(must(device.CreateVault(vault.Workspace)))
 	before := commit(must(device.ChangeMembership(vaultclient.MembershipChange{
 		Action: "add", Target: vaultclient.MemberPin{User: eve, Fingerprint: eveKey.PublicKey().Fingerprint()}, Key: eveKey.PublicKey(),
 	})))
@@ -484,6 +495,7 @@ func TestVaultReplayAfterKeyRotationAndCapsuleRestore(t *testing.T) {
 	replay(eveDevice, vault.Replay{Keys: []vault.Key{}, Checkpoint: cp, ConfirmHead: &before}, 403)
 	// The manager confirms `before` explicitly.
 	in := vaultclient.HistoryInput{
+		Kind:       vault.Workspace,
 		Invite:     vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(manager, mgrKey.PublicKey())},
 		Records:    records,
 		Keys:       map[string]vaultclient.MemberKey{manager: mgrKey.PublicKey(), eve: eveKey.PublicKey()},
@@ -535,6 +547,7 @@ func TestVaultLostWitnessNonManagerCannotStageOrDelete(t *testing.T) {
 		cp := must(witness.Advance(ctx, head.Log, receipts))
 		h, seen := sessA.Head()
 		in := vaultclient.HistoryInput{
+			Kind:       vault.Workspace,
 			Invite:     vaultclient.Invitation{Vault: records[0].Vault, Owner: pin(mgrAUser, mgrAKey.PublicKey())},
 			Records:    records,
 			Keys:       keys,
@@ -549,7 +562,7 @@ func TestVaultLostWitnessNonManagerCannotStageOrDelete(t *testing.T) {
 		return head
 	}
 	// Seq 1: create (mgrA); Seq 2: add eve (editor); Seq 3: add mgrB (manager).
-	seq1 := commit(must(sessA.CreateVault()))
+	seq1 := commit(must(sessA.CreateVault(vault.Workspace)))
 	commit(must(sessA.ChangeMembership(vaultclient.MembershipChange{
 		Action: "add", Role: vault.Editor,
 		Target: vaultclient.MemberPin{User: eveUser, Fingerprint: eveKey.PublicKey().Fingerprint()}, Key: eveKey.PublicKey(),

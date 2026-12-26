@@ -1,6 +1,7 @@
 package drive
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -91,6 +92,9 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, staging objects.Tree, us
 			return err
 		}
 		org = record.Org
+		if kind, err := vaultKind(ctx, tx, org, id); err != nil || kind != vault.Workspace {
+			return cmp.Or(err, vault.ErrConflict)
+		}
 		var live bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_workspaces WHERE id=? AND org_id=? AND deleted_at='')`, workspace, org).Scan(&live); err != nil {
 			return err
@@ -225,7 +229,7 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (wor
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		given, err := tx.QueryContext(ctx, `SELECT sequence FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence<=? AND replayed=1 ORDER BY sequence`, record.Org, id, record.Sequence)
+		given, err := tx.QueryContext(ctx, `SELECT sequence FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence<=? AND replayed>0 ORDER BY sequence`, record.Org, id, record.Sequence)
 		if err != nil {
 			return err
 		}

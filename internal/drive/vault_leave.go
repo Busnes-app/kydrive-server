@@ -87,7 +87,7 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 	}
 	var blobs []string
 	for i, id := range ids {
-		last, err := lastMember(ctx, tx, org, user, members[i])
+		last, err := lastMember(ctx, tx, org, id, user, members[i])
 		if err != nil {
 			return nil, err
 		}
@@ -98,8 +98,14 @@ func leaveVaults(ctx context.Context, tx *sql.Tx, org, user, mine string) ([]str
 				return nil, err
 			}
 			blobs = append(blobs, b...)
+			continue
 		case mine != "" && workspaces[i] == mine:
 			if _, err := rehomeVault(ctx, tx, org, id, user, keepsFiles); err != nil && !errors.Is(err, ErrQuota) {
+				return nil, err
+			}
+		}
+		if slices.ContainsFunc(members[i], func(m vault.Member) bool { return m.User == user }) {
+			if err := endVaultUploads(ctx, tx, org, id); err != nil { // a people folder: its key goes with them
 				return nil, err
 			}
 		}
@@ -231,24 +237,32 @@ AND NOT EXISTS(SELECT 1 FROM drive_vault_records r WHERE r.org_id=?1 AND r.body 
 }
 
 // goneMembers are the members in record whose account was erased, also one whose data EraseMembers has
-// yet to delete. A disabled or paused one has an account.
+// yet to delete, and those who left a people folder. A disabled or paused one has an account.
 func goneMembers(ctx context.Context, q RowsQueryer, record vault.Record) ([]string, error) {
 	args := []any{record.Org}
 	for _, m := range record.State.Members {
 		args = append(args, m.User)
 	}
-	here, err := column(ctx, q, `SELECT u.id FROM users u WHERE u.org_id=? AND u.id IN (?`+strings.Repeat(",?", len(args)-2)+`)
-AND NOT EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=u.sso_subject AND e.org_id=u.org_id AND u.sso_provider='kysignon')`, args...)
+	here, err := column(ctx, q, `SELECT u.id FROM users u WHERE u.org_id=? AND u.id IN (?`+strings.Repeat(",?", len(args)-2)+`) AND `+notErased("u"), args...)
 	if err != nil {
 		return nil, err
 	}
 	gone := []string{}
+	left, err := leftFolder(ctx, q, record.Org, record.Vault)
+	if err != nil {
+		return nil, err
+	}
 	for _, m := range record.State.Members {
-		if !slices.Contains(here, m.User) {
+		if slices.Contains(left, m.User) || !slices.Contains(here, m.User) {
 			gone = append(gone, m.User)
 		}
 	}
 	return gone, nil
+}
+
+// notErased is true for the account of row $U unless its erasure was recorded.
+func notErased(u string) string {
+	return `NOT EXISTS(SELECT 1 FROM drive_erasures e WHERE e.subject=` + u + `.sso_subject AND e.org_id=` + u + `.org_id AND ` + u + `.sso_provider='kysignon')`
 }
 
 func hasAccount(ctx context.Context, tx *sql.Tx, org, user string) (here bool, err error) {
@@ -310,13 +324,18 @@ func managed(ctx context.Context, tx *sql.Tx, record vault.Record, gone []string
 	return false, nil
 }
 
-// lastMember is true when user is in members and no other member has an account in org.
-func lastMember(ctx context.Context, tx *sql.Tx, org, user string, members []vault.Member) (bool, error) {
+// lastMember is true when user is in members of vault id and each of the others left it or has no
+// account in org.
+func lastMember(ctx context.Context, tx *sql.Tx, org, id, user string, members []vault.Member) (bool, error) {
 	if !slices.ContainsFunc(members, func(m vault.Member) bool { return m.User == user }) {
 		return false, nil
 	}
+	left, err := leftFolder(ctx, tx, org, id)
+	if err != nil {
+		return false, err
+	}
 	for _, m := range members {
-		if m.User == user {
+		if m.User == user || slices.Contains(left, m.User) {
 			continue
 		}
 		if here, err := hasAccount(ctx, tx, org, m.User); err != nil || here {

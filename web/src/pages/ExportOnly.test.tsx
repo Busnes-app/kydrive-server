@@ -83,6 +83,45 @@ describe('the page of an export-only sign-in', () => {
     expect(screen.queryByRole('link', { name: 'Download My files as a zip' })).toBeNull();
   });
 
+  it('downloads a folder that people share too, under its name, also when it is all there is', async () => {
+    const vault = await used(), T = crypto.randomUUID();
+    fake.peopleOn = true;
+    fake.addFolder(T, 'Budget', [{ user: 'u1', fingerprint: fake.keyFP, role: 'editor' }]);
+    const entry = place({ id: T, vault: T, name: '', kind: 'shared', role: 'editor' });
+    places = [place({ vault }), entry];
+    page();
+    const root = new FakeFolder();
+    Object.assign(window, { showDirectoryPicker: async () => root.handle });
+    await click('Download all my files');
+    expect(await screen.findByRole('checkbox', { name: 'Budget' })).toBeTruthy();
+    await click('Continue'); await click('Choose a folder and download');
+    await screen.findByText('1 of 1 file saved.');
+    await root.handle.getDirectoryHandle('Budget'); // empty, and there
+    expect(sent()).toEqual([]);
+    cleanup();
+    places = [entry];
+    page();
+    await click('Download all my files');
+    expect(await screen.findByRole('checkbox', { name: 'Budget' })).toBeTruthy();
+  });
+
+  it('includes the shared folders also when their names can\'t be read, and says so', async () => {
+    const vault = await used(), T = crypto.randomUUID();
+    fake.addFolder(T, 'Budget', [{ user: 'u1', fingerprint: fake.keyFP, role: 'editor' }]);
+    places = [place({ vault }), place({ id: T, vault: T, name: 'My files', kind: 'shared', role: 'editor' })];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/people-folders') ? Response.json({ error: 'busy' }, { status: 503 }) : server(input, init));
+    page();
+    expect(await screen.findByText(/^The names of your shared folders can’t be read right now/)).toBeTruthy();
+    const root = new FakeFolder();
+    Object.assign(window, { showDirectoryPicker: async () => root.handle });
+    await click('Download all my files');
+    // Never under the name of a workspace, whatever the server calls it.
+    expect((await screen.findAllByRole('checkbox')).map(c => c.closest('label')!.textContent)).toEqual(['My files', 'Shared folder']);
+    await click('Continue'); await click('Choose a folder and download');
+    await screen.findByText('1 of 1 file saved.');
+    await root.handle.getDirectoryHandle('Shared folder');
+  });
+
   it('links this browser again when its link belongs to an ended sign-in, and keeps its own key', async () => {
     await used();
     // The server's copy does not open: only the key saved here can. A registration waits to be finished.

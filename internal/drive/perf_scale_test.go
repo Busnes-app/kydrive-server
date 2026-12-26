@@ -526,7 +526,7 @@ func setupTestVaults(t testing.TB, ctx context.Context, d *drive.Store, org, use
 		if err != nil {
 			t.Fatal(err)
 		}
-		rec, err := sess.CreateVault()
+		rec, err := sess.CreateVault(vault.Workspace)
 		if err != nil {
 			t.Fatal(err)
 		}

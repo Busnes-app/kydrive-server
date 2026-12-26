@@ -629,3 +629,8 @@ func SetUnplacedPage(t interface{ Cleanup(func()) }, n int) {
 func PurgeListedUnplaced(ctx context.Context, s *Store, at time.Time, org, id, file string) ([]string, error) {
 	return s.purgeUnplaced(ctx, at, vault.Document{Org: org, Vault: id, File: file})
 }
+
+// StoreGivenKeys stores keys as GiveVaultKeys does once it has checked them.
+func StoreGivenKeys(ctx context.Context, s *Store, user, org, id string, keys ...GivenKey) error {
+	return s.storeGivenKeys(ctx, user, org, id, keys)
+}

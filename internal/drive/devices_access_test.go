@@ -23,10 +23,11 @@ var (
 		"PurgeFolder", "PurgeVersion", "RestoreVersion", "SetFolderTrash", "SetFolderTrashSince", "SetTrash", "SharedWithMe",
 		"Shares", "Snapshot", "StartUpload", "UnlinkDevice", "Upload", "Versions", "Workspaces",
 		// Device-only vault routes. Membership writes also verify the vault manager's signature.
-		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault",
+		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault", "GiveVaultKeys",
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding",
 		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault",
+		"MakePeopleFolder", "PeopleFolders", "PeopleFolderMembers", "RenamePeopleFolder", "LeavePeopleFolder", "SetPeopleFolderDeleted",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed",
 		"CancelVaultIntent", "VaultNotices",
@@ -41,7 +42,7 @@ var (
 	// Never reached with a device context: credential checks, editor and guest callbacks, the
 	// operator CLI, session-only exports, admin-only listings and background workers.
 	deviceUnreachable = []string{
-		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetPauseHook", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention", "PurgeUnplaced", "VaultWitnessLog", "TakeVaultTurn", "EndVaultTurn", "VaultPurged",
+		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetPauseHook", "SetVaultMeter", "CheckVaultRelay", "ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved", "ReadVaultCheckpoint", "WriteVaultCheckpoint", "ApplyVaultRetention", "PurgePeopleFolders", "PurgeUnplaced", "VaultWitnessLog", "TakeVaultTurn", "EndVaultTurn", "VaultPurged",
 		"LoadVaultNotices", "FencedVaultFeeds", "PendingVaultRestartReports", "SettleVaultRestartReport", "VaultRestartReportBacklog", "CheckVaultFeeds", "RecordVaultSelfCheck", // operator CLI, the report job and the self-check
 		"ObjectPrefix", "OrgHomeRegion", "SetObjectStorage", "StoragePrefixes", "FenceWrites", "RecordPendingWrite", "ClearPendingWrite", "ReconcileWrites",
 		"ExportPrincipal", "ExportUntil", "PersonalExport", "ActivePrincipal", "Multi", "LocalOrg", "KeysFor", "UserKeys", "OrgGroups", "OrgSelectable", "Staff", "StaffRead", "UserOrg", "OrgActive", "OrgStanding", "Standing", "OrgsSince", "ApplyOrgs", "ApplyOrgPage", "RestoreReplay", "UnreadAccounts", "HoldOrg", "OrgHolds", "OrgsRead", "ReleaseOrgs", "SuiteFeedCursor", "StageSuiteFeed", "ReconcileSuiteFeed", "ActiveOrgs", "PurgeOrgs", "EraseMembers", "OrgPurgeStatus", "MemberErasureStatus", "HideErasureBlobs", "RecordOrphanSweep", "BeginReports", "ApplyReports", "StaleReports", "AdvanceReportSeq", "AdvanceReportSeqs", "AdvanceRestoredReports", "ApplyRetention", "DeletedWorkspaces", "DeviceAuth", "DeviceUser", "Devices", "PendingWipes", "ExpireUploads", "GuestFile", "GuestUpload",

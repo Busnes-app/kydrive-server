@@ -135,6 +135,9 @@ type DatabaseConfig struct {
 	Tenancy  string   `json:"-"`
 	StaffOrg string   `json:"-"`
 	Cells    []string `json:"-"`
+	// PeopleFolders (KYDRIVE_PEOPLE_FOLDERS, off) lets people make people folders and add others to
+	// them. Multi-tenant only, and only once every replica runs a release that knows them.
+	PeopleFolders bool `json:"-"`
 }
 
 // SQLitePath is the SQLite database file DSN names.
@@ -486,6 +489,10 @@ func load(existing bool) (*Config, error) {
 			return nil, err
 		}
 	}
+	peopleFolders := envBool("KYDRIVE_PEOPLE_FOLDERS", false)
+	if peopleFolders && !multi {
+		return nil, fmt.Errorf("KYDRIVE_PEOPLE_FOLDERS needs KYDRIVE_TENANCY=multi")
+	}
 	cells, storage, err := hostedStorage(multi)
 	if err != nil {
 		return nil, err
@@ -515,6 +522,7 @@ func load(existing bool) (*Config, error) {
 			Tenancy:         tenancy,
 			StaffOrg:        getEnv("KYDRIVE_STAFF_ORG", ""),
 			Cells:           cells,
+			PeopleFolders:   peopleFolders,
 			MaxOpenConns:    envInt("KY_DB_MAX_OPEN_CONNS", 25),
 			MaxIdleConns:    envInt("KY_DB_MAX_IDLE_CONNS", 5),
 			ConnMaxLifetime: 15 * time.Minute,

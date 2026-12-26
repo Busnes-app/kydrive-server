@@ -7,7 +7,7 @@ Choose My files or a shared workspace in the main navigation. Create folders, up
 ## Download all your files
 
 **Download all my files**, above the list of files, saves the newest version of every file in the
-encrypted workspaces you tick, with its real name and folders. Files in the trash and older
+encrypted workspaces and shared folders you tick, with its real name and folders. Files in the trash and older
 versions are not included. The files are saved without encryption: anyone who can use the computer
 or phone can read them.
 
@@ -50,8 +50,8 @@ On the shared service, your organization can stop: its plan ended or was refunde
 late, or its deletion is scheduled. For a limited time (30 days after a plan ends) you can still take
 your files out. Sign in to KyDrive as always. Instead of the drive you see **Download your files**:
 
-- **Download all my files** saves the encrypted files of My files and of each shared workspace you
-  can open, as described above. If the page asks, unlock with your account first: the server can't
+- **Download all my files** saves the encrypted files of My files and of each shared workspace and
+  shared folder you can open, as described above. If the page asks, unlock with your account first: the server can't
   open these files.
 - **Download My files as a zip** appears when your My files is not encrypted. `My-files.zip` holds
   every version and the trash. `manifest.json` records the folders and the current revision;

@@ -1031,20 +1031,20 @@ describe('vault client', () => {
     await s.reconcile();
     // u2 replaced their key with the recovery key: the log still pins the old one.
     fake.keys.set('u2', replaced);
-    const chain = [{ sequence: 1, key: await fingerprint(old) }, { sequence: 2, key: await fingerprint(replaced) }];
+    const chain = [{ sequence: 1, key: old }, { sequence: 2, key: replaced }];
     fake.recoveryChains.set('u2', chain);
     fake.histories = [];
     await s.open(vault);
     expect(fake.histories.map(h => h.action)).toEqual(['verifyHistory', 'openVault']);
     for (const h of fake.histories) expect(h.recovery).toEqual({ u2: chain });
     const asked = fake.requests.filter(r => r.url.startsWith('/api/vault-recovery/u2/records')).map(r => r.url.split('?')[1]);
-    expect(asked).toEqual([`key=${chain[0].key}`, 'after=1']);
-    // Nobody's key changed: no chain is fetched.
+    expect(asked).toEqual(['after=0', `key=${await fingerprint(old)}`, 'after=1']); // at first for giving it back, then as the proof
+    // Nobody's key changed: there is nothing to prove.
     fake.recoveryChains.clear();
     fake.keys.set('u2', old);
     fake.requests = [];
     await s.open(vault);
-    expect(fake.requests.some(r => r.url.startsWith('/api/vault-recovery/'))).toBe(false);
+    expect(fake.requests.some(r => r.url.includes('/records?key='))).toBe(false);
   });
 
   it('trusts the one new key the person said yes to, also when the workspace then fails to open', async () => {
@@ -1142,15 +1142,16 @@ describe('vault client', () => {
   };
   // changedAfterBackup: u9 joined after the backup, this browser opened the workspace since, and
   // the server was restored: it lost that record and u9's key. The witness lost nothing.
+  const nine = { recipient: 'age1pqu9', signing: 'dTk=' };
   async function changedAfterBackup(seen = true, reopen = config) {
     await readyVault();
     const vault = [...fake.records.keys()][0], { kept, store } = memory();
     const s = new VaultSession('u1', config, fake.bridge, location.origin, store);
     await s.open(vault);
     const before = fake.records.get(vault)!, last = before.at(-1)!;
-    const added = { vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: '9'.repeat(64), role: 'reader' }] } };
+    const added = { vault, sequence: last.sequence + 1, signer: 'u1', change: 'add', state: { members: [...last.state.members, { user: 'u9', fingerprint: await fingerprint(nine), role: 'reader' }] } };
     fake.records.set(vault, [...before, added]);
-    fake.keys.set('u9', { recipient: 'age1pqu9', signing: 'dTk=' });
+    fake.keys.set('u9', nine);
     if (seen) await s.open(vault);
     await fake.fetch(`/api/vault-witness/log-${vault}`, { method: 'POST', headers: { 'KyDrive-Vault': vault }, body: JSON.stringify([{ link: { sequence: added.sequence } }]) });
     fake.records.set(vault, before);
@@ -1180,6 +1181,101 @@ describe('vault client', () => {
     // Everyone else opens it now; nothing is given twice.
     await s.open(vault);
     expect(fake.replays).toHaveLength(1);
+  });
+
+  // u9 is gone now, so only a browser that opened the workspace before can say which key was theirs.
+  it('gives a restored server the public keys it lost, so that others can open the workspace', async () => {
+    const { s, vault } = await changedAfterBackup();
+    fake.gone = ['u9'];
+    await s.open(vault);
+    expect(fake.givenKeys.flatMap(g => g.keys.map(k => k.user))).toEqual(['u1', 'u9']); // the server takes u9's alone
+    await new VaultSession('u1', config, fake.bridge, location.origin, memory().store).open(vault); // it never opened it before
+    await s.open(vault);
+    expect(fake.givenKeys).toHaveLength(1); // nothing is given twice
+    // The history is there, and the key went only later, or an answer was lost.
+    fake.keys.delete('u9');
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).endsWith('/keys') ? Response.json({ error: 'unavailable' }, { status: 503 }) : fake.fetch(input, init));
+    await s.open(vault); // it opens here all the same
+    vi.stubGlobal('fetch', fake.fetch);
+    await s.open(vault);
+    expect(fake.givenKeys.slice(1).map(g => g.keys.map(k => k.user))).toEqual([['u9']]);
+    expect(fake.keys.has('u9')).toBe(true);
+  });
+
+  it('keeps the key replacement that a restored server lost, and gives it back', async () => {
+    const { s, vault } = await changedAfterBackup();
+    await s.open(vault);
+    const recs = fake.records.get(vault)!, last = recs.at(-1)!;
+    const newer = { recipient: 'age1pqu9b', signing: 'dTli' }, chain = [{ sequence: 1, key: nine }, { sequence: 2, key: newer }], print = await fingerprint(newer);
+    fake.records.set(vault, [...recs, { ...last, sequence: last.sequence + 1, change: 'rekey', state: { members: last.state.members.map(m => m.user === 'u9' ? { ...m, fingerprint: print } : m) } }]);
+    fake.keys.set('u9', newer); fake.recoveryChains.set('u9', chain);
+    s.acceptKey('u9', print);
+    await s.open(vault);
+    // The server is back at the key from before, without the chain.
+    const given = fake.givenKeys.length;
+    fake.gone = ['u9'];
+    for (const lose of [() => { fake.recoveryChains.delete('u9'); }, () => { fake.keys.set('u9', nine); fake.recoveryChains.set('u9', chain.slice(0, 1)); }]) {
+      lose();
+      await s.open(vault);
+      expect(fake.givenKeys.at(-1)).toEqual({ keys: [{ user: 'u9', key: newer, chain }] });
+      expect(fake.keys.get('u9')).toEqual(newer);
+    }
+    expect(fake.givenKeys).toHaveLength(given + 2);
+    await s.open(vault);
+    expect(fake.givenKeys).toHaveLength(given + 2);
+    // A chain that leaves out a key the records name proves nothing of it.
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/u9/records?key=') ? Response.json({ records: chain.slice(1), more: false }) : fake.fetch(input, init));
+    fake.histories = [];
+    await s.open(vault);
+    expect(fake.givenKeys.at(-1)).toEqual({ keys: [{ user: 'u9', key: newer, chain }] });
+    expect(fake.givenKeys).toHaveLength(given + 3);
+    for (const h of fake.histories) expect(h.recovery).toEqual({ u9: chain });
+  });
+
+  // u9 replaced their key before they joined, so the records name the new one only.
+  it.each([['at once', false], ['at a later opening', true]])('gives back a key with the records that lead to it from one the workspace never named: kept %s', async (_, later) => {
+    const { s, vault, store } = await changedAfterBackup();
+    await s.open(vault);
+    const older = { recipient: 'age1pqu8', signing: 'dTg=' }, chain = [{ sequence: 1, key: older }, { sequence: 2, key: nine }];
+    fake.gone = [];
+    fake.keys.set('u9', nine);
+    if (later) await s.open(vault); // there is no chain yet
+    fake.recoveryChains.set('u9', chain);
+    await s.open(vault);
+    expect(((await store.get('u1', vault)) as { chains: Record<string, unknown> }).chains.u9).toEqual(chain);
+    fake.requests = [];
+    await s.open(vault);
+    expect(fake.requests.some(r => r.url.startsWith('/api/vault-recovery/u9/'))).toBe(false); // kept once is enough
+    fake.givenKeys = [];
+    fake.gone = ['u9'];
+    fake.keys.set('u9', older); fake.recoveryChains.set('u9', chain.slice(0, 1));
+    fake.histories = [];
+    await s.open(vault);
+    expect(fake.givenKeys).toEqual([{ keys: [{ user: 'u9', key: nine, chain }] }]);
+    for (const h of fake.histories) expect(h.recovery).toEqual({}); // nothing to prove in the records
+    expect(fake.keys.get('u9')).toEqual(nine);
+  });
+
+  it('gives nothing back over a sign-in that only reads', async () => {
+    const { s, vault, store } = await changedAfterBackup();
+    fake.gone = ['u9'];
+    await s.open(vault);
+    fake.givenKeys = [];
+    fake.keys.delete('u9');
+    const reads = new VaultSession('u1', { ...config, read_only: true }, fake.bridge, location.origin, store);
+    fake.requests = [];
+    await reads.open(vault);
+    expect(fake.givenKeys).toEqual([]);
+    expect(fake.requests.some(r => r.url.includes('after=0'))).toBe(false); // it will never give any
+  });
+
+  it('gives the other keys back when one chain is too long for the server', async () => {
+    const { s, vault, store } = await changedAfterBackup();
+    const kept = await store.get('u1', vault) as { chains?: Record<string, unknown[]> };
+    await store.put('u1', vault, { ...kept, chains: { u1: [{ sequence: 1, key: nine, pad: 'x'.repeat(1_000_001) }] } });
+    fake.gone = ['u9'];
+    await s.open(vault);
+    expect(fake.givenKeys.flatMap(g => g.keys.map(k => k.user))).toEqual(['u9']);
   });
 
   // The server answers the replay itself: this browser's clock is off, or it can't take it now.
@@ -2247,6 +2343,7 @@ describe('vault client', () => {
     expect(fake.replays).toHaveLength(0);
     expect(fake.confirms).toHaveLength(0);
     expect(s.list('')).toEqual([]); // still readable
+    expect(s.unconfirmed()).toBe(''); // no list to confirm by hand
     // It says so at once to whoever writes, and sends nothing: trying again would not help.
     const before = fake.requests.length, id = crypto.randomUUID();
     await expect(s.change({ Action: 'create', Kind: 'folder', Item: id, Parent: '', Name: 'x' }, vault)).rejects.toThrow('It is read-only until a manager');
@@ -2390,6 +2487,68 @@ describe('vault client', () => {
     last = fake.records.get(vault)!.at(-1)!;
     expect(last.change).toBe('remove');
     expect(last.state.members.map(m => m.user)).toEqual(['u1']);
+  });
+
+  it('never adds anybody from the server\'s list to a folder that people share', async () => {
+    const { s, vault } = await readyVault();
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    fake.members = [{ user_id: 'u1', name: 'Me', role: 'manager' }, { user_id: 'u2', name: 'Bea', role: 'reader' }];
+    const before = fake.records.get(vault)!.length;
+    fake.kinds.set(vault, 'people');
+    await expect(s.reconcile()).rejects.toThrow('only changed by hand');
+    expect(fake.records.get(vault)!.length).toBe(before);
+    // Somebody who manages nothing is told the same, before anything is asked.
+    vi.spyOn(s, 'role').mockReturnValue('editor');
+    const asked = fake.requests.length;
+    await expect(s.reconcile()).rejects.toThrow('only changed by hand');
+    expect(fake.requests.length).toBe(asked);
+  });
+
+  // A server names a folder that people share, which this account is in, in a workspace's place.
+  const swapped = async (role: string) => {
+    const { s, vault } = await readyVault();
+    const folder = crypto.randomUUID(), me = fake.records.get(vault)![0].state.members[0];
+    fake.keys.set('u2', { recipient: 'age1pqu2', signing: 'dTI=' });
+    const members = [{ ...me, role }, { user: 'u2', fingerprint: await fingerprint({ recipient: 'age1pqu2', signing: 'dTI=' }), role: 'manager' }];
+    fake.records.set(folder, fake.records.get(vault)!.map(r => ({ ...r, vault: folder, signer: role === 'manager' ? r.signer : 'u2', state: { ...r.state, members } })));
+    fake.feed.set(folder, []);
+    fake.kinds.set(folder, 'people');
+    const kept = () => JSON.stringify(Object.entries(localStorage).filter(([k]) => !k.includes(vault)).sort());
+    return { s, vault, folder, kept };
+  };
+  const trace = (folder: string) => fake.requests.filter(r => r.url.includes(folder) && r.method !== 'GET').map(r => r.method + ' ' + r.url);
+
+  it.each(['manager', 'editor'])('opens a folder that people share as no workspace, also for its %s, and keeps nothing of it', async role => {
+    const { s, folder, kept } = await swapped(role), before = kept(), runs = fake.runs.length;
+    await expect(s.open(folder)).rejects.toThrow('did not verify');
+    expect(() => s.list('')).toThrow();
+    expect(kept()).toBe(before);
+    expect(before).not.toContain(folder);
+    expect(trace(folder)).toEqual([]);
+    expect(fake.runs.length).toBe(runs); // the account's record was not touched either
+  });
+
+  it.each([['My files', 'personal', 'manager'], ['Team', 'shared', 'editor']] as const)('shows no files of such a folder in %s', async (name, kind, role) => {
+    const { folder, kept } = await swapped(role), before = kept();
+    resetVaultSession();
+    render(<EncryptedDrive workspace={ws({ id: 'w5', name, kind, role, vault: folder })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+    expect(await screen.findByText(/did not verify/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
+    expect(kept()).toBe(before);
+    expect(trace(folder)).toEqual([]);
+  });
+
+  it('downloads no files of such a folder', async () => {
+    const { s, vault, folder, kept } = await swapped('editor');
+    await s.upload(vault, '', new File(['mine'], 'a.txt'), 'a.txt', () => {});
+    const out = await plan(s, [{ workspace: 'w1', vault, name: 'My files' }, { workspace: 'w5', vault: folder, name: 'Team' }], Infinity, { stopped: () => false, waiting: () => {}, wait: async () => {} });
+    expect(out.closed.map(p => p.path)).toEqual(['Team']);
+    expect(out.files).toHaveLength(1);
+    expect(kept()).not.toContain(folder);
+    expect(kept()).not.toContain('u2');
+    expect(trace(folder)).toEqual([]);
   });
 
   it('takes erased people out before any other change, although the server gives each one a new key', async () => {

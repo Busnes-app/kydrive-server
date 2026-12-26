@@ -58,7 +58,8 @@ export function editorURL(f: { id: string }): string {
 
 export type Share = { id: string; principal_kind: 'user' | 'group'; principal_id: string; name: string; role: string };
 export type SharedItem = { kind: 'file' | 'folder'; id: string; workspace: string; workspace_name: string; parent: string; name: string; role: string };
-export type Person = { id: string; name: string; username: string };
+// key: they have opened Drive, so files can be encrypted for them. address comes with people folders.
+export type Person = { id: string; name: string; username: string; address?: string; key?: boolean };
 export function share(v: unknown): v is Share { return record(v) && typeof v.id === 'string' && (v.principal_kind === 'user' || v.principal_kind === 'group') && typeof v.principal_id === 'string' && typeof v.name === 'string' && typeof v.role === 'string'; }
 export function sharedItem(v: unknown): v is SharedItem { return record(v) && (v.kind === 'file' || v.kind === 'folder') && ['id', 'workspace', 'workspace_name', 'parent', 'name', 'role'].every(k => typeof v[k] === 'string'); }
 export function person(v: unknown): v is Person { return record(v) && typeof v.id === 'string' && typeof v.name === 'string' && typeof v.username === 'string'; }

@@ -203,7 +203,18 @@ func TestExportOnlyCallerWritesNoVault(t *testing.T) {
 			_, err := d.StartVaultUpload(ctx, "usr_upmgr", "device", r, 1<<20)
 			return err
 		},
-		"ConfirmVaultFeed": func() error { return d.ConfirmVaultFeed(ctx, "usr_upmgr", v.head.Vault, v.cp, witness, now) },
+		"ConfirmVaultFeed": func() error { return d.ConfirmVaultFeed(ctx, "usr_upmgr", v.head.Vault, "", v.cp, witness, now) },
+		"GiveVaultKeys": func() error {
+			return d.GiveVaultKeys(ctx, "usr_upmgr", v.head.Vault, []drive.GivenKey{{User: "usr_upzed"}})
+		},
+		"LeavePeopleFolder": func() error {
+			_, err := d.LeavePeopleFolder(ctx, "usr_upmgr", v.head.Vault)
+			return err
+		},
+		"SetPeopleFolderDeleted": func() error { return d.SetPeopleFolderDeleted(ctx, "usr_upmgr", v.head.Vault, true) },
+		"RenamePeopleFolder": func() error {
+			return d.RenamePeopleFolder(ctx, "usr_upmgr", vault.FolderName{Vault: v.head.Vault})
+		},
 	} {
 		if err := write(); !errors.Is(err, vault.ErrDenied) {
 			t.Errorf("%s: %v", name, err)

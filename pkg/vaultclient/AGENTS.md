@@ -192,7 +192,21 @@ and the WebAssembly adapter.
   SHA-256 equal the manifest. The opener runs age in a goroutine fed over channels, so it never
   waits on a JavaScript event.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
-  rotates the key as `vault.VerifyRecord` requires.
+  rotates the key as `vault.Kind.Verify` requires.
+- `HistoryInput.Kind` is what the caller opens the vault as, never the server's word. It has no
+  default, and a history signed for the other kind is refused before a floor, a pin or a record is
+  touched. `vaulttest.Config.Kind` is the same for a device (`kind/` scenarios).
+- `CreateVault` takes the vault's kind; an open vault has that kind (`Session.Kind`), and `ChangeMembership` and `Rekey` sign for it. In a `People` vault `add` and
+  a higher role need `Clicked`, the fingerprint of the key shown beside the person the manager
+  chose: no code may fill it in from a server's list.
+- `CreatePeopleFolder` makes the first record of a people folder and its `vault.FolderName` together;
+  `RenamePeopleFolder` signs a new name against the open head, and `OpenFolderName` opens one only
+  when a manager in the verified history signed it (`foldername_test.go`). `FolderName` reads the name
+  of a folder beside the open one, from its verified history without a checkpoint: for a list only.
+  `vaulttest/people.go` has the conformance scenarios of such a folder.
+- `verifyHistory` looks up each pair of person and key once per call. Every record names all
+  members, so doing it per record made 97 records of up to 49 members cost 0.8 s in WebAssembly,
+  not 0.14 s.
 - `vaulttest/` is the rollback-protection conformance suite (spec §8). `Generate` builds the
   scenarios from this package's own signing API with checkpoints signed at that moment
   (`vault.SignCheckpoint`). Each scenario is the device's stored `State`, what the servers serve

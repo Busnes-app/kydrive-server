@@ -22,7 +22,7 @@ import (
 // change to them, a fixed mistake in checking signatures above all: an entry is verified only
 // when it is first read, so a feed stored under older rules must not be used again.
 // TestStoredRulesVersion fails when they change and it does not.
-const StoredRules = 2
+const StoredRules = 6
 
 // MaxStoredFeed is the largest sealed feed SealFeed makes and OpenFeed reads.
 const MaxStoredFeed = 64 << 20

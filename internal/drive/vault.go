@@ -153,6 +153,20 @@ WHERE v.org_id=? AND v.id=?`, org, id).Scan(&head.Log, &head.Sequence, &head.Has
 // CommitVaultRecord publishes the signed membership and all wraps with one commit. One
 // append wins the compare-and-swap. Callers can retry the exact last record.
 func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault.Record) (vault.Head, error) {
+	return s.commitVaultRecord(ctx, user, record, nil)
+}
+
+// MakePeopleFolder makes a people folder from its first record and its name, or nothing at all.
+// Sent again, it answers as the first time.
+func (s *Store) MakePeopleFolder(ctx context.Context, user string, record vault.Record, name vault.FolderName) (vault.Head, error) {
+	if !s.Multi() || record.Sequence != 1 {
+		return vault.Head{}, vault.ErrDenied
+	}
+	return s.commitVaultRecord(ctx, user, record, &name)
+}
+
+// commitVaultRecord is CommitVaultRecord; with a name the record founds a people folder.
+func (s *Store) commitVaultRecord(ctx context.Context, user string, record vault.Record, name *vault.FolderName) (vault.Head, error) {
 	var head vault.Head
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -171,14 +185,24 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 		}
 		current, old, err := vaultHead(ctx, tx, org, record.Vault)
 		var before *vault.Record
+		kind := vault.Workspace
+		if name != nil {
+			kind = vault.People
+		}
 		if err == nil {
 			before = &old
+			if kind, err = vaultKind(ctx, tx, org, record.Vault); err != nil {
+				return err
+			}
 			if current.Sequence == link.Sequence && current.Hash == hash {
 				head = current
 				return nil
 			}
 			if _, ok := old.State.Member(user); !ok {
 				return vault.ErrMissing
+			}
+			if _, err := peopleMember(ctx, tx, org, record.Vault, user); err != nil {
+				return err
 			}
 			if err := vaultWritable(ctx, tx, org, record.Vault); err != nil {
 				return err
@@ -194,8 +218,13 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 		if err != nil {
 			return err
 		}
-		if err = vault.VerifyRecord(before, record, signer); err != nil {
+		if err = kind.Verify(before, record, signer); err != nil {
 			return err
+		}
+		if kind == vault.People {
+			if err := s.peopleRecord(record); err != nil {
+				return err
+			}
 		}
 		if before != nil {
 			if err := boundMembership(ctx, tx, org, record); err != nil {
@@ -238,12 +267,15 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 		var result sql.Result
 		if before == nil {
 			logID = hash
-			// The founder's My files carries the vault's quota (vaultWorkspace).
-			var ws string
-			if ws, err = ensurePersonal(ctx, tx, user); err != nil {
-				return err
+			// The founder's My files carries the vault's quota, but not a people folder's (vaultWorkspace).
+			var ws sql.NullString
+			if kind != vault.People {
+				if ws.String, err = ensurePersonal(ctx, tx, user); err != nil {
+					return err
+				}
+				ws.Valid = true
 			}
-			result, err = tx.ExecContext(ctx, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING`, org, record.Vault, logID, link.Sequence, hash, ws)
+			result, err = tx.ExecContext(ctx, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,workspace,kind) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, org, record.Vault, logID, link.Sequence, hash, ws, kind)
 		} else {
 			result, err = tx.ExecContext(ctx, `UPDATE drive_vaults SET sequence=?,hash=? WHERE org_id=? AND id=? AND sequence=? AND hash=?`, link.Sequence, hash, org, record.Vault, current.Sequence, current.Hash)
 		}
@@ -260,7 +292,7 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 		if before == nil || before.State.Generation != record.State.Generation {
 			newRecipient = &record.State.Recipient
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,new_recipient) VALUES(?,?,?,?,?)`, org, record.Vault, link.Sequence, string(data), newRecipient); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,new_recipient,kind) VALUES(?,?,?,?,?,?)`, org, record.Vault, link.Sequence, string(data), newRecipient, kind); err != nil {
 			if uniqueViolation(err) {
 				return vault.ErrConflict
 			}
@@ -270,6 +302,16 @@ func (s *Store) CommitVaultRecord(ctx context.Context, user string, record vault
 			return err
 		}
 		head = vault.Head{Log: logID, Sequence: link.Sequence, Hash: hash}
+		if name != nil {
+			if err := nameFolder(ctx, tx, user, *name, head, record, signer); err != nil {
+				return err
+			}
+		}
+		if kind == vault.People {
+			if err := followHead(ctx, tx, record, newRecipient != nil && before != nil); err != nil {
+				return err
+			}
+		}
 		return event(WithOrg(ctx, org), tx, user, "vault."+record.Change, record.Vault)
 	})
 	return head, err
@@ -289,6 +331,9 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		}
 		if _, ok := current.State.Member(user); !ok {
 			return vault.ErrMissing
+		}
+		if _, err := peopleMember(ctx, tx, org, id, user); err != nil {
+			return err
 		}
 		if _, err := vaultRestored(ctx, tx, org, id); errors.Is(err, vault.ErrRestored) {
 			history.Restored = true
@@ -339,6 +384,9 @@ func (s *Store) CheckVaultAccess(ctx context.Context, user, id string, cp vault.
 		record, head, err := vaultDocumentScope(ctx, tx, user, id, edit)
 		if err == nil {
 			err = s.vaultReadable(ctx, tx, record.Org, id)
+		}
+		if err == nil && edit {
+			err = vaultFeedOpen(ctx, tx, record.Org, id)
 		}
 		if err != nil {
 			return err

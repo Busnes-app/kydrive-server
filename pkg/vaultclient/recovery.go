@@ -211,11 +211,11 @@ func (b *Session) Rekey(target MemberPin, key MemberKey, replacement *Identity) 
 	if err != nil {
 		return vault.Record{}, err
 	}
-	signed, err := record.Sign(signer)
+	signed, err := b.active.kind.Sign(record, signer)
 	if err != nil {
 		return vault.Record{}, err
 	}
-	if err := vault.VerifyRecord(&before, signed, signer.Public()); err != nil {
+	if err := b.active.kind.Verify(&before, signed, signer.Public()); err != nil {
 		return vault.Record{}, errors.New("The proposed re-key did not verify")
 	}
 	return signed, nil

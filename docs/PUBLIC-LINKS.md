@@ -5,6 +5,11 @@ browser encrypts a copy of one file, its name inside, to a fresh key and uploads
 ciphertext. The link is `/s/#<id>.<key>`: the ID and the key sit in the URL fragment, which
 browsers never send, so the server never sees the key or the plaintext.
 
+There are no public links from a folder that people share with each other ([People
+folders](VAULT-INTEGRATION.md#people-folders)): the page offers none, so that taking somebody out of the
+folder ends their access. The server cannot check this, because it never learns which file a link is a copy
+of.
+
 The server stores, per link: its ID, org, owner account, the ciphertext blob (sealed at rest
 like every blob, under the org key in multi-tenant mode), size, creation, expiry, revocation
 (time, by, reason, and the strike that caused it), the download limit and count. It stores no

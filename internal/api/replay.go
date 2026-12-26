@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
@@ -24,4 +25,21 @@ func (s *Server) replayVault(w http.ResponseWriter, r *http.Request, user string
 		vault.Head
 		Restored bool `json:"restored"`
 	}{head, restored})
+}
+
+// giveVaultKeys takes back the public keys of accounts that are gone, which a restore lost.
+func (s *Server) giveVaultKeys(w http.ResponseWriter, r *http.Request, user string) {
+	var in struct {
+		Keys []drive.GivenKey `json:"keys"`
+	}
+	id := r.PathValue("id")
+	if !vault.ID(id) || vault.Decode(http.MaxBytesReader(w, r.Body, vault.MaxReplayBytes), &in) != nil {
+		s.vaultError(w, vault.ErrInvalid)
+		return
+	}
+	if err := s.store.Drive().GiveVaultKeys(r.Context(), user, id, in.Keys); err != nil {
+		s.vaultError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

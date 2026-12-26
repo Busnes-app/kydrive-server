@@ -41,7 +41,7 @@ func TestSessionReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	create, err := mgr.CreateVault()
+	create, err := mgr.CreateVault(vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestSessionReplay(t *testing.T) {
 	records := []vault.Record{create}
 	open := func() vault.Head {
 		t.Helper()
-		in := HistoryInput{FirstOpen: true, Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
+		in := HistoryInput{Kind: vault.Workspace, FirstOpen: true, Invite: Invitation{Vault: create.Vault, Owner: MemberPin{"mgr", mgrID.PublicKey().Fingerprint()}},
 			Records: records, Keys: keys, WitnessKey: base64.StdEncoding.EncodeToString(witness.Public().Bytes())}
 		head, err := mgr.VerifyHistory(in)
 		if err != nil {
@@ -171,7 +171,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 		"promoted": promotedID.PublicKey(),
 		"latemgr":  lateMgrID.PublicKey(),
 	}
-	create, err := mgr.CreateVault()
+	create, err := mgr.CreateVault(vault.Workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +198,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 	witnessKeyB64 := base64.StdEncoding.EncodeToString(witness.Public().Bytes())
 	genesisHead := vault.Head{Log: create.Link().Hash(), Sequence: 1, Hash: create.Link().Hash()}
 	if _, err := mgr.OpenHistory(HistoryInput{
+		Kind:   vault.Workspace,
 		Invite: invite, Records: records, Keys: keys, FirstOpen: true,
 		WitnessKey: witnessKeyB64, Checkpoint: stampedCheckpoint(genesisHead, 0),
 	}); err != nil {
@@ -224,7 +225,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 		addPromoted.State.Members[0],
 		addPromoted.State.Members[1],
 	}
-	addEarly, err = addEarly.Sign(mgrID.signing)
+	addEarly, err = vault.Workspace.Sign(addEarly, mgrID.signing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +249,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 			{User: "mgr", Role: vault.Manager, Fingerprint: mgrID.PublicKey().Fingerprint(), Wrap: wrap(mgrRecipient, next.String())},
 			{User: "promoted", Role: vault.Editor, Fingerprint: promotedID.PublicKey().Fingerprint(), Wrap: wrap(promotedRecipient, next.String())},
 		}
-		r, err = r.Sign(mgrID.signing)
+		r, err = vault.Workspace.Sign(r, mgrID.signing)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -272,7 +273,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 		{User: "mgr", Role: vault.Manager, Fingerprint: mgrID.PublicKey().Fingerprint(), Wrap: wrap(mgrRecipient, next.String())},
 		{User: "promoted", Role: vault.Manager, Fingerprint: promotedID.PublicKey().Fingerprint(), Wrap: wrap(promotedRecipient, next.String())},
 	}
-	promo, err = promo.Sign(mgrID.signing)
+	promo, err = vault.Workspace.Sign(promo, mgrID.signing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +289,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 		promo.State.Members[1],
 		promo.State.Members[2],
 	}
-	addLate, err = addLate.Sign(mgrID.signing)
+	addLate, err = vault.Workspace.Sign(addLate, mgrID.signing)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +298,7 @@ func TestConfirmReplayRefusesLateAddedManagerMultiBatch(t *testing.T) {
 
 	cp := stampedCheckpoint(restoredHead, time.Now().UnixMilli())
 	in := HistoryInput{
+		Kind:   vault.Workspace,
 		Invite: invite, Records: records, Keys: keys, FirstOpen: true,
 		WitnessKey: witnessKeyB64, Checkpoint: cp,
 	}
@@ -391,7 +393,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		create, err := mgr.CreateVault()
+		create, err := mgr.CreateVault(vault.Workspace)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,7 +415,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 				Fingerprint: mgrID.PublicKey().Fingerprint(),
 				Wrap:        padBytes(seed+2, padLen),
 			}}
-			signed, err := r.Sign(mgrID.signing)
+			signed, err := vault.Workspace.Sign(r, mgrID.signing)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -457,7 +459,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 				Fingerprint: mgrID.PublicKey().Fingerprint(),
 				Wrap:        padBytes(0x43, p3),
 			}}
-			signed, err := r.Sign(mgrID.signing)
+			signed, err := vault.Workspace.Sign(r, mgrID.signing)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -494,6 +496,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 		}
 
 		in := HistoryInput{
+			Kind:   vault.Workspace,
 			Invite: invite, Records: records, Keys: keys, FirstOpen: true,
 			WitnessKey: witnessKeyB64, Checkpoint: cp,
 		}
@@ -543,7 +546,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		create, err := mgr.CreateVault()
+		create, err := mgr.CreateVault(vault.Workspace)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -569,7 +572,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 				members[i], members[i-1] = members[i-1], members[i]
 			}
 			r.State.Members = members
-			signed, err := r.Sign(mgrID.signing)
+			signed, err := vault.Workspace.Sign(r, mgrID.signing)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -635,7 +638,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 				}
 			}
 			r.State.Members = members
-			signed, err := r.Sign(mgrID.signing)
+			signed, err := vault.Workspace.Sign(r, mgrID.signing)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -674,6 +677,7 @@ func TestConfirmReplayRespectsMaxReplayBytes(t *testing.T) {
 		}
 
 		in := HistoryInput{
+			Kind:   vault.Workspace,
 			Invite: invite, Records: records, Keys: keys,
 			Recovery:   map[string][]RecoveryRecord{"u00": chain},
 			FirstOpen:  true,

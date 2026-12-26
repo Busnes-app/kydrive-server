@@ -1,7 +1,7 @@
 import { HttpError, bytes } from '../pages/drive/client';
 import { AckRequired, PinChanged, REMOVED, SeenRefused, SignInAgain, VaultRefused, removedDevice } from './client';
 import { ClockWrong } from './bridge';
-import type { Item, VaultSession } from './client';
+import type { Item, VaultKind, VaultSession } from './client';
 import { histories } from './history';
 
 // "Download all my files": the newest version of every file in the workspaces the user ticks, each
@@ -9,8 +9,9 @@ import { histories } from './history';
 // at a time. Nothing is skipped in silence: what is not saved, or saved under another name, is in
 // the Report. No dates: the server keeps none for encrypted files.
 
+// kind is what the vault is opened as (VaultSession.expectVault).
 // accepted holds the questions (Problem.ask) the person answered with yes for it.
-export type Place = { workspace: string; vault: string; name: string; accepted?: string[] };
+export type Place = { workspace: string; vault: string; kind?: VaultKind; name: string; accepted?: string[] };
 // path is where the file goes, made of safe names; shown is its place in Drive.
 export type Wanted = { vault: string; item: Item; path: string[]; shown: string };
 // ask names a workspace's question that only the person can answer: 'unknown' (nothing earlier to
@@ -49,6 +50,7 @@ const DISK = 'The files could not be written. The disk may be full, or this brow
 const OFFLINE = 'The server could not be reached for several minutes.';
 const STORAGE = 'The server could not read its storage for several minutes.';
 const UNSENT = 'The server could not send its content.';
+const NO_ACCESS = 'You no longer have access to this workspace.';
 const ENDED = 'Access has ended, so nothing more can be downloaded. The files saved until then are complete.';
 export const SIGNED_OUT = 'Your sign-in ended. While you can still sign in, a new download goes on where this one stopped.';
 
@@ -119,12 +121,14 @@ async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, 
   }
 }
 // question is what the person can answer about a workspace that refused with e (Problem.ask), or ''.
+// called is a text about a workspace, for a folder that people share.
+const called = (place: Place, t: string) => place.kind === 'people' ? t.replaceAll('workspace', 'folder') : t;
 const question = (e: unknown) => e instanceof AckRequired ? e.ack : e instanceof SeenRefused ? 'recheck' : e instanceof PinChanged && e.kind === 'key' ? `${KEY}${e.id}:${e.fingerprint}` : '';
-const refused = (place: Place, e: unknown): Problem => { const ask = question(e); return { path: place.name, reason: text(e), ...(ask && { vault: place.vault, ask }) }; };
+const refused = (place: Place, e: unknown): Problem => { const ask = question(e); return { path: place.name, reason: called(place, text(e)), ...(ask && { vault: place.vault, ask }) }; };
 // enter opens a place's vault, if it is the one this browser knows there, past the questions the person
 // answered with yes, each once.
-const enter = async (s: VaultSession, { workspace, vault, accepted = [] }: Place) => {
-  s.expectVault(workspace, vault);
+const enter = async (s: VaultSession, { workspace, vault, kind, accepted = [] }: Place) => {
+  s.expectVault(workspace, vault, kind);
   const left = new Set(accepted), open = async () => { await s.open(vault); await s.loadTree(); };
   for (let go = open; ;) try { await go(); return; } catch (e) {
     if (!left.delete(question(e))) throw e;
@@ -236,7 +240,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
         show({ bytes: from });
         if (e instanceof NameRefused) return e.message;
         if (e instanceof VaultRefused) throw new Closed(e.message);
-        if (e instanceof HttpError && e.status === 403 && e.code !== 'org_not_active') throw new Closed('You no longer have access to this workspace.');
+        if (e instanceof HttpError && e.status === 403 && e.code !== 'org_not_active') throw new Closed(NO_ACCESS);
         // Storage that is away waits like the limit of requests; content the server lost (content_missing)
         // never comes. Otherwise a server that still answers has a problem with this one file only.
         const storage = e instanceof HttpError && e.status >= 500 && e.code !== 'content_missing';
@@ -249,6 +253,8 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
           if (busy) { busy = false; throw e; } // wait first
           await s.reachable(f.vault);
         }, pause, turns).catch(x => {
+          // That is the end of this workspace only: the others go on, and the report names it.
+          if (x instanceof HttpError && (x.status === 404 || x.status === 403)) throw new Closed(NO_ACCESS);
           throw x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
         });
         if (!outage && --tries === 0) return e instanceof HttpError ? UNSENT : 'Its content is damaged or incomplete.';
@@ -283,7 +289,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       const ends = async (files: Wanted[]) => {
         try { await pass(files); return false; } catch (e) {
           if (!(e instanceof Closed)) throw e;
-          report.closed.push({ path: place.name, reason: e.message });
+          report.closed.push({ path: place.name, reason: called(place, e.message) });
           lost(failed);
           return true;
         }
