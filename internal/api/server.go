@@ -353,8 +353,8 @@ func (s *Server) allowLocal(key string, limit int, window time.Duration) bool {
 // allowLeased enforces a fleet-wide ceiling across replicas (strictly <= limit total in
 // shared_windows) while amortizing database writes by leasing small token chunks in memory.
 // Chunk size is max(1, min(limit/20, 500)): small limits count 1-for-1, a 4800/min device
-// ceiling leases 240 tokens (at most 20 DB writes/min/device), and a 60000/min org ceiling
-// leases 500 tokens (at most 120 DB writes/min/org = 2 QPS). Outside multi-tenant PostgreSQL
+// ceiling leases 240 tokens (at most 20 DB writes/min/device), and a 30000/min org ceiling
+// leases 500 tokens (at most 60 DB writes/min/org = 1 QPS). Outside multi-tenant PostgreSQL
 // (s.shared == nil) it falls back directly to allowLocal. A used-up window is remembered until it
 // ends, since nobody gives tokens back: whoever goes on asking then writes nothing.
 func (s *Server) allowLeased(key string, limit int, window time.Duration) bool {

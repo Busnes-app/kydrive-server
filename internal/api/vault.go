@@ -91,14 +91,15 @@ type vaultOrgContextKey struct{}
 // before signature verification (allowLocal), then fleet-wide per signed device and per org
 // across replicas via leased shared_windows chunks (allowLeased, strictly <= Device/Org total).
 // A device's budget covers a browser that uploads three small files in two seconds, each about 45
-// requests (web/src/vault). An address's covers five such browsers in one office, an org's twelve
-// people at that speed; past that they wait. A request over a device's or org's budget still costs
-// its device's lookup and signature check, about 0.4 ms, because a wipe is told before anything
-// else: at most a sixth of one core for an address at its ceiling. One over the address's is refused
-// before both.
+// requests (web/src/vault). An address's covers five such browsers in one office, an org's six
+// at that speed; past that they wait. The org's protects the database, which all orgs share: an open
+// page that nobody touches asks at most once a minute, and opening a workspace takes under 20
+// requests. A request over a device's or org's budget still costs its device's lookup and signature
+// check, about 0.4 ms, because a wipe is told before anything else: at most a sixth of one core for
+// an address at its ceiling. One over the address's is refused before both.
 type VaultBudget struct{ IP, Device, Org int }
 
-var defaultVaultBudget = VaultBudget{IP: 24000, Device: 4800, Org: 60000}
+var defaultVaultBudget = VaultBudget{IP: 24000, Device: 4800, Org: 30000}
 
 const vaultBrowserTokenPath = "/api/vault-browser/token"
 
