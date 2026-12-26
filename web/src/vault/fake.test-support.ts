@@ -252,6 +252,11 @@ export class FakeVault {
   notRecorded = false;
   // readSeen: the device reads the seen-heads record through the transport before it answers.
   readSeen = false;
+  // account is the account's record at KyIdentity: with one, the device keeps every shown head in it,
+  // as vaulttest.Reference does, and pins it.
+  account: FakeRecord | null = null;
+  // resigned: the witness signs its checkpoints anew for each answer, as a real one, for a test of many minutes.
+  resigned = false;
   // record: the device keeps the account's record too, and asks for everything in the order of
   // vaulttest.Reference: the record and its witness, the members, the feed, the feed's witness for
   // each of its two checks; then, for a head the record lacks, the append, both again, and a check.
@@ -377,11 +382,12 @@ export class FakeVault {
     const before = JSON.parse(localStorage.getItem(asideKey) ?? '[]') as Aside[], aside = before.filter(a => a.base === here);
     const late = before.find(a => holds(a.intent_id));
     let held = false;
+    const own: Record<string, string> = {};
     for (const key of reading ? [] : Object.keys(localStorage).filter(k => k.startsWith(`kydrive-vault-intent:${this.user}:${v}:`))) {
       const id = key.split(':').at(-1)!;
       let intent: Aside;
       try { intent = JSON.parse(localStorage.getItem(key)!) as Aside; if (intent.intent_id !== id) throw new Error(); } catch { return { code: 'intent_damaged' }; }
-      if (holds(id)) { localStorage.removeItem(key); continue; }
+      if (holds(id)) { own[key] = localStorage.getItem(key)!; localStorage.removeItem(key); continue; }
       // Another head: no feed can hold it any more, so the server is not asked.
       if (intent.base === here) {
         if ((JSON.parse(await t.cancel(JSON.stringify(id))) as { state?: string }).state !== 'cancelled') { held = true; continue; }
@@ -395,11 +401,31 @@ export class FakeVault {
     // As the device: a restart past this browser's floor opens only with its own hash acknowledged.
     const restart = entries.filter(e => e.restart).at(-1)?.restart, ack = 'restart-' + this.epoch;
     if (pin && pin.log !== log && !(input.Acknowledge as string[]).includes(ack)) return { code: 'ack_required', ack, acknowledge: restart };
+    if (this.account && !reading && !await this.keep(t, `${log}:${at}`)) {
+      // Its own write shows, not recorded; any other head does not. Either way the intent stays.
+      for (const [key, intent] of Object.entries(own)) localStorage.setItem(key, intent);
+      if (!Object.keys(own).length) return { code: 'unrecorded' };
+      this.confirmed = true;
+      return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held: true, not_recorded: true };
+    }
     if (!reading) { if (aside.length) localStorage.setItem(asideKey, JSON.stringify(aside)); else localStorage.removeItem(asideKey); }
     if (!reading) localStorage.setItem(pinKey, JSON.stringify({ log, sequence: at }));
     if (this.crashAfterFloor && !pin) { this.crashAfterFloor = false; throw new Error('the page stopped'); }
     this.confirmed = true;
     return { code: 'ok', shown: { log, sequence: at, hash: 'f' + at }, held, not_recorded: this.notRecorded, ...late && { late: late.item, late_intent: late.intent_id }, ...this.reduceUnfloored && !pin && { reduced: true } };
+  }
+
+  // keep appends head to the record unless it is its newest entry, reads it back and saves its pin.
+  // Only an append another device's came before (412) is made again.
+  private async keep(t: Transport, head: string): Promise<boolean> {
+    for (let again = true; ;) {
+      const read = JSON.parse(await t.seenHeads('{"pin":null,"floor":0}')) as { available: boolean; head?: { sequence: number; hash: string } | null };
+      if (!read.available) return false;
+      if (read.head?.hash === head) { localStorage.setItem(`kydrive-vault-seen:${this.user}`, JSON.stringify({ log: 0, head: read.head })); return true; }
+      if (!again) return false;
+      const put = JSON.parse(await t.putSeen(JSON.stringify({ log: 0, generation: 1, link: { link: { sequence: (read.head?.sequence ?? 1) + 1, previous: read.head?.hash ?? '', record: head }, sealed: 's' } }))) as { answer: string };
+      again = put.answer === 'precondition_failed';
+    }
   }
 
   // held is the version the verified tree has of a file; generation counts the vault's keys, which all
@@ -555,6 +581,12 @@ export class FakeVault {
     if (this.loseReply) { this.loseReply = false; throw new TypeError('network'); }
   }
 
+  // commitElsewhere is a folder another member's device made.
+  commitElsewhere(vault: string) { this.commit(vault, { op: { vault, file: crypto.randomUUID(), action: 'create', kind: 'folder', parent: '', name: seal('elsewhere') }, intent: 'elsewhere' }); }
+
+  // tab is a second tab of this browser: its own WebAssembly, the same server and storage.
+  tab(): FakeVault { return Object.assign(new FakeVault(), { user: this.user, keyFP: this.keyFP, account: this.account, resigned: this.resigned, kinds: this.kinds, versions: this.versions }); }
+
   // moved: a change signed for another head than the feed has.
   private moved = (vault: string, e: { after?: string }) => e.after !== place((this.feed.get(vault) ?? []).length);
 
@@ -632,6 +664,7 @@ export class FakeVault {
       const page = from < 0 ? [] : chain.slice(from, from + 1); // one record a page, to exercise paging
       return json({ records: page, more: from >= 0 && from + 1 < chain.length });
     }
+    if (this.account && path.startsWith('/api/vault-seen-heads')) return this.account.answer(method, path.slice(21), body.length ? text() as never : null, headers['if-match']);
     if (path === '/api/vault-seen-heads/token') return json({ token_sha256: 'tok', sub: 'sub-1' });
     if (path === '/api/vault-seen-heads') {
       if (method === 'PUT') this.seenHead++;
@@ -648,7 +681,7 @@ export class FakeVault {
       if (!headers['kydrive-vault']) return json({ error: 'KyDrive was updated. Reload the page to go on.' }, 400);
       if (!decodeURIComponent(m[1]).includes(headers['kydrive-vault'])) return json({ error: 'Not found' }, 404);
       const log = decodeURIComponent(m[1]);
-      const signed = () => { const cp = this.checkpoints.get(log)!; return json({ ...cp, issued_ms: cp.issued_ms + this.clock }); };
+      const signed = () => { const cp = this.checkpoints.get(log)!; return json({ ...cp, issued_ms: (this.resigned ? Date.now() : cp.issued_ms) + this.clock }); };
       if (method === 'GET') return this.checkpoints.has(log) ? signed() : json({ error: 'Not found' }, 404);
       const receipts = text() as { link: { sequence: number } }[];
       this.checkpoints.set(log, { head: { log, sequence: receipts[receipts.length - 1].link.sequence, hash: 'h' + receipts[receipts.length - 1].link.sequence }, issued_ms: Date.now(), signature: 'c2ln' });
@@ -775,6 +808,46 @@ export class FakeVault {
     }
     return json({ error: 'unexpected ' + method + ' ' + url }, 500);
   };
+}
+
+// Bucket is a rate limit that refills steadily, as KyIdentity's: take answers 0, or the seconds to wait.
+export class Bucket {
+  private at = Date.now();
+  private left: number;
+  constructor(private readonly perSecond: number, private readonly burst: number) { this.left = burst; }
+  take(): number {
+    this.left = Math.min(this.burst, this.left + (Date.now() - this.at) / 1000 * this.perSecond);
+    this.at = Date.now();
+    if (this.left < 1) return Math.ceil((1 - this.left) / this.perSecond);
+    this.left--;
+    return 0;
+  }
+}
+
+// FakeRecord is KyIdentity's record of one account, behind KyDrive's relay: one log of heads, each
+// device's pin, and a limit on the writes. refuse refuses a request for another reason of the test's.
+export class FakeRecord {
+  entries: string[] = [];
+  counter = 0;
+  refused = { append: 0, pin: 0, read: 0 };
+  refuse: (what: 'append' | 'pin' | 'read') => boolean = () => false;
+  constructor(private readonly limit: Bucket | null = null) {}
+  answer(method: string, path: string, body: { link: { record: string }; counter: number } | null, ifMatch?: string): Response {
+    const head = this.entries.length ? { log_index: 0, log: 'seen-0', sequence: this.entries.length + 1, hash: this.entries.at(-1)! } : null;
+    if (path === '/token') return json({ token_sha256: 'hash', sub: 'sub-1' });
+    if (method === 'GET' && this.refuse('read')) { this.refused.read++; return json({ error: 'rate_limit_exceeded' }, 429); }
+    if (method === 'GET') return json({ log_index: 0, log: 'seen-0', entries: [], more: false, head, record_key: { fingerprint: 'fp', generation: 1, new_log_required: false }, reserve: ['evidence', 'hold'] });
+    const write = path ? 'pin' : 'append', wait = this.limit?.take() ?? 0;
+    if (wait || this.refuse(write)) { this.refused[write]++; return json({ error: 'rate_limit_exceeded' }, 429, wait ? { 'Retry-After': String(wait) } : {}); }
+    if (path) {
+      if (body!.counter <= this.counter) return json({ error: 'precondition_failed' }, 412);
+      this.counter = body!.counter;
+      return json(null, 204);
+    }
+    if (ifMatch !== (head?.hash ?? '0'.repeat(64))) return json({ error: 'precondition_failed' }, 412);
+    this.entries.push(body!.link.record);
+    return json({ receipt: { log: 'seen-0', link: body!.link, signature: 'rs' }, head: { log_index: 0, log: 'seen-0', sequence: this.entries.length + 1, hash: body!.link.record } });
+  }
 }
 
 // FakeLocks is navigator.locks for one origin: an exclusive lock runs its callbacks one at a

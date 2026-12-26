@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"filippo.io/age"
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -394,8 +395,9 @@ func TestVaultBudgetsArePerDeviceAndOrg(t *testing.T) {
 	expect := func(d *signer, n, want int) {
 		t.Helper()
 		for i := range n {
-			if got := serve(srv, d.request("GET", "/api/vault/account", nil)).Code; got != want {
-				t.Fatalf("call %d: %d, want %d", i+1, got, want)
+			got := serve(srv, d.request("GET", "/api/vault/account", nil))
+			if after := got.Header().Get("Retry-After"); got.Code != want || (after == "15") != (want == http.StatusTooManyRequests) {
+				t.Fatalf("call %d: %d, want %d; Retry-After %q", i+1, got.Code, want, after)
 			}
 		}
 	}
@@ -416,14 +418,55 @@ func TestVaultBudgetsArePerDeviceAndOrg(t *testing.T) {
 	flood := httptest.NewRequest("GET", "/api/vault/account", nil)
 	flood.RemoteAddr = fresh.RemoteAddr
 	flood.Header.Set("Authorization", "Bearer "+drive.DevicePrefix+"forged")
-	if got := serve(srv, flood); got.Code != http.StatusTooManyRequests {
-		t.Fatalf("over the address ceiling: %d, want 429", got.Code)
+	if got := serve(srv, flood); got.Code != http.StatusTooManyRequests || got.Header().Get("Retry-After") != "15" {
+		t.Fatalf("over the address ceiling: %d, want 429 with Retry-After", got.Code)
 	}
 }
 
 // On multi-tenant PostgreSQL, vault-device and vault-org budgets are enforced fleet-wide
 // across replicas via leased shared_windows chunks: traffic split across two replicas
 // never exceeds the stated Device or Org limit.
+// A used-up window is refused from memory: whoever goes on asking makes no more writes. It opens again
+// when it ends.
+func TestUsedUpBudgetWritesNothingMore(t *testing.T) {
+	t.Parallel()
+	if !testdb.Postgres() {
+		t.Skip("shared budgets require PostgreSQL")
+	}
+	m := setupMultiServer(t)
+	srv, db := api.NewServer(m.cfg, m.st), testdb.Open(t, m.cfg.Database)
+	const window = 3 * time.Second
+	began := time.Now()
+	written := func() (at string) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT xmin::text FROM shared_windows WHERE key='k'`).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	for i, want := range []bool{true, true, false} {
+		if got := api.AllowLeasedForTest(srv, "k", 2, window); got != want {
+			t.Fatalf("request %d: %v", i+1, got)
+		}
+	}
+	at := written()
+	for range 20 {
+		if api.AllowLeasedForTest(srv, "k", 2, window) {
+			t.Fatal("over the budget")
+		}
+	}
+	if time.Since(began) > window/2 {
+		t.Skip("this machine is too slow to tell")
+	}
+	if got := written(); got != at {
+		t.Fatal("a refused request was written")
+	}
+	time.Sleep(time.Until(began.Add(window + 500*time.Millisecond)))
+	if !api.AllowLeasedForTest(srv, "k", 2, window) {
+		t.Fatal("the next window is closed")
+	}
+}
+
 func TestVaultBudgetsAreFleetWideAcrossReplicas(t *testing.T) {
 	t.Parallel()
 	if !testdb.Postgres() {

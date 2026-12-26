@@ -196,6 +196,11 @@ func PurgeLifecycleForTest(s *Server, ctx context.Context) { s.purgeLifecycle(ct
 // KyPostReplayForTest is s's KyPost replay guard.
 func KyPostReplayForTest(s *Server) syncauth.Replay { return s.kypost.replay }
 
+// AllowLeasedForTest takes one token of a fleet-wide window. Test-only.
+func AllowLeasedForTest(s *Server, key string, limit int, window time.Duration) bool {
+	return s.allowLeased(key, limit, window)
+}
+
 // SetVaultBudgetForTest replaces the vault routes' request budgets and clears any cached leases. Test-only.
 func SetVaultBudgetForTest(s *Server, b VaultBudget) {
 	s.vaultBudget = b

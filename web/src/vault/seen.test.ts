@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { RESET_NOTHING, RESET_OTHER_KEY, RESET_UNREADABLE, SeenRecord } from './seen';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RESET_NOTHING, RESET_OTHER_KEY, RESET_UNREADABLE, Patience, SeenRecord } from './seen';
 import { vaultConfigFrom } from './client';
 import type { Bridge } from './bridge';
 
@@ -53,6 +53,139 @@ const record = (token: string | null = 'tok', seenWitness = true) => new SeenRec
 const RELAY = '/api/vault-seen-heads';
 
 beforeEach(() => { calls = []; sent = []; witness = []; witnessHead = null; hashes = 0; answer = () => json({}); });
+
+describe('a 429 or 503 from KyIdentity', () => {
+  let waits: number[];
+  beforeEach(() => {
+    waits = [];
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    vi.stubGlobal('setTimeout', (done: () => void, ms: number) => { waits.push(ms / 1000); done(); return 0; });
+  });
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+  const busy = (after?: string) => new Response('{"error":"rate_limit_exceeded"}', { status: 429, headers: after ? { 'Retry-After': after } : {} });
+  const empty = () => json(page(0, [], false, null));
+
+  it('waits, signs the read again and goes on', async () => {
+    let refused = 2;
+    serve(() => refused-- > 0 ? busy() : empty());
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true, logs: [] });
+    expect(waits).toEqual([1, 2]);
+    expect(sent.map(s => s.url)).toEqual(Array(3).fill(`${RELAY}?log=0&after=0`));
+    expect(calls.filter(c => c.action === 'seenSign')).toHaveLength(3);
+  });
+
+  it('repeats a refused append once it may, and appends it only once', async () => {
+    let refused = true;
+    const stored: unknown[] = [];
+    serve((_url, init) => {
+      if (init.method === 'GET') return json(page(0, [1, 2], false, 2, true));
+      if (refused) { refused = false; return busy('9'); }
+      stored.push(init.body);
+      return json({ receipt: { log: 'seen-0', link: link(3), signature: 'rs' }, head: headOf(0, 3) });
+    });
+    const r = record();
+    await r.heads(read());
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(3), sealed: 's3' }, generation: 3 })))).toEqual({ answer: 'ok' });
+    expect(stored).toHaveLength(1);
+    expect(waits).toEqual([9]); // longer than its own first wait, so KyIdentity's counts
+  });
+
+  it('gives up after five waits in one check, never longer than asked for by an absurd header', async () => {
+    serve(() => busy('4000'));
+    const r = record();
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(waits).toEqual([15, 15, 15, 15, 15]);
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(waits).toHaveLength(5);
+  });
+
+  it('repeats a refused pin even after a check used up its waits', async () => {
+    serve(() => busy());
+    const r = record();
+    await r.heads(read());
+    let refused = 2;
+    const stored: unknown[] = [];
+    serve((_url, init) => { if (refused-- > 0) return busy('3'); stored.push(init.body); return json({}); });
+    await r.reportPin('0a-0b', 7, { log: 0, head: { log: 'seen-0', sequence: 3, hash: 'h3' } });
+    expect(stored).toHaveLength(1);
+    expect(waits.slice(5)).toEqual([3, 3]);
+  });
+
+  it('keeps waiting as long as answers come between, says when it gave up, and does not wait while nothing is saved', async () => {
+    const gaveUp = vi.fn();
+    let n = 0, saving = true;
+    const r = new SeenRecord(bridge, ORIGIN, request('tok'), null, undefined, new Patience(undefined, () => saving, gaveUp));
+    serve(() => ++n % 2 ? busy() : empty());
+    for (let i = 0; i < 8; i++) await r.heads(read());
+    expect(waits).toEqual(Array(8).fill(1));
+    expect(gaveUp).not.toHaveBeenCalled();
+    serve(() => busy());
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(gaveUp).toHaveBeenCalledTimes(1);
+    saving = false;
+    waits.length = 0;
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(waits).toEqual([]);
+    expect(gaveUp).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a wait with the request it is for', async () => {
+    vi.unstubAllGlobals();
+    const stop = new AbortController(), wait = new Patience().paused(busy(), stop.signal);
+    stop.abort(new Error('no longer needed'));
+    await expect(wait).rejects.toThrow('no longer needed');
+    await expect(new Patience().paused(busy(), stop.signal)).rejects.toThrow('no longer needed');
+  });
+
+  it('waits out a 503 too, also while KyDrive cannot name the token yet', async () => {
+    let refused = 1, early = 1;
+    serve(() => refused-- > 0 ? json({ error: 'temporarily_unavailable' }, 503) : empty());
+    const ask = request('tok');
+    const r = new SeenRecord(bridge, ORIGIN, (method, path, ...rest) =>
+      path.endsWith('/token') && early-- > 0 ? Promise.resolve(json({}, 503)) : ask(method, path, ...rest), relay);
+    expect(JSON.parse(await r.heads(read()))).toMatchObject({ available: true });
+    expect(waits).toEqual([1, 1]);
+  });
+
+  it('never appends twice when a 503 hides an append that was stored', async () => {
+    const stored: number[] = [];
+    serve((_url, init) => {
+      if (init.method === 'GET') return json(page(0, [1, 2], false, 2, true));
+      if (stored.length) return json({ error: 'precondition_failed' }, 412);
+      stored.push(3);
+      return json({}, 503);
+    });
+    const r = record();
+    await r.heads(read());
+    // The device reads the record again on this answer and finds its entry.
+    expect(JSON.parse(await r.put(JSON.stringify({ log: 0, link: { link: link(3), sealed: 's3' }, generation: 3 })))).toEqual({ answer: 'precondition_failed' });
+    expect(stored).toEqual([3]);
+  });
+
+  it('stops repeating a minute after the first such answer, however slow the answers are', async () => {
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    serve(() => { now += 25_000; return busy(); });
+    expect(JSON.parse(await record().heads(read()))).toEqual({ available: false });
+    expect(waits).toEqual([1, 2, 4]); // refusals at 25, 50 and 75 s; the one at 100 s is past the minute
+  });
+
+  it('does not repeat any other refusal', async () => {
+    for (const status of [400, 403, 404, 500, 502]) {
+      serve(() => json({}, status));
+      await record().heads(read());
+    }
+    expect(waits).toEqual([]);
+  });
+
+  it('spreads the waits of many browsers', async () => {
+    vi.mocked(Math.random).mockReturnValue(0.5);
+    let refused = true;
+    serve(() => { if (refused) { refused = false; return busy(); } return empty(); });
+    await record().heads(read());
+    expect(waits).toEqual([1.25]);
+  });
+});
 
 describe('seen-heads record', () => {
   it('is unavailable when KyDrive keeps no KyIdentity token, and relays nothing', async () => {
@@ -366,7 +499,7 @@ describe('seen-heads record', () => {
         (last ? b.link.sequence === last.sequence + 1 && b.link.previous === hash(last) : b.link.sequence === 1 && b.link.previous === '');
       if (!ok) return json({ error: 'precondition_failed' }, 412);
       stored.push({ link: b.link, sealed: b.sealed });
-      if (drop) { drop--; return json({ error: 'temporarily_unavailable' }, 503); }
+      if (drop) { drop--; throw new TypeError('network'); }
       return json({ receipt: { log: 'A', link: b.link, signature: 'rs' }, head: { log_index: 0, log: 'A', sequence: b.link.sequence, hash: hash(b.link) } });
     });
     return state;
@@ -546,7 +679,7 @@ describe('record reset', () => {
     await expect(record().resetOp(0)).rejects.toThrow(RESET_OTHER_KEY);
     serve(() => json(served('', 1)));
     await expect(record().resetOp(0)).rejects.toThrow(RESET_NOTHING);
-    serve(() => json({}, 503));
+    serve(() => json({}, 500));
     await expect(record().resetOp(0)).rejects.toThrow(RESET_UNREADABLE);
     await expect(record(null).resetOp(0)).rejects.toThrow(RESET_UNREADABLE);
     calls = [];

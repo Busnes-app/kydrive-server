@@ -329,7 +329,8 @@ func (s *Server) allowAttempt(key string, limit int, window time.Duration) bool 
 	return s.allowLocal(key, limit, window)
 }
 
-// budgetLease is a chunk of fleet-wide tokens leased from shared_windows via TakeBatch.
+// budgetLease is a chunk of fleet-wide tokens leased from shared_windows via TakeBatch; with none
+// remaining it says that the window is used up until it expires.
 type budgetLease struct {
 	remaining int
 	expires   time.Time
@@ -351,17 +352,22 @@ func (s *Server) allowLocal(key string, limit int, window time.Duration) bool {
 
 // allowLeased enforces a fleet-wide ceiling across replicas (strictly <= limit total in
 // shared_windows) while amortizing database writes by leasing small token chunks in memory.
-// Chunk size is max(1, min(limit/20, 500)): small limits count 1-for-1, a 1200/min device
-// ceiling leases 60 tokens (at most 20 DB writes/min/device), and a 60000/min org ceiling
+// Chunk size is max(1, min(limit/20, 500)): small limits count 1-for-1, a 4800/min device
+// ceiling leases 240 tokens (at most 20 DB writes/min/device), and a 60000/min org ceiling
 // leases 500 tokens (at most 120 DB writes/min/org = 2 QPS). Outside multi-tenant PostgreSQL
-// (s.shared == nil) it falls back directly to allowLocal.
+// (s.shared == nil) it falls back directly to allowLocal. A used-up window is remembered until it
+// ends, since nobody gives tokens back: whoever goes on asking then writes nothing.
 func (s *Server) allowLeased(key string, limit int, window time.Duration) bool {
 	if s.shared == nil {
 		return s.allowLocal(key, limit, window)
 	}
 	now := s.now()
 	s.attemptsMu.Lock()
-	if l, ok := s.leases[key]; ok && l.remaining > 0 && now.Before(l.expires) {
+	if l, ok := s.leases[key]; ok && now.Before(l.expires) {
+		if l.remaining <= 0 {
+			s.attemptsMu.Unlock()
+			return false
+		}
 		l.remaining--
 		if l.remaining == 0 {
 			delete(s.leases, key)
@@ -381,10 +387,10 @@ func (s *Server) allowLeased(key string, limit int, window time.Duration) bool {
 		granted, ttl, err = s.shared.TakeBatch(ctx, key, batch, limit, window)
 		return err
 	})
-	if !ok || granted <= 0 {
+	if !ok {
 		return false
 	}
-	if rem := granted - 1; rem > 0 && ttl > 0 {
+	if rem := granted - 1; rem != 0 && ttl > 0 {
 		// Base expiry on callStart (before the DB RTT) so leased tokens never outlive
 		// the authoritative PostgreSQL window.
 		exp := callStart.Add(ttl)
@@ -396,13 +402,13 @@ func (s *Server) allowLeased(key string, limit int, window time.Duration) bool {
 			if cur.expires.Before(exp) {
 				exp = cur.expires
 			}
-			s.leases[key] = budgetLease{remaining: cur.remaining + rem, expires: exp}
+			s.leases[key] = budgetLease{remaining: cur.remaining + max(rem, 0), expires: exp}
 		} else {
-			s.leases[key] = budgetLease{remaining: rem, expires: exp}
+			s.leases[key] = budgetLease{remaining: max(rem, 0), expires: exp}
 		}
 		s.attemptsMu.Unlock()
 	}
-	return true
+	return granted > 0
 }
 
 func (s *Server) makeLeaseRoom(now time.Time) {
