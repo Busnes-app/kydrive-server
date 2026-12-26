@@ -147,6 +147,18 @@ describe('a 429 or 503 from KyIdentity', () => {
     expect(waits).toEqual([1, 1]);
   });
 
+  it('asks for the token once after it changed, and waits no longer for that', async () => {
+    let first = true, named = 0;
+    serve(() => { if (first) { first = false; return json({ error: 'invalid_token' }, 401); } return busy(); });
+    const ask = request('tok'), gaveUp = vi.fn();
+    const r = new SeenRecord(bridge, ORIGIN, (method, path, ...rest) => { if (path.endsWith('/token')) named++; return ask(method, path, ...rest); }, relay, undefined,
+      new Patience(undefined, undefined, gaveUp));
+    expect(JSON.parse(await r.heads(read()))).toEqual({ available: false });
+    expect(named).toBe(2); // at the start, and after the 401
+    expect(waits).toEqual([1, 2, 4, 8, 15]);
+    expect(gaveUp).toHaveBeenCalledTimes(1);
+  });
+
   it('never appends twice when a 503 hides an append that was stored', async () => {
     const stored: number[] = [];
     serve((_url, init) => {

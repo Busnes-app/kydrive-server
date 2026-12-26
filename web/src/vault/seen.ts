@@ -68,6 +68,9 @@ export class Patience {
   private until = 0;
   constructor(private readonly refused = [429, 503], private readonly active: () => boolean = () => true, private readonly gaveUp: () => void = () => {}) {}
 
+  // apart is a Patience like this one with its own waits.
+  apart(): Patience { return new Patience(this.refused, this.active, this.gaveUp); }
+
   // paused waits when r is a refusal the request should be repeated after; false otherwise, and when
   // that was done enough. stop ends the wait as it ends a request.
   async paused(r: Response, stop?: AbortSignal): Promise<boolean> {
@@ -114,9 +117,12 @@ export class SeenRecord {
   // 'account' when it names none), or '' when no append was refused for space.
   full = '';
 
+  // naming is identify's: KyDrive's answer about the token says nothing about KyIdentity's record.
+  private readonly naming: Patience;
+
   // witness is null without a seen-heads witness: the record is then read live on every open.
   constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null,
-    private readonly token: SeenToken = { tokenSHA256: '', sub: '' }, private patience = new Patience()) {}
+    private readonly token: SeenToken = { tokenSHA256: '', sub: '' }, private patience = new Patience()) { this.naming = patience.apart(); }
 
   private get tokenSHA256() { return this.token.tokenSHA256; }
   private set tokenSHA256(v: string) { this.token.tokenSHA256 = v; }
@@ -129,7 +135,7 @@ export class SeenRecord {
   private async identify(): Promise<boolean> {
     if (this.signInAgain) return false;
     let r: Response | null;
-    do r = await this.request('GET', `${RELAY}/token`).catch(() => null); while (r && await this.patience.paused(r));
+    do r = await this.request('GET', `${RELAY}/token`).catch(() => null); while (r && await this.naming.paused(r));
     if (r) await this.ended(r);
     if (r?.status === 400) await response(r); // KyDrive's own word to a page older than itself: the page says it
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
@@ -140,22 +146,25 @@ export class SeenRecord {
   }
 
   // send signs path (KyIdentity's URI) and relays it. A 401 means the relay's token changed (a
-  // refresh) since this page hashed it, so it hashes the token again and retries once.
+  // refresh) since this page hashed it, so it hashes the token again and retries once. A repeat after
+  // a refusal keeps the token it has.
   private async send(method: string, path: string, body?: unknown, ifMatch?: string, extra: Record<string, string> = {}): Promise<Response | null> {
     if (this.signInAgain) return null;
     const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if ((!this.tokenSHA256 || attempt) && !await this.identify()) return null;
+    for (let stale = false, renewed = false; ;) {
+      if ((!this.tokenSHA256 || stale) && !await this.identify()) return null;
+      stale = false;
       const headers = this.b.call<Record<string, string>>('seenSign', { Origin: this.origin, Method: method, Path: path, IfMatch: ifMatch ?? '',
         TokenSHA256: this.tokenSHA256, Body: toBase64(bytes ?? new Uint8Array()) });
       let r: Response;
       try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...extra, ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
       if (await this.ended(r)) return null;
-      if (await this.patience.paused(r)) { attempt--; continue; }
+      if (await this.patience.paused(r)) continue;
       if (r.status === 400) await this.identify(); // KyIdentity's, unless KyDrive refuses this page itself
       if (r.status !== 401) return r;
+      if (renewed) return null;
+      stale = renewed = true;
     }
-    return null;
   }
 
   // ended notes KyDrive's sign_in_again answer (internal/api seenUnavailable): true when r is one.
