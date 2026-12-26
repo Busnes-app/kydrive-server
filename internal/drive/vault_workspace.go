@@ -6,7 +6,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 
+	"github.com/Busnes-app/kydrive-server/internal/objects"
+	"github.com/Busnes-app/kydrive-server/internal/qmark"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 )
 
@@ -78,14 +81,18 @@ func boundMembership(ctx context.Context, q queryer, org string, record vault.Re
 
 // BindVaultWorkspace binds vault id to workspace for good. The caller manages both, both are
 // in the caller's org, the workspace has no vault and no file or folder in any state, and the vault has
-// no version, upload or editor binding. The vault's quota moves to the workspace.
-func (s *Store) BindVaultWorkspace(ctx context.Context, user, id, workspace string) error {
-	return s.transaction(ctx, func(tx *sql.Tx) error {
+// no version, upload or editor binding. The vault's quota moves to the workspace. Its open upload
+// sessions end with it and lose what staging holds of them, which the server could read.
+func (s *Store) BindVaultWorkspace(ctx context.Context, staging objects.Tree, user, id, workspace string) error {
+	var org string
+	var ended []string
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		org, ended = "", nil
 		record, _, err := vaultAccess(ctx, tx, user, id, roleRank[vault.Manager])
 		if err != nil {
 			return err
 		}
-		org := record.Org
+		org = record.Org
 		if kind, err := vaultKind(ctx, tx, org, id); err != nil || kind != vault.Workspace {
 			return cmp.Or(err, vault.ErrConflict)
 		}
@@ -120,8 +127,43 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, user, id, workspace stri
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET workspace=? WHERE org_id=? AND id=?`, workspace, org, id); err != nil {
 			return err
 		}
+		if ended, err = column(ctx, tx, `SELECT id FROM drive_upload_sessions WHERE workspace=?`, workspace); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_segments WHERE session IN (SELECT id FROM drive_upload_sessions WHERE workspace=?)`, workspace); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_upload_sessions WHERE workspace=?`, workspace); err != nil {
+			return err
+		}
+		for _, session := range ended {
+			if err := event(WithOrg(ctx, org), tx, user, "upload.cancelled", session); err != nil {
+				return err
+			}
+		}
 		return event(WithOrg(ctx, org), tx, user, "vault.bind_workspace", id+" workspace="+workspace)
 	})
+	if err != nil {
+		return err
+	}
+	// The workspace is encrypted: a failed removal is ExpireUploads' to repeat, an hour later.
+	cleanup, cancel := completionCleanup(ctx)
+	defer cancel()
+	for _, session := range ended {
+		if err := objects.ScopeTree(staging, org).RemoveAll(cleanup, session); err != nil {
+			log.Printf("upload %s: ended by encryption, cleanup failed: %s", session, qmark.LogText(err))
+		}
+	}
+	return nil
+}
+
+// encryptedNow is err, or ErrEncrypted if the workspace became encrypted meanwhile, which took the
+// upload that err stopped.
+func (s *Store) encryptedNow(ctx context.Context, workspace string, err error) error {
+	if errors.Is(plaintextOK(ctx, s.db, workspace), ErrEncrypted) {
+		return ErrEncrypted
+	}
+	return err
 }
 
 // WorkspaceMember is an account entitled to a workspace, with its workspace role.
