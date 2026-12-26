@@ -294,6 +294,23 @@ everybody else with 409, as only a manager's device can confirm or restart it.
   the vault, and the removal applies once the true log is installed. An empty replay clears
   the mark only when the staged tip is the witness's head. The normal commit's target-key
   checks do not apply.
+- A replay brings back records, not public keys. A living member's own device enrolls theirs again.
+  For somebody whose account is gone, `POST /api/vaults/{id}/keys` takes
+  `{"keys":[{"user","key","chain"}]}` (at most 64, one for each person) from any member once the
+  history is back: `chain` holds the person's public recovery records up to `key`, and the vault's
+  records have to name one of its keys. Without a chain, `key` has to be the newest one they name.
+  The server stores what it lacks, without a recovery copy, and passes over everything else: keys of
+  people with an account, keys the records don't name, chains that aren't signed or don't join what
+  it has, and a later record on its own that joins nothing. The web app sends them after a replay,
+  and whenever it had to use a key it kept itself. For that it keeps everybody's records from the
+  first one on, unless there are more than 256.
+- Some limits. A key given without its chain is the newest that one vault names; if another vault
+  names a newer one, that one fits only together with a chain that holds both. Records that a
+  manager confirmed past the head of a witness that lost heads too name nobody here
+  (`drive_vault_records.replayed` = 2): that manager could have made them. A key that such a record
+  brought first counts for nobody in later records either. That mark is missing (1 instead of 2) on
+  records taken back so before the release that has this route, and on those that a second restore
+  lost together with their mark, if the witness knows them by then.
 - A checkpoint stamped with a witness restore newer than any the vault's own state recorded
   (`restored_ms`; KyDrive keeps the newest stamp each vault saw while not restored) means the
   witness may have lost heads together with KyDrive: its head cannot say which is newest. Then

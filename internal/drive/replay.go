@@ -23,7 +23,9 @@ const vaultWitnessRestoredSchema = `ALTER TABLE drive_vaults ADD COLUMN witness_
 
 // vaultReplayedSchema is drive schema 60: 1 for a record that a restore lost and a device gave
 // back. A manager's browser compares the members with the workspace's permissions, which are still
-// those of the backup: it must not undo such a change by itself (VaultWorkspaceMembers).
+// those of the backup: it must not undo such a change by itself (VaultWorkspaceMembers). 2 is such a
+// record past the head of a witness that lost heads too: that it was ever stored here is only the word
+// of the manager who confirmed it.
 const vaultReplayedSchema = `ALTER TABLE drive_vault_records ADD COLUMN replayed BIGINT NOT NULL DEFAULT 0;`
 
 // vaultWritable refuses a write to a restored vault.
@@ -286,6 +288,11 @@ func (s *Store) ReplayVault(ctx context.Context, user, id string, in vault.Repla
 				return err
 			}
 			head = end
+			if lost {
+				if _, err := tx.ExecContext(ctx, `UPDATE drive_vault_records SET replayed=2 WHERE org_id=? AND vault_id=? AND sequence>? AND replayed=1`, org, id, max(current.Sequence, cp.Head.Sequence)); err != nil {
+					return err
+				}
+			}
 			if kind == vault.People {
 				if err := forgetRemoved(ctx, tx, org, id, current.Sequence); err != nil {
 					return err

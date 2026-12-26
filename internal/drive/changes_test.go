@@ -396,6 +396,7 @@ var noChange = map[string]string{
 	"CheckVaultAccess":           "read",
 	"CommitVaultRecord":          "the separate vault membership log",
 	"ReplayVault":                "the separate vault membership log",
+	"GiveVaultKeys":              "public vault keys only",
 	"EnrollVaultKey":             "vault identity",
 	"VaultRecords":               "read",
 	"WriteVaultVersion":          "separate vault version catalogue",

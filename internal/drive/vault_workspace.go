@@ -183,7 +183,7 @@ func (s *Store) VaultWorkspaceMembers(ctx context.Context, user, id string) (wor
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		given, err := tx.QueryContext(ctx, `SELECT sequence FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence<=? AND replayed=1 ORDER BY sequence`, record.Org, id, record.Sequence)
+		given, err := tx.QueryContext(ctx, `SELECT sequence FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence<=? AND replayed>0 ORDER BY sequence`, record.Org, id, record.Sequence)
 		if err != nil {
 			return err
 		}
