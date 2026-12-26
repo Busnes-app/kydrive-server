@@ -609,7 +609,8 @@ export class FakeVault {
   // commitElsewhere is a folder another member's device made.
   commitElsewhere(vault: string) { this.commit(vault, { op: { vault, file: crypto.randomUUID(), action: 'create', kind: 'folder', parent: '', name: seal('elsewhere') }, intent: 'elsewhere' }); }
 
-  // tab is a second tab of this browser: its own WebAssembly, the same server and storage.
+  // tab is another page with its own WebAssembly, on the same server: a second tab of this browser,
+  // or another browser if it has its own localStorage.
   tab(): FakeVault { return Object.assign(new FakeVault(), { user: this.user, keyFP: this.keyFP, account: this.account, resigned: this.resigned, kinds: this.kinds, versions: this.versions }); }
 
   // moved: a change signed for another head than the feed has.
@@ -621,9 +622,6 @@ export class FakeVault {
     if (date !== null) r.headers.set('Date', date);
     return r;
   };
-  // tab is another page with its own WebAssembly, on the same server: a second tab of this browser,
-  // or another browser if it has its own localStorage.
-  tab(): FakeVault { return Object.assign(new FakeVault(), { user: this.user, keyFP: this.keyFP, kinds: this.kinds, versions: this.versions }); }
   private answer = async (input: RequestInfo | URL, init: RequestInit): Promise<Response> => {
     const url = String(input), method = init.method ?? 'GET', headers = Object.fromEntries(new Headers(init.headers).entries());
     const raw = init.body;
