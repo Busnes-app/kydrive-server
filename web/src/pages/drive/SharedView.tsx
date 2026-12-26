@@ -28,8 +28,9 @@ async function children(id: string): Promise<{ folders: Folder[]; files: DriveFi
 // into shared folders. The path starts at the shared item: nothing above it is visible. Inside a
 // folder shared as editor or manager it offers what that role allows there: upload, new folder,
 // new document, rename and move to trash. Resharing stays off for share holders. Hosted refuses
-// plaintext bytes, so there it offers no upload, download, editor or new document. An item of a
-// workspace that this browser knows as encrypted for user opens nothing and offers nothing (OtherVault).
+// plaintext bytes and names, so there it offers no upload, download, editor, new item or rename. An
+// item of a workspace that this browser knows as encrypted for user opens nothing and offers nothing
+// (OtherVault).
 export function SharedView({ openInNewTab, user = '', hosted = false }: { openInNewTab: boolean; user?: string; hosted?: boolean }) {
   const target = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [items, setItems] = useState<SharedItem[]>([]);
@@ -88,8 +89,7 @@ export function SharedView({ openInNewTab, user = '', hosted = false }: { openIn
     if (await confirm({ title: `Move ${name} to trash?`, body: 'It goes to the trash of the drive it was shared from, which you cannot open here. Ask whoever shared it with you to restore it.', confirm: 'Move to trash', danger: true })) void run(trash);
   };
   const editing = (name: string, rename: () => void, trash: () => Promise<unknown>): MenuEntry[] => canEdit ? ['separator',
-    { label: 'Rename', icon: <PenLine size={16} />, onSelect: rename },
-    'separator',
+    ...(hosted ? [] : [{ label: 'Rename', icon: <PenLine size={16} />, onSelect: rename }, 'separator' as const]),
     { label: 'Move to trash', icon: <Trash2 size={16} />, danger: true, onSelect: () => void trashing(name, trash) }] : [];
   const actions = (f: { id: string; name: string }, inside?: DriveFile): MenuEntry[] => [
     ...(hosted ? [] : [...(hasEditor(f.name) ? [{ label: 'Open editor', icon: <ExternalLink size={16} />, href: editorURL(f), newTab: openInNewTab }] : []),
@@ -118,16 +118,16 @@ export function SharedView({ openInNewTab, user = '', hosted = false }: { openIn
   const rows = at ? shown.folders.length + shown.files.length : items.length;
   const newMenu: MenuEntry[] = [
     { label: 'New folder', icon: <FolderPlus size={16} />, onSelect: () => setCreating({ kind: 'folder', name: '' }) },
-    ...(hosted ? [] : ['separator' as const]),
-    ...(hosted ? [] : documentKinds.map(([kind, label]) => { const Icon = iconFor(`x.${extensions[kind]}`); return { label, icon: <Icon size={16} />, onSelect: () => setCreating({ kind, name: `Untitled ${kind}` }) }; })),
+    'separator',
+    ...documentKinds.map(([kind, label]) => { const Icon = iconFor(`x.${extensions[kind]}`); return { label, icon: <Icon size={16} />, onSelect: () => setCreating({ kind, name: `Untitled ${kind}` }) }; }),
   ];
 
   return <section className="page drive-page">
     <header className="page-header"><div><h1>Shared with me</h1><p className="page-desc">Files and folders people shared with you beyond your own workspace access</p></div>
-      {ready && canEdit && <div className="page-actions">
-        {!hosted && <button className="btn-secondary" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button>}
+      {ready && canEdit && !hosted && <div className="page-actions">
+        <button className="btn-secondary" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button>
         <Menu label="New" trigger="primary" items={newMenu} />
-        {!hosted && <input ref={uploadInput} type="file" multiple hidden aria-label="Choose files to upload" onChange={e => { const chosen = Array.from(e.target.files ?? []); e.target.value = ''; upload(chosen); }} />}
+        <input ref={uploadInput} type="file" multiple hidden aria-label="Choose files to upload" onChange={e => { const chosen = Array.from(e.target.files ?? []); e.target.value = ''; upload(chosen); }} />
       </div>}
     </header>
     {error && !creating && <div style={{ marginBottom: '1rem' }}><Alert>{error}</Alert></div>}
@@ -145,7 +145,7 @@ export function SharedView({ openInNewTab, user = '', hosted = false }: { openIn
           {shown.files.map(f => fileRow(f, bytes(f.size), f))}
         </> : items.map(itemRow)}
       </tbody></table></div>}
-      {rows === 0 && !error && (!at || ready) && <div className="drive-empty"><Users size={32} aria-hidden="true" />{at ? <><h3>This folder is empty</h3><p>{canEdit ? hosted ? 'Create a folder from New.' : 'Upload files or create a document from New.' : 'Nothing has been added to it yet.'}</p></> : <><h3>Nothing shared with you yet</h3><p>When someone shares a file or folder with you, it appears here.</p></>}</div>}
+      {rows === 0 && !error && (!at || ready) && <div className="drive-empty"><Users size={32} aria-hidden="true" />{at ? <><h3>This folder is empty</h3><p>{canEdit && !hosted ? 'Upload files or create a document from New.' : 'Nothing has been added to it yet.'}</p></> : <><h3>Nothing shared with you yet</h3><p>When someone shares a file or folder with you, it appears here.</p></>}</div>}
     </div>
     {creating && at && <Dialog title={creating.kind === 'folder' ? 'New folder' : documentKinds.find(([k]) => k === creating.kind)?.[1] ?? 'New document'} description={`Create in ${at.name}`} onClose={() => setCreating(null)} onSubmit={create}
       footer={<><button type="button" className="btn-secondary" onClick={() => setCreating(null)}>Cancel</button><button disabled={busy || !creating.name.trim()}>{creating.kind === 'folder' ? 'Create' : 'Create & open'}</button></>}>
