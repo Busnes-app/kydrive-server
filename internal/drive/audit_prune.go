@@ -27,6 +27,7 @@ func (s *Store) PruneAudit(ctx context.Context, before time.Time) (total int64, 
 		for {
 			var n int64
 			err := s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
+				n = 0
 				res, err := tx.ExecContext(ctx, `DELETE FROM `+p.table+` WHERE id IN (SELECT id FROM `+p.table+` WHERE `+p.old+` LIMIT `+strconv.Itoa(leftBatch)+`)`, p.cutoff)
 				if err != nil {
 					return err
