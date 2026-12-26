@@ -292,11 +292,14 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		*b = browser{generation: b.generation + 1}
 		return nil, nil
 	case "recoveryCreate":
-		var in struct{ Sealed []byte }
+		var in struct {
+			Sealed []byte
+			Rotate bool
+		}
 		if len(input) != 0 && json.Unmarshal(input, &in) != nil {
 			return nil, errors.New("Invalid pending recovery")
 		}
-		return b.recoveryCreate(in.Sealed)
+		return b.recoveryCreate(in.Sealed, in.Rotate)
 	case "recoveryRestore":
 		var in struct {
 			Recovery, Passphrase string
@@ -681,30 +684,42 @@ func (b *browser) requestHeaders(origin, method, requestURI string, body []byte,
 
 // recoveryCreate makes a recovery key and its registration, sealed to the account's own key
 // so a caller can keep it until the server acknowledges it. Given that sealed copy instead, it
-// returns the same key and registration again: a lost reply must not orphan a committed key.
-func (b *browser) recoveryCreate(pending []byte) (any, error) {
+// returns the same key and registration again: a lost reply must not orphan a committed key. With
+// rotate it makes a new recovery key and the record that puts it in place of that one.
+func (b *browser) recoveryCreate(pending []byte, rotate bool) (any, error) {
 	type created struct {
 		Recovery string                     `json:"recovery"`
 		Upload   vaultclient.RecoveryUpload `json:"upload"`
 		Sealed   []byte                     `json:"sealed"`
 	}
 	var out created
+	if rotate && len(pending) == 0 {
+		return nil, errors.New("Invalid pending recovery")
+	}
+	var old *vaultclient.RecoveryKey
 	if len(pending) != 0 {
 		opened, err := b.identity.Open(pending, 64<<10)
 		if err != nil || json.Unmarshal(opened, &out) != nil || out.Upload.Record.User != b.account.User || out.Upload.Record.Org != b.account.Org {
 			return nil, errors.New("Invalid pending recovery")
 		}
-		if _, err := vaultclient.ParseRecoveryKey(out.Recovery); err != nil {
+		if old, err = vaultclient.ParseRecoveryKey(out.Recovery); err != nil {
 			return nil, errors.New("Invalid pending recovery")
 		}
-		out.Sealed = pending
-		return out, nil
+		if !rotate {
+			out.Sealed = pending
+			return out, nil
+		}
 	}
 	key, err := vaultclient.GenerateRecoveryKey()
 	if err != nil {
 		return nil, err
 	}
-	if out.Upload, err = vaultclient.RegisterRecovery(b.account.Org, b.account.User, b.identity, key); err != nil {
+	if rotate {
+		out.Upload, err = vaultclient.RotateRecovery(out.Upload.Record, b.identity, old, key)
+	} else {
+		out.Upload, err = vaultclient.RegisterRecovery(b.account.Org, b.account.User, b.identity, key)
+	}
+	if err != nil {
 		return nil, err
 	}
 	out.Recovery = key.String()
