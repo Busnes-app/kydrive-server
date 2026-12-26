@@ -450,6 +450,12 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_at BIGINT NOT NUL
 		Name:     "purge_address_limiter_keys",
 		Postgres: `DELETE FROM shared_windows WHERE split_part(key, ':', 1) IN ('login', 'login-user', 'password-change', 'keyring-start', 'kypost-signed', 'ticket-upload', 'device-token', 'guest', 'guest-upload', 'public-link', 'vault-relay', 'vault-gateway', 'sso-route', 'tls-pin') AND key NOT LIKE '%:office';`,
 	},
+	{
+		// A directory's username can be a mail address, up to 254 characters. SQLite has no limit.
+		Version:  24,
+		Name:     "longer_usernames",
+		Postgres: `ALTER TABLE users ALTER COLUMN username TYPE VARCHAR(254);`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of
