@@ -2641,9 +2641,10 @@ describe('vault client', () => {
     await s.restore(RECOVERY, PASSPHRASE);
     expect(s.isUnlocked() && s.hasKey()).toBe(true);
     expect(await new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE)).toBeNull();
-    const other = new VaultSession('u1', config, fake.bridge);
-    localStorage.clear();
+    localStorage.clear(); fake.newPage();
     fake.keys.set('u1', { recipient: 'age1pqsomeoneelse', signing: 'c2lnbmluZw==' });
+    const other = new VaultSession('u1', config, fake.bridge);
+    await other.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
     await expect(other.restore(RECOVERY, PASSPHRASE)).rejects.toThrow('does not match');
     expect(other.hasKey()).toBe(false);
   });
@@ -2765,7 +2766,10 @@ describe('EncryptedDrive', () => {
     await expect(s.createKey(PASSPHRASE)).rejects.toThrow('full');
     expect(localStorage.getItem('kydrive-vault-key:u1')).toBeNull();
     full.mockRestore();
-    expect(await s.createKey(PASSPHRASE)).toBe(RECOVERY);
+    fake.newPage(); // the WebAssembly makes one key for a link
+    const reloaded = new VaultSession('u1', config, fake.bridge);
+    await reloaded.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    expect(await reloaded.createKey(PASSPHRASE)).toBe(RECOVERY);
   });
 
   it('saves no key without the mark that it must reach the server, when storage is full', async () => {
@@ -3229,7 +3233,7 @@ describe('EncryptedDrive', () => {
 
   it('tells a new account that its first workspace is ready, opens it with Start, and refuses another in its place', async () => {
     const { vault: other } = await readyVault();
-    localStorage.clear(); fake.keys.clear(); resetVaultSession();
+    localStorage.clear(); fake.keys.clear(); resetVaultSession(); fake.newPage();
     fake.reduceUnfloored = true;
     const create = vi.spyOn(VaultSession.prototype, 'createWorkspaceVault'), onBound = vi.fn();
     const page = (vault?: string) => <EncryptedDrive workspace={ws({ id: 'w2', vault })} user="u1" config={config} onBound={onBound} onPlaintext={() => {}} />;

@@ -16,7 +16,17 @@ const open = (sealed: string) => dec.decode(xor(fromBase64(sealed).reverse()));
 export const sealedFor = (passphrase: string) => toBase64(enc.encode('sealed-under:' + passphrase));
 // keptFor is the same key sealed again for a new link (keepKey).
 export const keptFor = (passphrase: string) => toBase64(enc.encode('kept-under:' + passphrase));
-const opens = (sealed: unknown, passphrase: unknown) => sealed === sealedFor(String(passphrase)) || sealed === keptFor(String(passphrase));
+const opens = (sealed: unknown, passphrase: unknown) => sealed === sealedFor(String(passphrase)) || sealed === keptFor(String(passphrase)) || made.get(String(sealed))?.passphrase === passphrase;
+type PublicKey = { recipient: string; signing: string };
+const KEY: PublicKey = { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
+// made are the sealed keys other than KEY, which every key is unless a test names another (nextKey).
+const made = new Map<string, { passphrase: string; key: PublicKey }>();
+const sealedKey = (key: PublicKey, passphrase: string, plain: string) => {
+  if (JSON.stringify(key) === JSON.stringify(KEY)) return plain;
+  const sealed = toBase64(enc.encode(`sealed-${key.recipient}-${crypto.randomUUID()}`));
+  made.set(sealed, { passphrase, key });
+  return sealed;
+};
 // LIMITS are pkg/vaultclient Limits at the owner's option C caps.
 export const LIMITS = { max_vaults: 256, max_vault_evidence: 4096, max_evidence: 5632, max_cancelled: 4096, slot_buckets: [16, 64, 256], evidence_buckets: [64, 256, 1024, 4096, 5632] };
 const json = (v: unknown, status = 200, headers: Record<string, string> = {}) => new Response(v === null ? null : JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json', ...headers } });
@@ -50,7 +60,10 @@ export class FakeVault {
   bound = new Map<string, string>();
   bindStatus = 204;
   requests: { method: string; url: string; headers: Record<string, string>; body: Uint8Array }[] = [];
-  locked = false;
+  // locked: the WebAssembly holds no link and no key, as after a reload or a sign-out.
+  private isLocked = false;
+  get locked() { return this.isLocked; }
+  set locked(on: boolean) { this.isLocked = on; if (on) this.identity = false; }
   recoveries = 0;
   recoveryPosts: string[] = [];
   recoveryBody: { keyring_envelope?: string } | null = null;
@@ -63,7 +76,10 @@ export class FakeVault {
   // restoreAs makes recoveryRestore yield a key of that account (a recovery copy of someone else).
   restoreAs: string | null = null;
   private foreign = new Map<string, string>();
-  private identity = false; // a kept key is open (keepKey)
+  private identity = false; // it holds a key, so it takes no other before it is locked and linked again
+  // nextKey is the key that createKey makes; publicKey is the open one.
+  nextKey = KEY;
+  private publicKey = KEY;
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
   recoveryChains = new Map<string, { sequence: number; key: { recipient: string; signing: string } }[]>();
   histories: { action: string; recovery: unknown; keys?: unknown; pin?: unknown }[] = [];
@@ -219,7 +235,7 @@ export class FakeVault {
   clock = 0;
   date: string | null | undefined = undefined;
   private witnessed = 0;
-  // newPage is a reload: the WebAssembly forgets the link, the open vault and what it accepted.
+  // newPage is a reload: the WebAssembly forgets the link, the key, the open vault and what it accepted.
   newPage() { this.locked = true; this.active = undefined; this.kept = null; this.witnessed = 0; }
   // dated is vaultclient's rule for a genuine checkpoint's date (Session.verifyCheckpoint): up to 2
   // minutes ahead of this browser's clock and less than 5 minutes old, else the clock is wrong. One
@@ -410,24 +426,28 @@ export class FakeVault {
 
   private call(action: string, input: Record<string, unknown>): unknown {
     switch (action) {
-      case 'lock': this.locked = true; this.identity = false; this.active = undefined; this.kept = null; this.handles.clear(); return null;
+      case 'lock': this.locked = true; this.active = undefined; this.kept = null; this.handles.clear(); return null;
       case 'sign': if (this.locked) throw new Error('Link this browser first'); return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
       case 'seenSign': return {};
       case 'seenOp': return { signature: 'op', record_key: 'rk' };
       case 'device': return 'REVWSUNFLVBVQg==';
       case 'link': this.locked = false; return (input as { user_id: string }).user_id;
-      case 'createKey': return sealedFor(input as unknown as string);
+      // As the adapter: only while it holds no key.
+      case 'createKey':
+        if (this.locked || this.identity) throw new Error('Link your browser and choose a passphrase of at least 12 characters');
+        this.identity = true; this.publicKey = this.nextKey;
+        return sealedKey(this.publicKey, input as unknown as string, sealedFor(input as unknown as string));
       // As the adapter: a sealed key opens only under the passphrase it was sealed with.
-      case 'unlock': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); this.locked = false; return this.foreign.get(String(input.Sealed)) ?? this.user;
+      case 'unlock': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); this.locked = false; this.identity = true; this.publicKey = made.get(String(input.Sealed))?.key ?? KEY; return this.foreign.get(String(input.Sealed)) ?? this.user;
       // As the adapter: only between a new link and its key.
-      case 'keepKey': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); this.identity = true; return keptFor(String(input.Passphrase));
+      case 'keepKey': if (!opens(input.Sealed, input.Passphrase)) throw new Error('Could not unlock the browser vault key'); this.identity = true; this.publicKey = made.get(String(input.Sealed))?.key ?? KEY; return sealedKey(this.publicKey, String(input.Passphrase), keptFor(String(input.Passphrase)));
       // As the adapter: the open history's records past the server's head, which it must extend.
       case 'replay': {
         const head = input as unknown as { log: string; sequence: number; hash: string };
         if (head.hash !== 'h' + head.sequence) throw new Error('The server\'s vault head is not in the verified history');
         return [{ records: this.opened.slice(head.sequence), keys: [], checkpoint: {} }];
       }
-      case 'publicKey': return { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' };
+      case 'publicKey': return this.publicKey;
       case 'identity': return { user: this.user, fingerprint: this.keyFP };
       // The real number is ky-primitives' (cmd/vault-browser tests run its vectors); here, both inputs in order.
       case 'safetyNumber': return `sn:${[String(input.A), String(input.B)].sort().join(':')}`;
@@ -440,7 +460,9 @@ export class FakeVault {
       case 'recoveryRestore': {
         if (this.identity) throw new Error('Link this browser before restoring its vault key');
         if (this.badRecoveryCopy) throw new Error('Could not open the recovery copy');
-        const sealed = sealedFor(String(input.Passphrase));
+        const key = (input.Upload as { record?: { key?: PublicKey } }).record?.key ?? KEY;
+        const sealed = sealedKey(key, String(input.Passphrase), sealedFor(String(input.Passphrase)));
+        this.identity = true;
         if (this.restoreAs) this.foreign.set(sealed, this.restoreAs);
         return sealed;
       }
@@ -565,6 +587,9 @@ export class FakeVault {
     if (date !== null) r.headers.set('Date', date);
     return r;
   };
+  // tab is another page with its own WebAssembly, on the same server: a second tab of this browser,
+  // or another browser if it has its own localStorage.
+  tab(): FakeVault { return Object.assign(new FakeVault(), { user: this.user, keyFP: this.keyFP, kinds: this.kinds, versions: this.versions }); }
   private answer = async (input: RequestInfo | URL, init: RequestInit): Promise<Response> => {
     const url = String(input), method = init.method ?? 'GET', headers = Object.fromEntries(new Headers(init.headers).entries());
     const raw = init.body;

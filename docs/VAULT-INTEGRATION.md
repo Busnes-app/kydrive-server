@@ -351,7 +351,9 @@ devices only: any `Origin` header, the staging browser origin included, is refus
 - Enrol a new account with `register` alone: if it has no key yet, the server enrols the
   record's key in the same transaction, so it holds the key and its recovery, or neither. The
   same request again answers `204`; another key answers `409`. `PUT /api/vault-keys` first and
-  `register` after still works.
+  `register` after still works. After a `409`, compare `GET /api/vault-keys/{user}` with your key:
+  if another client set up the account first, keep yours aside, link again and restore the
+  account's key. A client with several windows makes the key in one of them at a time.
 - `GET /api/vault-recovery` returns the caller's newest record and copy. Only the newest copy
   is kept, so a rotation deletes the copy the old recovery key opens.
 - `GET /api/vault-recovery/{user}/records` returns an account's signed chain, without copies,

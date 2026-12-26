@@ -810,13 +810,16 @@ it.each([
   await setUp(at.toString());
   answering(at);
   passphrase('Passphrase', 'Passphrase again');
-  fireEvent.click(screen.getByRole('button', { name: 'Create encryption key' }));
+  const create = async () => fireEvent.click(await screen.findByRole('button', { name: 'Create encryption key' }));
+  // Stopped before it made a key, the page gives the form back as it was.
+  const goOn = async () => { await again(); if (!localStorage.getItem('kydrive-vault-key:u1')) await create(); };
+  await create();
   expect(await alert()).toBeTruthy();
-  await again();
+  await goOn();
   expect(await alert()).toBeTruthy(); // still wrong
   expect(screen.queryByRole('heading', { name: 'Save your recovery key' })).toBeNull();
   right();
-  await again();
+  await goOn();
   expect(await screen.findByRole('heading', { name: 'Save your recovery key' })).toBeTruthy();
   expect(screen.getByLabelText('Recovery key').textContent).not.toBe('');
   expect(fake.keys.has('u1')).toBe(true);
