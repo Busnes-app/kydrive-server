@@ -317,6 +317,25 @@ func TestAccountUpdateReason(t *testing.T) {
 		send("user.updated", false, 2, `"access_ended"`)
 		revoked(t, "disabled later", c, wiped)
 	})
+	// KyIdentity's servers each have their own clock: up to 10 s after the reset counts as before it.
+	resetAt := func(t *testing.T, m *multiAPI, at time.Time) {
+		t.Helper()
+		body := strings.TrimSuffix(scimBody("sub-a1", true, 1, "org-a"), "}") + fmt.Sprintf(`,"ky_event_at":%d}`, at.Unix())
+		if w := hook(t, m.srv, "user.mfa_reset", body); w.Code != http.StatusOK {
+			t.Fatalf("reset: %d %s", w.Code, w.Body)
+		}
+	}
+	t.Run("two-step reset, linked 9 s after", func(t *testing.T) {
+		m, c, _ := setup(t)
+		resetAt(t, m, time.Now().Add(-9*time.Second))
+		revoked(t, "two-step reset", c, expired)
+	})
+	t.Run("two-step reset, linked 11 s after", func(t *testing.T) {
+		at := time.Now().Add(-11 * time.Second)
+		m, c, _ := setup(t)
+		resetAt(t, m, at)
+		c.work("a reset 11 s before")
+	})
 	t.Run("deleted while paused", func(t *testing.T) {
 		_, c, send := setup(t)
 		send("user.updated", false, 2, `"org_not_active"`)
