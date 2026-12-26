@@ -227,6 +227,8 @@ const RACES = 8, RACE_MS = 500;
 // A page waiting for its turn (inLine) asks again after LINE_MS, growing to LINE_MOST, tells the person after
 // LINE_SHOWN and saves without one after LINE_WAIT. One that has it renews it every LINE_RENEW.
 const LINE_MS = 200, LINE_MOST = 1_000, LINE_SHOWN = 5_000, LINE_WAIT = 60_000, LINE_RENEW = 5_000, LINE_ANSWER = 10_000;
+// PIN_ANSWER is how long a report of the record pin may take, its own waits included, before a newer one is sent.
+const PIN_ANSWER = 120_000;
 // TAIL is the most of an upload that is sent while the vault is held for its completion: more would
 // make everybody else wait for this browser's connection.
 const TAIL = 256 << 10;
@@ -2217,7 +2219,8 @@ export class VaultSession {
   // it is sent, so it only rises. The report goes on without holding up the check: KyIdentity
   // refuses a counter that does not rise (412), so a late or reordered report never lowers the
   // pin, and a lost one leaves the older pin, which keeps more entries, never fewer. Only the
-  // newest is sent, once what is being saved is, and one at a time.
+  // newest is sent, once what is being saved is, and one at a time, though none waits longer than
+  // PIN_ANSWER for the one before.
   private pinning = false;
   private nextPin: (() => Promise<void>) | null = null;
   private reportPin(seen: SeenRecord) {
@@ -2232,7 +2235,12 @@ export class VaultSession {
   private async sendPins() {
     if (this.pinning || this.saving) return;
     this.pinning = true;
-    for (let next; (next = this.nextPin);) { this.nextPin = null; await next().catch(() => {}); }
+    for (let next; (next = this.nextPin);) {
+      this.nextPin = null;
+      let late: ReturnType<typeof setTimeout>;
+      await Promise.race([next().catch(() => {}), new Promise<void>(done => { late = setTimeout(done, PIN_ANSWER); })]);
+      clearTimeout(late!);
+    }
     this.pinning = false;
   }
 

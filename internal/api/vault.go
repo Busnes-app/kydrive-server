@@ -96,7 +96,8 @@ type vaultOrgContextKey struct{}
 // page that nobody touches asks at most once a minute, and opening a workspace takes under 20
 // requests. A request over a device's or org's budget still costs its device's lookup and signature
 // check, about 0.4 ms, because a wipe is told before anything else: at most a sixth of one core for
-// an address at its ceiling. One over the address's is refused before both.
+// an address at its ceiling. One over the address's is refused before both, so a
+// device there hears of its wipe with its next request within that budget.
 type VaultBudget struct{ IP, Device, Org int }
 
 var defaultVaultBudget = VaultBudget{IP: 24000, Device: 4800, Org: 30000}

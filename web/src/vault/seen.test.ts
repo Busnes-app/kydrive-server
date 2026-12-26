@@ -182,6 +182,20 @@ describe('a 429 or 503 from KyIdentity', () => {
     expect(waits).toEqual([1, 2, 4]); // refusals at 25, 50 and 75 s; the one at 100 s is past the minute
   });
 
+  it('sends the last repeat a minute after the first refusal, however long the server asks to wait', async () => {
+    let now = 0;
+    vi.mocked(Math.random).mockReturnValue(1);
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.stubGlobal('setTimeout', (done: () => void, ms: number) => { waits.push(ms / 1000); now += ms; done(); return 0; });
+    serve(() => busy('15'));
+    expect(JSON.parse(await record().heads(read()))).toEqual({ available: false });
+    expect(waits).toEqual([22.5, 22.5, 15]);
+    expect(now).toBe(60_000);
+    now = 0; // a limit's minute is over by then
+    serve(() => now < 60_000 ? busy('15') : empty());
+    expect(JSON.parse(await record().heads(read()))).toMatchObject({ available: true });
+  });
+
   it('does not repeat any other refusal', async () => {
     for (const status of [400, 403, 404, 500, 502]) {
       serve(() => json({}, status));
