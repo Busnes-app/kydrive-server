@@ -56,8 +56,8 @@ const unavailable = JSON.stringify({ available: false });
 // §7.2, K3): detection only, KyIdentity alerts its operator when the floor is above what it serves.
 const FLOOR = 'KyDrive-Seen-Generation-Floor';
 // WAITS are the seconds to wait, in turn, before a refused request is sent again. The limit may be shared
-// with everyone on this KyDrive, so each wait is spread. PATIENCE ends the repeats this long after the
-// first such answer, however slow the answers are.
+// with everyone on this KyDrive, so each wait is spread. PATIENCE is when the last repeat is sent, after
+// the first such answer: a limit counts for a minute, so that one meets the next.
 const WAITS = [1, 2, 4, 8, 15];
 const PATIENCE = 60_000;
 
@@ -77,11 +77,12 @@ export class Patience {
     if (!this.refused.includes(r.status)) { this.waited = this.until = 0; return false; }
     if (!this.active(r)) return false;
     this.until ||= Date.now() + PATIENCE;
-    if (this.waited >= WAITS.length || Date.now() > this.until) { this.gaveUp(); return false; }
+    if (this.waited >= WAITS.length || Date.now() >= this.until) { this.gaveUp(); return false; }
     const seconds = Math.max(WAITS[this.waited++], Math.min(Number(r.headers.get('Retry-After')) || 0, 15));
+    const wait = Math.min(seconds * 1000 * (1 + Math.random() / 2), this.until - Date.now());
     await new Promise<void>((done, fail) => {
       const end = () => { clearTimeout(timer); fail(stop!.reason); };
-      const timer = setTimeout(() => { stop?.removeEventListener('abort', end); done(); }, seconds * 1000 * (1 + Math.random() / 2));
+      const timer = setTimeout(() => { stop?.removeEventListener('abort', end); done(); }, wait);
       if (stop?.aborted) end(); else stop?.addEventListener('abort', end, { once: true });
     });
     return true;

@@ -189,6 +189,23 @@ describe('vault client', () => {
     } finally { report.mockRestore(); }
   });
 
+  it('sends the newest record pin after a while though the report before it is never answered', async () => {
+    const { s, vault } = await readyVault();
+    localStorage.setItem('kydrive-vault-seen:u1', '{"log":0}');
+    const counters: number[] = [];
+    const report = vi.spyOn(SeenRecord.prototype, 'reportPin').mockImplementation((_device, counter) => { counters.push(counter); return new Promise<void>(() => {}); });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      for (const name of ['a.txt', 'b.txt']) await s.upload(vault, '', new File(['hello'], name), name, () => {});
+      const newest = Number(localStorage.getItem('kydrive-vault-seen-counter:u1'));
+      await vi.advanceTimersByTimeAsync(119_000);
+      expect(counters).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(counters).toEqual([counters[0], newest]);
+      expect(newest).toBeGreaterThan(counters[0]);
+    } finally { vi.useRealTimers(); report.mockRestore(); }
+  });
+
   // A server that limits as KyDrive (a minute's requests of one device) and KyIdentity (writes of one
   // person) do. run advances the time only by what the page waits.
   const minute = (limit: number) => {
@@ -216,7 +233,7 @@ describe('vault client', () => {
     vi.stubGlobal('fetch', serve);
     return done;
   };
-  const clock = () => { fake.resigned = true; vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] }); };
+  const clock = () => { fake.resigned = true; vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }); };
 
   for (const tabs of [1, 2]) it(`saves every one of 200 small files without a word when the servers limit it, ${tabs} tab${tabs > 1 ? 's' : ''}`, async () => {
     const { s, vault } = await readyVault();
