@@ -126,6 +126,21 @@ func TestExportOnlyBrowserReadsEncryptedFiles(t *testing.T) {
 	old := v.browser(ordinary)
 	v.call(old, "GET", v.version(), nil, 200, "Origin", old.origin)
 
+	// shared counts the entries that are folders people share: their ID is the vault's.
+	shared := func(cookie *http.Cookie) (n int) {
+		t.Helper()
+		w := do(t, v.srv, "GET", "/api/export/workspaces", cookie)
+		var list []drive.Workspace
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &list) != nil {
+			t.Fatalf("workspaces: %d %s", w.Code, w.Body)
+		}
+		for _, x := range list {
+			if x.ID == x.Vault && x.Name == "" && x.Role == "manager" && x.Kind == "shared" {
+				n++
+			}
+		}
+		return n
+	}
 	for _, state := range []struct {
 		status string
 		export bool
@@ -151,6 +166,33 @@ func TestExportOnlyBrowserReadsEncryptedFiles(t *testing.T) {
 				return x.ID == v.m.ids["org-a"]["workspace"] || x.ID == v.m.ids["org-b"]["workspace"]
 			}) {
 				t.Fatalf("another person's workspaces are listed: %s", w.Body)
+			}
+			if got := shared(cookie); got != 0 {
+				t.Fatalf("%d shared folders, want none", got)
+			}
+			// The folder the person is in is listed, one that was deleted or that they left is not.
+			for _, q := range []string{
+				`INSERT INTO drive_people_folders(org_id,vault_id,name,created) SELECT org_id,id,'sealed',1 FROM drive_vaults WHERE id='` + v.head.Vault + `'`,
+				`INSERT INTO drive_people_members(org_id,vault_id,user_id,role) SELECT org_id,id,'usr_upmgr','manager' FROM drive_vaults WHERE id='` + v.head.Vault + `'`,
+				`UPDATE drive_people_folders SET deleted_at=1`,
+				`UPDATE drive_people_folders SET deleted_at=0`,
+				`UPDATE drive_people_members SET left_at=1`,
+			} {
+				if _, err := v.m.db.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+				want := 0
+				if strings.HasPrefix(q, "INSERT INTO drive_people_members") || strings.HasSuffix(q, "deleted_at=0") {
+					want = 1
+				}
+				if got := shared(cookie); got != want {
+					t.Fatalf("%d shared folders after %s, want %d", got, q, want)
+				}
+			}
+			for _, table := range []string{"drive_people_members", "drive_people_folders"} {
+				if _, err := v.m.db.Exec(`DELETE FROM ` + table); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if w := do(t, v.srv, "GET", "/api/vault/config", cookie); w.Code != 200 {
 				t.Fatalf("vault config: %d", w.Code)
@@ -388,7 +430,7 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 		"GET /api/vault-seen-heads/token", "GET /api/vault-seen-heads?log=0&after=0", "GET /api/drive/people-folders",
 	}
 	refused := []string{
-		"GET /api/vault/account", "PUT /api/vault-keys", "POST /api/vaults/" + id + "/records", "POST /api/vaults/" + id + "/replay", "POST /api/vaults/" + id + "/check",
+		"GET /api/vault/account", "PUT /api/vault-keys", "POST /api/vaults/" + id + "/records", "POST /api/vaults/" + id + "/replay", "POST /api/vaults/" + id + "/keys", "POST /api/vaults/" + id + "/check",
 		"PUT " + item + "/versions/2", "POST " + item + "/uploads", "POST " + item + "/deletions", "GET /api/vaults/" + id + "/deletions",
 		"GET /api/vault-uploads/x", "PUT /api/vault-uploads/x", "POST /api/vault-uploads/x/complete", "DELETE /api/vault-uploads/x",
 		"POST /api/vaults/" + id + "/items/" + v.file, "POST /api/vaults/" + id + "/feed/restart", "POST /api/vaults/" + id + "/feed/confirm",

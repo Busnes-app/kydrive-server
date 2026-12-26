@@ -203,6 +203,9 @@ func TestExportOnlyCallerWritesNoVault(t *testing.T) {
 			return err
 		},
 		"ConfirmVaultFeed": func() error { return d.ConfirmVaultFeed(ctx, "usr_upmgr", v.head.Vault, "", v.cp, witness, now) },
+		"GiveVaultKeys": func() error {
+			return d.GiveVaultKeys(ctx, "usr_upmgr", v.head.Vault, []drive.GivenKey{{User: "usr_upzed"}})
+		},
 		"LeavePeopleFolder": func() error {
 			_, err := d.LeavePeopleFolder(ctx, "usr_upmgr", v.head.Vault)
 			return err

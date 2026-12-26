@@ -635,3 +635,8 @@ var NextPoll = nextPoll
 
 // WaiterLive is how long a waiting completion that stopped asking still counts (admission.go).
 const WaiterLive = waiterLive
+
+// StoreGivenKeys stores keys as GiveVaultKeys does once it has checked them.
+func StoreGivenKeys(ctx context.Context, s *Store, user, org, id string, keys ...GivenKey) error {
+	return s.storeGivenKeys(ctx, user, org, id, keys)
+}

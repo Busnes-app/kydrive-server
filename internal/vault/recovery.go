@@ -146,7 +146,8 @@ func selfSigned(r RecoveryRecord) error {
 
 // VerifyRecoveryStart checks the first record of an era-scoped read (DB-M2): a registration,
 // or a later record its own keys signed. Its authority is not checked, so the caller must
-// already trust its account key; only that key's holder can sign it.
+// already trust its account key; only that key's holder can sign it. Nothing here vouches for the
+// authority's bytes either, which Hash covers: only a neighbour in the chain does.
 func VerifyRecoveryStart(first RecoveryRecord) error {
 	if first.Sequence == 1 {
 		return VerifyRecovery(nil, first)
@@ -154,7 +155,7 @@ func VerifyRecoveryStart(first RecoveryRecord) error {
 	if err := selfSigned(first); err != nil {
 		return err
 	}
-	if first.Sequence < 1 || !ValidDigest(first.Previous) || (first.Change != "replace" && first.Change != "rotate") {
+	if first.Sequence < 1 || len(first.Authority) != hybridsig.SignatureBytes || !ValidDigest(first.Previous) || (first.Change != "replace" && first.Change != "rotate") {
 		return ErrConflict
 	}
 	return nil

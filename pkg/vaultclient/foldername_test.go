@@ -50,6 +50,22 @@ func TestPeopleFolderName(t *testing.T) {
 	if got, err := v.mgr.OpenFolderName(name); got != "New" || v.mgr.Kind() != vault.People {
 		t.Errorf("a new folder is %q (%s): %v", got, v.mgr.Kind(), err)
 	}
+	// Beside an open folder the name of another one reads, and only from its own verified history.
+	in := HistoryInput{Kind: vault.People, Invite: Invitation{Vault: v.records[0].Vault, Owner: MemberPin{User: v.records[0].Signer, Fingerprint: v.records[0].State.Members[0].Fingerprint}}, Records: v.records, Keys: v.keys, FirstOpen: true}
+	if got, err := v.mgr.FolderName(in, first); got != "Trip" {
+		t.Errorf("a folder that is not open: %q %v", got, err)
+	}
+	if got, err := v.mgr.OpenFolderName(name); got != "New" {
+		t.Errorf("the open folder after that: %q %v", got, err)
+	}
+	if _, err := v.mgr.FolderName(in, name); err == nil {
+		t.Error("read a name under another folder's history")
+	}
+	short := in
+	short.Records, short.FirstOpen, short.Pin = v.records[:1], false, &v.ed.active.head
+	if _, err := v.mgr.FolderName(short, first); err == nil {
+		t.Error("read a name from a history older than this device has seen")
+	}
 	if _, _, err := v.mgr.CreatePeopleFolder("a/b"); err == nil {
 		t.Error("took an invalid name")
 	}

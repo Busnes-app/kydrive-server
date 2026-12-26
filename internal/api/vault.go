@@ -26,6 +26,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("POST /api/vaults/{id}/records", s.vaultDevice(s.commitVaultRecord))
 	s.mux.HandleFunc("GET /api/vaults/{id}/records", s.vaultRead(s.vaultRecords))
 	s.mux.HandleFunc("POST /api/vaults/{id}/replay", s.vaultDevice(s.replayVault))
+	s.mux.HandleFunc("POST /api/vaults/{id}/keys", s.vaultDevice(s.giveVaultKeys))
 	s.mux.HandleFunc("POST /api/vaults/{id}/check", s.vaultDevice(s.checkVaultAccess))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.writeVaultVersion))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultRead(s.readVaultVersion))

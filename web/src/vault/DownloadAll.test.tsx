@@ -377,6 +377,20 @@ describe('Download all my files', () => {
     expect(screen.getByText(/not end-to-end encrypted: Readable\./)).toBeTruthy();
   });
 
+  it('waits for the list of shared folders, and says so when it can\'t be had', async () => {
+    const { s, vaults } = await drive(), props = { session: s, user: 'u1', busy: <T,>(work: () => Promise<T>) => work(), saveAs: () => {}, onClose: () => {} };
+    cleanup();
+    const places = [ws({ vault: vaults[0] })], next = () => screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+    const page = render(<DownloadAll {...props} workspaces={places} folders="loading" />);
+    expect([!!screen.getByText('Looking for your shared folders…'), next().disabled]).toEqual([true, true]);
+    // What the list brings is included too.
+    page.rerender(<DownloadAll {...props} workspaces={[...places, ws({ id: 'v9', vault: 'v9', name: 'Budget', kind: 'shared' })]} folders="listed" />);
+    expect((screen.getByRole('checkbox', { name: 'Budget' }) as HTMLInputElement).checked).toBe(true);
+    expect([screen.queryByText('Looking for your shared folders…'), next().disabled]).toEqual([null, false]);
+    page.rerender(<DownloadAll {...props} workspaces={places} folders="failed" />);
+    expect([!!screen.getByText(/^Your shared folders are not included, because they can’t be listed right now\./), next().disabled]).toEqual([true, false]);
+  });
+
   it('says so when a workspace did not open', async () => {
     const root = new FakeFolder(); picks(root);
     const { vaults } = await drive(), server = fake.fetch;

@@ -31,17 +31,23 @@ const alone = <T,>(user: string, work: () => Promise<T>): Promise<T> => navigato
 // lostNote names workspaces whose encrypted folder the server no longer shows.
 export const lostNote = (lost: Workspace[]) => `Not included, because the server no longer shows the encrypted folder this browser knows there: ${lost.map(w => w.name).join(', ')}. ${askForHelp[0].toUpperCase()}${askForHelp.slice(1)}.`;
 
+// FolderList says how far the list of the folders that people share is: nothing is missing from the
+// download without a word.
+export type FolderList = 'loading' | 'failed' | 'listed';
+
 // DownloadAll saves the newest version of every file in the ticked workspaces (export.ts). It is a
 // modal, since the page's one encryption session is busy with it. busy runs work after what the
 // page is doing; saveAs starts a browser download; onClose says whether the page must open its own workspace again.
-export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: closed }: {
-  session: VaultSession; user: string; workspaces: Workspace[]; busy: <T>(work: () => Promise<T>) => Promise<T>; saveAs: (blob: Blob, name: string) => void; onClose: (moved: boolean) => void;
+export function DownloadAll({ session, user, workspaces, folders = 'listed', busy, saveAs, onClose: closed }: {
+  session: VaultSession; user: string; workspaces: Workspace[]; folders?: FolderList; busy: <T>(work: () => Promise<T>) => Promise<T>; saveAs: (blob: Blob, name: string) => void; onClose: (moved: boolean) => void;
 }) {
   const places = workspaces.filter(w => w.role && w.vault), others = workspaces.filter(w => w.role && !w.vault);
   // lost: this browser knows an encrypted folder there that the server no longer shows.
   const lost = others.filter(w => knownVault(user, w.id) !== null), plain = others.filter(w => !lost.includes(w) && (w.items ?? 0) > 0);
   const pick = picker(), limits = pick ? { file: Infinity, zip: 0 } : matchMedia('(hover: none)').matches ? PHONE : COMPUTER;
-  const [ticked, setTicked] = useState(() => new Set(places.map(w => w.id)));
+  // Everything is included but what the person took out: a folder may be listed only after the dialog opened.
+  const [left, setLeft] = useState<Set<string>>(new Set());
+  const ticked = new Set(places.filter(w => !left.has(w.id)).map(w => w.id));
   const [found, setFound] = useState<Plan | null>(null);
   const [done, setDone] = useState<Done>({});
   // accepted: the questions of each vault the person answered with yes (Problem.ask).
@@ -78,7 +84,7 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
   const look = async (yes = accepted) => {
     stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage(''); setAgain(false);
     try {
-      const [p, had] = await alone(user, async () => { const had = await store.get(); return [await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ workspace: w.id, vault: w.vault!, name: w.name, accepted: yes[w.vault!] })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }, had)), had] as const; });
+      const [p, had] = await alone(user, async () => { const had = await store.get(); return [await busy(() => plan(session, places.filter(w => ticked.has(w.id)).map(w => ({ workspace: w.id, vault: w.vault!, kind: w.id === w.vault ? 'people' : 'workspace', name: w.name, accepted: yes[w.vault!] })), limits.file, { stopped: () => stop.current.now, waiting: now => setProgress(p => ({ ...p, waiting: now })) }, had)), had] as const; });
       setDone(had); setResume(true); setFound(p); setStep('ready');
     } catch (e) {
       if (!(e instanceof Stopped) || e.why) setMessage(e instanceof Error ? e.message : 'The files could not be listed.');
@@ -140,8 +146,10 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
 
   const title = 'Download all my files';
   if (step === 'choose') return <Dialog title={title} description="The newest version of every file, with its real name and folders. Files in the trash and older versions are not included." onClose={onClose}
-    onSubmit={() => void look()} footer={<><button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>{signIn}<button disabled={!ticked.size}>Continue</button></>}>
-    {places.map(w => <label key={w.id} className="check"><input type="checkbox" checked={ticked.has(w.id)} onChange={e => { const next = new Set(ticked); if (e.target.checked) next.add(w.id); else next.delete(w.id); setTicked(next); }} /><span>{w.name}</span></label>)}
+    onSubmit={() => void look()} footer={<><button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>{signIn}<button disabled={!ticked.size || folders === 'loading'}>Continue</button></>}>
+    {places.map(w => <label key={w.id} className="check"><input type="checkbox" checked={ticked.has(w.id)} onChange={e => { const next = new Set(left); if (e.target.checked) next.delete(w.id); else next.add(w.id); setLeft(next); }} /><span>{w.name}</span></label>)}
+    {folders === 'loading' && <p role="status">Looking for your shared folders…</p>}
+    {folders === 'failed' && <Alert>Your shared folders are not included, because they can’t be listed right now. Try again later to get them too.</Alert>}
     {lost.length > 0 && <Alert>{lostNote(lost)}</Alert>}
     {plain.length > 0 && <p>Not included, because their files are not end-to-end encrypted: {plain.map(w => w.name).join(', ')}.</p>}
     <p className="alert alert-warn">The files are saved without encryption. Anyone who can use this computer or phone can read them.</p>
@@ -174,10 +182,10 @@ export function DownloadAll({ session, user, workspaces, busy, saveAs, onClose: 
       : <p role="status" style={{ overflowWrap: 'anywhere' }}>{ending ? ENDING : progress.waiting ? WAITING : progress.name}</p>}
   </Dialog>;
   if (!report) return null;
-  const left = missing(report);
-  return <Dialog title={report.stopped ? 'Download stopped' : left || report.closed.length ? 'Download finished, with files missing' : 'Download finished'} onClose={onClose} closeButton={false} footer={<>
+  const lacking = missing(report);
+  return <Dialog title={report.stopped ? 'Download stopped' : lacking || report.closed.length ? 'Download finished, with files missing' : 'Download finished'} onClose={onClose} closeButton={false} footer={<>
     <button type="button" className="btn-secondary" onClick={() => saveAs(listBlob(report), listName())}>Save this list</button>
-    {(report.stopped || left > 0) && !again && <button type="button" className="btn-secondary" onClick={() => { setReport(null); void look(); }}>{report.stopped ? 'Go on' : 'Try the missing files again'}</button>}
+    {(report.stopped || lacking > 0) && !again && <button type="button" className="btn-secondary" onClick={() => { setReport(null); void look(); }}>{report.stopped ? 'Go on' : 'Try the missing files again'}</button>}
     {signIn}
     <button type="button" onClick={onClose}>Close</button></>}>
     <p role="status">{(report.saved + report.earlier).toLocaleString()} of {count(report.total, 'file')} saved.{report.stopped && ` ${report.stopped}`}</p>

@@ -49,17 +49,29 @@ func (s *Server) driveExport(w http.ResponseWriter, r *http.Request) {
 }
 
 // exportWorkspaces lists an export-only session's workspaces as GET /api/drive/workspaces does for
-// an ordinary one, for the page that downloads the encrypted ones.
+// an ordinary one, for the page that downloads the encrypted ones. The folders that people share with
+// the person follow, each with its vault's ID as its own and without a name: the page reads that.
 func (s *Server) exportWorkspaces(w http.ResponseWriter, r *http.Request) {
 	sess, _ := r.Context().Value(sessionKey{}).(*store.Session)
 	if sess == nil || !sess.ExportOnly {
 		s.driveError(w, drive.ErrDenied)
 		return
 	}
-	out, err := s.store.Drive().Workspaces(drive.WithExport(r.Context()), s.driveUser(r).ID, false)
+	ctx, user := drive.WithExport(r.Context()), s.driveUser(r).ID
+	out, err := s.store.Drive().Workspaces(ctx, user, false)
 	if err != nil {
 		s.driveError(w, err)
 		return
+	}
+	folders, err := s.store.Drive().PeopleFolders(ctx, user)
+	if err != nil {
+		s.driveError(w, err)
+		return
+	}
+	for _, f := range folders {
+		if f.Deleted == 0 {
+			out = append(out, drive.Workspace{Kind: "shared", ID: f.ID, Vault: f.ID, Role: f.Role})
+		}
 	}
 	s.writeJSON(w, http.StatusOK, out)
 }

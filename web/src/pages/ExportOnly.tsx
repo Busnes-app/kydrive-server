@@ -4,11 +4,13 @@ import { names } from '../brand';
 import { change, list, record, response, workspace } from './drive/client';
 import type { Workspace } from './drive/client';
 import { SignInNotice } from './HostedSignIn';
-import { vaultConfigFrom, vaultSession } from '../vault/client';
+import { removedDevice, vaultConfigFrom, vaultSession } from '../vault/client';
+import { ClockWrong } from '../vault/bridge';
 import { knownVault } from '../vault/known';
-import type { VaultSession } from '../vault/client';
+import type { PeopleFolder, VaultSession } from '../vault/client';
 import { DownloadAll, lostNote } from '../vault/DownloadAll';
 import { saveAs } from '../vault/EncryptedDrive';
+import { FOLDER, loadFolders, titleOf } from '../vault/people';
 import { currentKek, keyringScope, startSignIn, wrapFor } from '../vault/keyring';
 import { signInAfresh } from '../vault/signin';
 import { onSignedOut as whenSignedOut, signedOut } from '../signedOut';
@@ -31,6 +33,8 @@ export function ExportOnly({ user, until, onLogout, onSignedOut, go = u => locat
   const [locked, setLocked] = useState(false);
   const [message, setMessage] = useState('');
   const [open, setOpen] = useState(false);
+  // unnamed: the names of the shared folders could not be read.
+  const [unnamed, setUnnamed] = useState(false);
   // over: the person signs in again, or the page is gone, and a late answer is for nobody. Signing out
   // needs none: its mark is there before the sign-in ends.
   const leave = useRef(go), stay = useRef(onSignedOut), downloading = useRef(false), over = useRef(false), since = useRef(Date.now());
@@ -64,6 +68,13 @@ export function ExportOnly({ user, until, onLogout, onSignedOut, go = u => locat
       const s = await vaultSession(user, { ...config, read_only: true });
       s.useKeyring(wrapFor(kek));
       if (!s.isUnlocked()) await s.unlockReading(body => change('/api/devices/approve', 'POST', body));
+      // The server knows the folders people share only without their names. One whose name can't be read is listed too.
+      const named = (folders: PeopleFolder[]) => { if (live) setPlaces(found.map(w => { if (w.id !== w.vault) return w; const f = folders.find(f => f.id === w.id); return { ...w, name: f ? titleOf(f) : FOLDER }; })); };
+      if (found.some(w => w.id === w.vault)) {
+        named([]);
+        // Without them everything can still be downloaded.
+        await loadFolders(s, named).catch(e => { if (removedDevice(e) || e instanceof ClockWrong) throw e; if (live) setUnnamed(true); });
+      }
       if (live) setSession(s);
     })().catch(async e => { if (live && !await moved() && live) fail(e); });
     return () => { live = false; };
@@ -89,6 +100,7 @@ export function ExportOnly({ user, until, onLogout, onSignedOut, go = u => locat
       ? <><p>Encrypted files open with the key {names.account} holds for you.</p><button type="button" onClick={unlock}>Unlock with {names.account}</button></>
       : <><button type="button" disabled={!session} onClick={() => void moved().then(left => { if (!left) setOpen(true); })}>Download all my files</button>
         {!session && !message && <p role="status">Opening your encrypted files…</p>}</>)}
+    {unnamed && <Alert>{`The names of your shared folders can’t be read right now, so each is listed as “${FOLDER}”. All of them are included in the download. For the names, reload this page.`}</Alert>}
     {plain && <><p>{encrypted.length > 0 ? 'Files in My files that are not end-to-end encrypted, with their older versions and the trash, are in a separate zip file.' : 'You get one zip file, with older versions and the trash.'}</p>
       <a className="btn-secondary" href="/api/export" onClick={e => { e.preventDefault(); void moved().then(left => { if (!left) go('/api/export'); }); }}>Download My files as a zip</a></>}
     {lost.length > 0 && <Alert>{lostNote(lost)}</Alert>}

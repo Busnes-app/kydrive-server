@@ -1,6 +1,7 @@
 // A stand-in for the vault WebAssembly and the server's vault routes, for the vault tests.
 // "Sealing" XORs bytes and reverses names, so a plaintext leak shows up in a request.
 import { clockError, fromBase64, toBase64 } from './bridge';
+import { fingerprint } from './client';
 import type { Bridge, Transport } from './bridge';
 
 export const SECRET_KEY = 'SECRET-KEY-MATERIAL';
@@ -63,7 +64,7 @@ export class FakeVault {
   private foreign = new Map<string, string>();
   private identity = false; // a kept key is open (keepKey)
   // recoveryChains are the public chains GET /api/vault-recovery/{user}/records pages through.
-  recoveryChains = new Map<string, { sequence: number; key: string }[]>();
+  recoveryChains = new Map<string, { sequence: number; key: { recipient: string; signing: string } }[]>();
   histories: { action: string; recovery: unknown; keys?: unknown; pin?: unknown }[] = [];
   // conflicts answers that many tree changes and completions 409, as a server whose head moved.
   conflicts = 0;
@@ -83,6 +84,8 @@ export class FakeVault {
   // restored: vaults the restore reset marked; a restart is refused until a replay clears it.
   restored = new Set<string>();
   replays: unknown[] = [];
+  // givenKeys are the bodies of POST /api/vaults/{id}/keys; those of the people who are gone are kept.
+  givenKeys: { keys: { user: string; key: { recipient: string; signing: string }; chain?: { sequence: number; key: { recipient: string; signing: string } }[] }[] }[] = [];
   // given: the sequences of the records a replay gave back, by vault.
   given = new Map<string, number[]>();
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
@@ -112,6 +115,68 @@ export class FakeVault {
     return kind === (this.kinds.get(vault) ?? 'workspace');
   }
   private active?: { vault: string; members: Member[]; sequence: number };
+  // Folders that people share (internal/api/people_folders.go): peopleOn is the server's switch,
+  // directory everybody in the organization, left who left a folder and still holds its key.
+  peopleOn = false;
+  folders = new Map<string, { name: unknown; left: string[]; deleted: boolean }>();
+  directory: { id: string; name: string; username: string; address: string; key: boolean; state?: string }[] = [];
+  // meanwhile runs once just before the server takes the next member change, as another manager would.
+  meanwhile: (() => void) | null = null;
+  workspaces: unknown[] = [];
+  sealName = (name: string, by = this.user) => ({ generation: 1, sealed: seal(name), signer: by });
+  // addFolder makes a folder with these members, the first of them its maker.
+  addFolder(id: string, name: string, members: Member[]) {
+    this.kinds.set(id, 'people');
+    this.records.set(id, [{ vault: id, sequence: 1, signer: members[0].user, state: { members } }]);
+    this.checkpoints.set('log-' + id, { head: { log: 'log-' + id, sequence: 1, hash: 'h1' }, issued_ms: Date.now(), signature: 'c2ln' });
+    this.checkpoints.set('feed-' + id, { head: { log: 'feed-' + id, sequence: 1, hash: 'f1' }, issued_ms: Date.now(), signature: 'c2ln' });
+    this.folders.set(id, { name: this.sealName(name, members[0].user), left: [], deleted: false });
+  }
+  // sign appends a member change that somebody else signed.
+  sign(id: string, signer: string, members: Member[], change = 'remove') {
+    const recs = this.records.get(id)!;
+    this.records.set(id, [...recs, { vault: id, sequence: recs.length + 1, signer, change, state: { members } }]);
+    const f = this.folders.get(id)!;
+    f.left = f.left.filter(u => members.some(m => m.user === u));
+  }
+  inFolder = (id: string) => this.records.get(id)?.at(-1)?.state.members ?? [];
+  private goneFrom = (id: string) => this.folders.has(id) ? this.inFolder(id).filter(m => this.folders.get(id)!.left.includes(m.user) || this.gone.includes(m.user)) : [];
+
+  private peopleRoutes(method: string, path: string, text: () => Record<string, unknown>): Response {
+    const refuse = (error: string, code?: string, status = 409) => json({ error, code }, status);
+    const [id = '', what = ''] = path.slice('/api/drive/people-folders'.length + 1).split('/');
+    if (!id && method === 'GET') return json({ folders: [...this.folders].flatMap(([id, f]) => {
+      const members = this.inFolder(id), me = members.find(m => m.user === this.user), gone = this.goneFrom(id);
+      if (!me || gone.includes(me) || f.deleted && me.role !== 'manager') return [];
+      const managers = members.filter(m => m.role === 'manager' && !gone.includes(m) && !this.directory.find(d => d.id === m.user)?.state);
+      return [{ id, role: me.role, members: members.length - f.left.length, managers: managers.length, key_change: gone.length > 0, created: 1, deleted: f.deleted ? 2 : 0, name: f.name }];
+    }) });
+    if (!id) {
+      const { record, name } = text() as { record: Rec; name: unknown };
+      if (!this.peopleOn) return refuse('Not found', undefined, 404);
+      if (this.records.has(record.vault) && JSON.stringify(this.records.get(record.vault)![0]) !== JSON.stringify(record)) return refuse('Vault state changed');
+      if (!this.records.has(record.vault)) { this.records.set(record.vault, [record]); this.folders.set(record.vault, { name, left: [], deleted: false }); }
+      if (this.loseReply) { this.loseReply = false; throw new TypeError('network'); }
+      return json({ log: 'log-' + record.vault, link: { sequence: 1 }, signature: 'c2ln' }, 201);
+    }
+    const f = this.folders.get(id), members = this.inFolder(id), me = members.find(m => m.user === this.user);
+    if (!f || !me || f.left.includes(this.user)) return refuse('Not found', undefined, 404);
+    if (what === 'members') return json({ members: members.map(m => {
+      const who = this.directory.find(d => d.id === m.user);
+      return this.gone.includes(m.user) ? { user_id: m.user, name: '', address: '', role: m.role, state: 'gone' }
+        : { user_id: m.user, name: who?.name ?? m.user, address: who?.address ?? '', role: m.role, state: f.left.includes(m.user) ? 'left' : who?.state ?? 'active' };
+    }) });
+    if (what === 'name') { if (this.goneFrom(id).length) return refuse('Vault state changed', 'key_change'); f.name = text(); return json(null, 204); }
+    if (what === 'leave') {
+      const others = members.filter(m => m !== me && !this.goneFrom(id).includes(m));
+      if (!others.length) { f.deleted = true; return json({ deleted: true }); }
+      if (me.role === 'manager' && !others.some(m => m.role === 'manager')) return refuse('Vault state changed', 'last_manager');
+      f.left.push(this.user);
+      return json({ deleted: false });
+    }
+    f.deleted = what !== 'restore';
+    return json(null, 204);
+  }
 
   bridge: Bridge = {
     call: <T,>(action: string, input: unknown = null): T => this.call(action, input as Record<string, unknown>) as T,
@@ -382,6 +447,9 @@ export class FakeVault {
       case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
       case 'vaultKind': return this.active ? this.kinds.get(this.active.vault) ?? 'workspace' : '';
+      case 'createPeopleFolder': { const vault = crypto.randomUUID(); this.kinds.set(vault, 'people'); return { record: { vault, sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } }, name: this.sealName(String(input.Name)) }; }
+      case 'renamePeopleFolder': return this.sealName(String(input.Name));
+      case 'folderName': this.pinned(action, input); return open((input.Name as { sealed: string }).sealed);
       case 'createVault': { const vault = crypto.randomUUID(); this.isKind(vault, input?.Kind); this.kinds.set(vault, String(input!.Kind)); return { vault, sequence: 1, signer: this.user, state: { members: [{ user: this.user, fingerprint: this.keyFP, role: 'manager' }] } }; }
       case 'verifyHistory': { const recs = this.pinned(action, input); return { log: 'log-' + recs[0].vault, sequence: recs.length, hash: 'h' + recs.length }; }
       case 'openVault': { const recs = this.pinned(action, input); this.dated(input.Checkpoint as { issued_ms: number }); this.opened = recs; this.active = { vault: recs[0].vault, members: recs[recs.length - 1].state.members, sequence: recs.length }; return { generation: recs.length, members: this.active.members }; }
@@ -389,8 +457,9 @@ export class FakeVault {
       case 'refreshCheckpoint': if ((input as unknown as { signature: string }).signature !== 'c2ln') throw new Error('The vault witness checkpoint did not verify'); this.dated(input as unknown as { issued_ms: number }); if ((input as unknown as { head: { sequence: number } }).head.sequence !== this.active?.sequence) throw new Error('The checkpoint names another membership head'); return null;
       case 'streamClose': this.closed.push(Number(input.Handle)); this.handles.delete(Number(input.Handle)); return null;
       case 'changeMembership': {
-        const recs = this.records.get(this.active!.vault)!, last = recs[recs.length - 1];
+        const last = this.opened[this.opened.length - 1];
         const target = (input.Target as Member).user;
+        if (this.folders.has(last.vault) && (input.Action === 'add' || input.Action === 'role' && input.Role === 'manager') && input.Clicked !== (input.Target as Member).fingerprint) throw new Error('A manager must choose this person first');
         let members = last.state.members.filter(m => m.user !== target);
         if (input.Action === 'add') members = [...members, { user: target, fingerprint: (input.Target as Member).fingerprint, role: String(input.Role) }];
         if (input.Action === 'role') members = [...members, { ...last.state.members.find(m => m.user === target)!, role: String(input.Role) }];
@@ -534,7 +603,12 @@ export class FakeVault {
       const bytes = new Uint8Array(l.parts.reduce((n, p) => n + p.length, 0)); let at = 0; for (const p of l.parts) { bytes.set(p, at); at += p.length; }
       return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': 'application/octet-stream' } });
     }
-    if (path === '/api/vault/config') return json({ enabled: true, witness_key: 'd2l0bmVzcw==', origin: 'http://localhost:3000', steward: false });
+    if (path === '/api/vault/config') return json({ enabled: true, witness_key: 'd2l0bmVzcw==', origin: 'http://localhost:3000', steward: false, ...this.peopleOn && { identity_origin: 'https://id.example', people_folders: true } });
+    if (path.startsWith('/api/drive/people-folders')) return this.peopleRoutes(method, path, text);
+    if (path === '/api/drive/people') { const q = new URL(url, 'http://x').searchParams.get('q')!.toLowerCase(); return json(this.directory.filter(d => d.id !== this.user && d.name.toLowerCase().includes(q)).map(({ state: _, ...d }) => d)); }
+    if (path === '/api/drive/personal-workspace') return json({}, 201);
+    if (path === '/api/drive/workspaces') return json(this.workspaces);
+    if (/^\/api\/drive\/workspaces\/[^/]+\/(files|folders|grants)$/.test(path)) return json([]);
     if (path === '/api/devices/approve') return json({ redirect: `${location.origin}/?code=c0de&state=${text().state}` });
     if (path === '/api/vault-browser/token') return json({ token: 'kyd_token', user_id: this.user, org_id: 'o1' });
     if ((m = path.match(/^\/api\/vault-keys\/(.+)$/))) { const k = this.keys.get(decodeURIComponent(m[1])); return k ? json(k) : json({ error: 'Not found' }, 404); }
@@ -551,7 +625,10 @@ export class FakeVault {
     if (path === '/api/vault-recovery') return json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });
     if ((m = path.match(/^\/api\/vault-recovery\/([^/]+)\/records$/))) {
       const chain = this.recoveryChains.get(decodeURIComponent(m[1])) ?? [], q = new URL(url, 'http://x').searchParams;
-      const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : chain.findIndex(r => r.key === q.get('key'));
+      if (q.get('after') === '0') return chain.length ? json({ records: chain, more: false }) : json({ error: 'Not found' }, 404);
+      const prints = await Promise.all(chain.map(r => fingerprint(r.key)));
+      const from = q.has('after') ? chain.findIndex(r => r.sequence > Number(q.get('after'))) : prints.indexOf(q.get('key') ?? '');
+      if (from < 0 && this.gone.includes(decodeURIComponent(m[1]))) return json({ error: 'Not found' }, 404); // as the server says it always
       const page = from < 0 ? [] : chain.slice(from, from + 1); // one record a page, to exercise paging
       return json({ records: page, more: from >= 0 && from + 1 < chain.length });
     }
@@ -581,6 +658,20 @@ export class FakeVault {
       const [, vault, rest] = m;
       const recs = this.records.get(vault) ?? [];
       if (rest === 'records' && method === 'POST' && this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
+      if (this.folders.has(vault)) {
+        const members = recs.at(-1)!.state.members;
+        if (!members.some(m => m.user === this.user) || this.folders.get(vault)!.left.includes(this.user) || this.folders.get(vault)!.deleted) return json({ error: 'Not found' }, 404);
+        if (rest === 'records' && method === 'POST') {
+          this.meanwhile?.(); this.meanwhile = null;
+          const r = text() as Rec, now = this.records.get(vault)!;
+          if (r.sequence !== now.length + 1) return json({ error: 'Vault state changed' }, 409);
+          this.sign(vault, r.signer, r.state.members, r.change);
+          // The server ends the uploads that were sealed for the old key.
+          if (r.change === 'remove') for (const u of this.uploads.values()) if (u.vault === vault) u.done = true;
+          return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' });
+        }
+        if (method === 'POST' && /^(items\/|files\/[^/]+\/uploads$)/.test(rest) && this.goneFrom(vault).length) return json({ error: 'Vault state changed', code: 'key_change' }, 409);
+      }
       if (rest === 'records' && method === 'POST') { const r = text() as Rec, out = r.change === 'remove' && recs.at(-1)!.state.members.some(m => this.gone.includes(m.user) && !r.state.members.some(x => x.user === m.user));
         if (r.change !== 'add' && !out && r.state.members.some(m => this.gone.includes(m.user))) return json({ error: 'Vault state changed' }, 409);
         this.records.set(vault, [...recs, r]); return json({ log: 'log-' + vault, link: { sequence: r.sequence }, signature: 'c2ln' }); }
@@ -607,7 +698,13 @@ export class FakeVault {
         const body = text() as { restart: { epoch: number } }, list = this.feed.get(vault) ?? [];
         this.restarts.push(body);
         this.feed.set(vault, [...list, { seq: list.length + 1, restart: this.swapRestart(body.restart) }]);
-        this.feedFenced.delete(vault);
+        if (!this.folders.has(vault)) this.feedFenced.delete(vault);
+        return json(null, 204);
+      }
+      if (rest === 'keys' && method === 'POST') {
+        const given = text() as FakeVault['givenKeys'][number];
+        this.givenKeys.push(given);
+        for (const g of given.keys) if (this.gone.includes(g.user)) { this.keys.set(g.user, g.key); if (g.chain) this.recoveryChains.set(g.user, g.chain); }
         return json(null, 204);
       }
       if (rest === 'replay') {
@@ -623,11 +720,14 @@ export class FakeVault {
         return json({ log: 'log-' + vault, sequence: all.length, hash: 'h' + all.length, restored: false });
       }
       if (rest === 'feed/confirm') {
-        const cp = (text() as { checkpoint: { head: { log: string; sequence: number } } }).checkpoint;
+        const { checkpoint: cp, members } = text() as { checkpoint: { head: { log: string; sequence: number } }; members?: string };
         this.confirms.push(cp);
         if (this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
-        if (cp.head.log !== 'feed-' + vault || cp.head.sequence !== (this.feed.get(vault) ?? []).length + 1) return json({ error: 'Vault state changed' }, 409);
-        this.feedFenced.delete(vault);
+        const entries = this.feed.get(vault) ?? [], last = entries.map(e => !!e.restart).lastIndexOf(true);
+        if (cp.head.log !== feedLog(vault, entries[last]?.restart?.epoch ?? 0) || cp.head.sequence !== entries.length - Math.max(last, 0) + 1) return json({ error: 'Vault state changed' }, 409);
+        // A folder that people share opens for writing only for a manager who names its list.
+        if (members !== undefined && members !== 'h' + recs.length) return json({ error: 'Vault state changed' }, 409);
+        if (!this.folders.has(vault) || members) this.feedFenced.delete(vault);
         return json(null, 204);
       }
       if (rest === 'feed' && this.hosted && (this.feedFenced.has(vault) || this.restored.has(vault)) && recs[recs.length - 1].state.members.find(x => x.user === this.user)?.role !== 'manager')
@@ -657,6 +757,7 @@ export class FakeVault {
     if ((m = path.match(/^\/api\/vault-uploads\/([^/]+)(\/complete)?$/))) {
       const u = this.uploads.get(m[1])!;
       if (!u || u.done) return json({ error: 'not found' }, 404);
+      if (this.goneFrom(u.vault).length) return json({ error: 'Vault state changed', code: 'key_change' }, 409);
       if (method === 'GET') return json({ received: u.parts.reduce((n, p) => n + p.length, 0) });
       if (method === 'DELETE') { u.done = true; return json(null, 204); }
       if (m[2]) {

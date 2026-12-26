@@ -2,8 +2,9 @@
 // group's outgrows local storage). A server restored from a backup may have lost the last records:
 // the browser that holds them gives them back (VaultSession.giveBack). They hold no secret: signed
 // records with keys wrapped to their members, public keys and public recovery chains. Every reader
-// verifies them again, so damaged or changed ones open nothing.
-export type History<R, K> = { records: R[]; keys: Record<string, K>; recovery: Record<string, unknown[]> };
+// verifies them again, so damaged or changed ones open nothing. recovery holds the chains that prove a
+// key the records name was replaced; chains everybody's, from the first record.
+export type History<R, K> = { records: R[]; keys: Record<string, K>; recovery: Record<string, unknown[]>; chains?: Record<string, unknown[]> };
 export type Histories = {
   get(user: string, vault: string): Promise<unknown>;
   put(user: string, vault: string, history: unknown): Promise<void>;

@@ -19,7 +19,7 @@ func Generate(now time.Time) (Fixtures, error) {
 	if err != nil {
 		return Fixtures{}, err
 	}
-	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.places, g.cancelled, g.evidence, g.limits, g.recovery, g.kinds} {
+	for _, add := range []func() error{g.feed, g.record, g.rollover, g.publish, g.acks, g.restore, g.caps, g.intents, g.places, g.cancelled, g.evidence, g.limits, g.recovery, g.people, g.kinds} {
 		if err := add(); err != nil {
 			return Fixtures{}, err
 		}

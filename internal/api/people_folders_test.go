@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -349,6 +350,43 @@ func TestPeopleFolderAfterAnErasure(t *testing.T) {
 	if blobs := c.erased("usr_upmgr"); len(blobs) == 0 || c.count(`SELECT COUNT(*) FROM drive_vaults`) != 0 {
 		t.Fatalf("a folder nobody can open is still here (%d blobs)", len(blobs))
 	}
+}
+
+// A key that a restore lost comes back from the browser of any member once its owner is gone.
+func TestGivenKeysOfTheGone(t *testing.T) {
+	t.Parallel()
+	c := newPeopleVault(t)
+	keys, key := "/api/vaults/"+c.head.Vault+"/keys", "/api/vault-keys/usr_upmgr"
+	body := c.call(c.ed, "GET", key, nil, 200).Body.Bytes()
+	give := []byte(`{"keys":[{"user":"usr_upmgr","key":` + string(body) + `}]}`)
+	lose := `DELETE FROM drive_vault_user_keys WHERE user_id='usr_upmgr'`
+	execSQL(t, c.uploadVault, lose)
+	c.call(c.ed, "POST", keys, give, 204)
+	c.call(c.ed, "GET", key, nil, 404) // their own browser enrolls it again
+	c.erasureAsked("usr_upmgr")
+	c.call(c.ed, "POST", keys, []byte(`{"keys":[]}`), 400)
+	c.call(c.ed, "POST", keys, []byte(`{"keys":7}`), 400)
+	c.call(c.ed, "POST", keys, give, 204)
+	if got := c.call(c.ed, "GET", key, nil, 200).Body.Bytes(); !bytes.Equal(got, body) {
+		t.Fatalf("%s, want %s", got, body)
+	}
+}
+
+// The same on a server with one organization, for an account an administrator deleted.
+func TestGivenKeysOfADeletedAccount(t *testing.T) {
+	t.Parallel()
+	v := newUploadVault(t)
+	keys, key := "/api/vaults/"+v.head.Vault+"/keys", "/api/vault-keys/usr_upmgr"
+	body := v.call(v.ed, "GET", key, nil, 200).Body.Bytes()
+	give := []byte(`{"keys":[{"user":"usr_upmgr","key":` + string(body) + `}]}`)
+	execSQL(t, v, `DELETE FROM drive_vault_user_keys WHERE user_id='usr_upmgr'`)
+	v.call(v.ed, "POST", keys, give, 204)
+	v.call(v.ed, "GET", key, nil, 404)
+	if err := v.st.Users().DeleteUser(t.Context(), "usr_upmgr"); err != nil {
+		t.Fatal(err)
+	}
+	v.call(v.ed, "POST", keys, give, 204)
+	v.call(v.ed, "GET", key, nil, 200)
 }
 
 // A manager deletes the folder and takes it back; meanwhile it opens for nobody.
@@ -753,6 +791,63 @@ func TestMakingAPeopleFolder(t *testing.T) {
 	}
 	if code := mk(s.srv, s.mgrA, single, s.folderName(single, "Trip")); code != http.StatusForbidden {
 		t.Errorf("self-hosted: %d", code)
+	}
+}
+
+// Whoever makes a folder sees the first colleagues without typing, each with the address to tell two
+// people of one name apart. A server without people folders gives out neither.
+func TestPeopleToChooseFrom(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	execSQL(t, v, `UPDATE users SET email='mgr@acme.example' WHERE id='usr_upmgr'`, `UPDATE users SET email='' WHERE id='usr_upzed'`)
+	name := func(user string) (s string) {
+		if err := testdb.Open(t, v.cfg.Database).QueryRowContext(t.Context(), `SELECT username FROM users WHERE id='`+user+`'`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	addresses := func(st store.Store, user, q string) map[string]string {
+		t.Helper()
+		people, err := st.Drive().People(t.Context(), user, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, p := range people {
+			out[p.ID] = p.Address
+		}
+		return out
+	}
+	if got := addresses(v.st, "usr_upzed", ""); got["usr_upmgr"] != "mgr@acme.example" || got["usr_upzed"] != "" {
+		t.Errorf("without typing: %v", got)
+	}
+	if got := addresses(v.st, "usr_upmgr", ""); got["usr_upzed"] != name("usr_upzed") {
+		t.Errorf("without a mail address: %v", got)
+	}
+	if _, err := v.st.Drive().People(t.Context(), "usr_upmgr", "a"); !errors.Is(err, drive.ErrInvalid) {
+		t.Errorf("one letter: %v", err)
+	}
+	var out struct{ Members []drive.PeopleMember }
+	if err := json.Unmarshal(v.call(v.ed, "GET", peopleFolders+"/"+v.head.Vault+"/members", nil, 200).Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range out.Members {
+		if want := map[string]string{"usr_upmgr": "mgr@acme.example", "usr_upzed": name("usr_upzed")}[m.User]; m.Address != want {
+			t.Errorf("%s in the folder: %q, want %q", m.User, m.Address, want)
+		}
+	}
+	off := *v.cfg
+	off.Database.PeopleFolders = false
+	st, err := store.Open(t.Context(), off.Database, off.Security.EncryptionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.Drive().People(t.Context(), "usr_upzed", ""); !errors.Is(err, drive.ErrInvalid) {
+		t.Errorf("switched off, without typing: %v", err)
+	}
+	if got := addresses(st, "usr_upzed", name("usr_upmgr")); len(got) != 1 || got["usr_upmgr"] != "" {
+		t.Errorf("switched off: %v", got)
 	}
 }
 

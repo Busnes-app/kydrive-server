@@ -560,9 +560,10 @@ describe('vault config', () => {
   it('keeps the rollback trust the server sends, and only well-formed fields', () => {
     const base = { enabled: true, witness_key: 'wk', origin: 'https://drive.example.test' };
     expect(vaultConfigFrom({ ...base, deployment: 'd1', notice_keys: ['nk'], seen_witness_key: 'sk', identity_origin: ORIGIN }))
-      .toEqual({ ...base, deployment: 'd1', notice_keys: ['nk'], seen_witness_key: 'sk', identity_origin: ORIGIN });
+      .toEqual({ ...base, deployment: 'd1', notice_keys: ['nk'], seen_witness_key: 'sk', identity_origin: ORIGIN, people_folders: false });
     expect(vaultConfigFrom({ ...base, deployment: 1, notice_keys: [1], seen_witness_key: '', identity_origin: null }))
-      .toEqual({ ...base, deployment: undefined, notice_keys: undefined, seen_witness_key: undefined, identity_origin: undefined });
+      .toEqual({ ...base, deployment: undefined, notice_keys: undefined, seen_witness_key: undefined, identity_origin: undefined, people_folders: false });
+    expect(vaultConfigFrom({ ...base, people_folders: true })?.people_folders).toBe(true);
     expect(vaultConfigFrom({ ...base, enabled: false })).toBeNull();
     expect(vaultConfigFrom({ ...base, witness_key: '' })).toBeNull();
   });

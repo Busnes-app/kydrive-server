@@ -201,7 +201,9 @@ and the WebAssembly adapter.
   chose: no code may fill it in from a server's list.
 - `CreatePeopleFolder` makes the first record of a people folder and its `vault.FolderName` together;
   `RenamePeopleFolder` signs a new name against the open head, and `OpenFolderName` opens one only
-  when a manager in the verified history signed it (`foldername_test.go`).
+  when a manager in the verified history signed it (`foldername_test.go`). `FolderName` reads the name
+  of a folder beside the open one, from its verified history without a checkpoint: for a list only.
+  `vaulttest/people.go` has the conformance scenarios of such a folder.
 - `verifyHistory` looks up each pair of person and key once per call. Every record names all
   members, so doing it per record made 97 records of up to 49 members cost 0.8 s in WebAssembly,
   not 0.14 s.

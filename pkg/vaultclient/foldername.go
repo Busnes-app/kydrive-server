@@ -79,3 +79,19 @@ func (b *Session) OpenFolderName(n vault.FolderName) (string, error) {
 	}
 	return string(name), nil
 }
+
+// FolderName reads the name of a people folder that is not open, for a list of folders, and leaves
+// the open one as it is. No witness was asked, so opening the folder may still refuse it.
+func (b *Session) FolderName(in HistoryInput, n vault.FolderName) (string, error) {
+	verified, err := b.verifyHistory(in)
+	if err != nil {
+		return "", err
+	}
+	open, err := b.unwrap(verified)
+	if err != nil {
+		return "", err
+	}
+	other := *b
+	other.active = open
+	return other.OpenFolderName(n)
+}

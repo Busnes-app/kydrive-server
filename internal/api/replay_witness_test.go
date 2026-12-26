@@ -127,6 +127,14 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	if got := replay(mgr, batches[0], 200); got.Restored || got.Head != removed {
 		t.Fatalf("confirmed replay = %+v, want %+v", got, removed)
 	}
+	given := func(want string) { // which records came back, and on whose word
+		t.Helper()
+		var got string
+		if err := db.QueryRowContext(ctx, `SELECT MAX(CASE WHEN sequence=1 THEN replayed END)||' '||MAX(CASE WHEN sequence=2 THEN replayed END)||' '||MAX(CASE WHEN sequence=3 THEN replayed END) FROM drive_vault_records`).Scan(&got); err != nil || got != want {
+			t.Fatalf("records given back: %q (%v), want %q", got, err, want)
+		}
+	}
+	given("0 0 2") // the witness doesn't know the third
 
 	// KyDrive serves the removal with its receipt again; forwarding it brings the witness up.
 	var history struct {
@@ -193,6 +201,7 @@ func TestVaultReplayAfterCoordinatedRestore(t *testing.T) {
 	if got := replay(mgr, batches[0], 200); got.Restored || got.Head != removed {
 		t.Fatalf("confirmed replay to the witness's head = %+v", got)
 	}
+	given("0 0 1")
 }
 
 // High #1 (review r2): ConfirmHead binds confirmation to an explicit target head. An empty

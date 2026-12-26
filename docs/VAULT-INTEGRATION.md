@@ -294,6 +294,23 @@ everybody else with 409, as only a manager's device can confirm or restart it.
   the vault, and the removal applies once the true log is installed. An empty replay clears
   the mark only when the staged tip is the witness's head. The normal commit's target-key
   checks do not apply.
+- A replay brings back records, not public keys. A living member's own device enrolls theirs again.
+  For somebody whose account is gone, `POST /api/vaults/{id}/keys` takes
+  `{"keys":[{"user","key","chain"}]}` (at most 64, one for each person) from any member once the
+  history is back: `chain` holds the person's public recovery records up to `key`, and the vault's
+  records have to name one of its keys. Without a chain, `key` has to be the newest one they name.
+  The server stores what it lacks, without a recovery copy, and passes over everything else: keys of
+  people with an account, keys the records don't name, chains that aren't signed or don't join what
+  it has, and a later record on its own that joins nothing. The web app sends them after a replay,
+  and whenever it had to use a key it kept itself. For that it keeps everybody's records from the
+  first one on, unless there are more than 256.
+- Some limits. A key given without its chain is the newest that one vault names; if another vault
+  names a newer one, that one fits only together with a chain that holds both. Records that a
+  manager confirmed past the head of a witness that lost heads too name nobody here
+  (`drive_vault_records.replayed` = 2): that manager could have made them. A key that such a record
+  brought first counts for nobody in later records either. That mark is missing (1 instead of 2) on
+  records taken back so before the release that has this route, and on those that a second restore
+  lost together with their mark, if the witness knows them by then.
 - A checkpoint stamped with a witness restore newer than any the vault's own state recorded
   (`restored_ms`; KyDrive keeps the newest stamp each vault saw while not restored) means the
   witness may have lost heads together with KyDrive: its head cannot say which is newest. Then
@@ -412,21 +429,41 @@ replica can't add to such a folder (the database refuses it), but it knows neith
 which folder is deleted. Switched off again, nobody makes a folder or gets into one; the
 folders that exist go on.
 
-- **Leaving:** whoever leaves can open nothing more, also in an editor that is open. They still know the
-  key, so from then on the others only read, until a manager's page has made a new key without
-  them. The same holds when an account is erased. The only manager must choose another one before
-  leaving. When the last person leaves, the folder is deleted.
+The sidebar lists them under **Shared folders**. **New shared folder** asks for a name and the people in
+it, all encrypted before anything leaves the browser.
+
+- **Letting somebody in** always takes a manager's click beside that person's name, address and key
+  number. The browser signs for exactly the key it showed. It never lets in a person for whom it has seen
+  another key, and it adds or raises nobody by itself, whatever the server lists. Somebody who was chosen
+  with a new folder and couldn't be added is kept with the key they were chosen with; if another one is
+  shown later, a manager confirms it first, and gives the role again. Name and address come
+  from the server, so only comparing safety numbers proves who somebody is. Someone who never opened
+  Drive has no key yet and must open it once first.
+- **Removing somebody** makes a new key in the same step. They keep what they already had. **Removed** is
+  said only when the witness has signed the new list.
+- **Leaving:** whoever leaves can open nothing more, also in an editor that is open. They still know
+  the key, so from then on the others only read, until a manager's page has made a new key without
+  them, which it does by itself as soon as one opens the folder; it says whom it took out. The same
+  holds when an account is erased. An upload that was under way waits for the new key and is encrypted
+  again with it; it ends if its page leaves the folder or if nobody manages the folder any more. If its
+  page was closed meanwhile, the folder says which file to choose again. A paused or disabled account
+  keeps its place. The only manager must choose another one before leaving. When the last person
+  leaves, the folder is deleted.
 - **Without a manager** (the account was erased): the folder stays open for reading. Somebody has to copy
   the files into a new folder. Name a second manager in time.
 - **Deleting:** a manager deletes a folder and can take it back until the server's trash age is over.
   After a restore that time starts again.
 - **Storage:** the folder counts towards the organization's storage and in nobody's My files.
+- **Limits:** an account can be in 256 encrypted folders and workspaces together. The first try to open a
+  folder on a new device asks whether to go on, as for a workspace.
 - **After a restore:** nobody can leave or delete the folder before its list of members is back. Any
-  member can open it again for reading, if nothing that a member signed is missing. Saving waits until a manager has confirmed who is in it: whoever left or was removed after the
-  backup may be in it again, and the server can't know. The confirmation names the list by the hash of
-  its signed head (`feed/confirm` with `members`) and is refused if that list has changed meanwhile.
-  Accepting lost files doesn't replace it. Without a manager the folder stays readable, and nobody can
-  save in it.
+  member can open it again for reading, if nothing that a member signed is missing. Saving waits until
+  a manager has confirmed who is in it: whoever left or was removed after the backup may be in it
+  again, and the server can't know. The confirmation names the list by the hash of its signed head
+  (`feed/confirm` with `members`) and is refused if that list has changed meanwhile. A manager's page
+  shows the list, with **Remove** beside each person, and **These people are right**; until then nobody
+  can be added, get another role or rename the folder. Accepting lost files doesn't replace it. Without
+  a manager the folder stays readable, and nobody can save in it.
 
 ### Record caps
 

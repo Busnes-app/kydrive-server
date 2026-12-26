@@ -25,11 +25,16 @@ import { When } from '../components/When';
 import { names } from '../brand';
 import { EncryptedDrive } from '../vault/EncryptedDrive';
 import { OtherVault } from '../vault/OtherVault';
-import { vaultConfigFrom } from '../vault/client';
+import { DeviceWiped, onDeviceWiped, vaultConfigFrom } from '../vault/client';
 import { knownVault } from '../vault/known';
-import type { VaultConfig } from '../vault/client';
+import type { FolderList } from '../vault/DownloadAll';
+import { DeletedFolder, NewFolder, asWorkspace, loadFolders, titleOf } from '../vault/people';
+import type { PeopleFolder, VaultConfig, VaultSession } from '../vault/client';
 
 export type { Workspace } from './drive/client';
+
+// SharedFolders are the folders people share with this account; make says if it can make one.
+export type SharedFolders = { folders: PeopleFolder[]; make: boolean };
 
 export type DocumentKind = 'whiteboard';
 export const extensions: Record<DocumentKind, string> = { whiteboard: 'excalidraw' };
@@ -79,7 +84,8 @@ const isPermission = (v: unknown): v is Permission => record(v) && ['workspace',
 
 // hosted: the server stores only end-to-end encrypted files (settings e2e_only) and refuses the
 // plaintext upload, download, document and guest-link routes, so only the vault view is offered.
-export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, userId, hosted = false }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean; userId?: string; hosted?: boolean }) {
+export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelectWorkspace, openInNewTab, userId, hosted = false, people = null, onPeopleChange, makingFolder = false, onMakingFolder }: { admin: boolean; workspaces: Workspace[]; onWorkspacesChange: (workspaces: Workspace[]) => void; selected: string; onSelectWorkspace: Dispatch<SetStateAction<string>>; openInNewTab: boolean; userId?: string; hosted?: boolean;
+  people?: SharedFolders | null; onPeopleChange?: (people: SharedFolders) => void; makingFolder?: boolean; onMakingFolder?: (making: boolean) => void }) {
   const fileTarget = openInNewTab ? { target: '_blank', rel: 'noreferrer' } : {};
   const [newDocument, setNewDocument] = useState<{ kind: DocumentKind; name: string } | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -120,6 +126,40 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   // Workspaces whose vault binding was refused because they hold plaintext files (start empty).
   const [plaintext, setPlaintext] = useState<Set<string>>(new Set());
   const current = workspaces.find(w => w.id === selected);
+  // The folders people share are listed once this browser's key is unlocked: every request is signed.
+  const [vault, setVault] = useState<VaultSession | null>(null);
+  const joined = useRef<{ id: string; names: string[]; missing: string } | null>(null); // who came in as a folder was made, said once
+  const [farewell, setFarewell] = useState('');
+  const shared = people?.folders.find(f => f.id === selected);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const make = vaultConfig?.people_folders === true;
+  const [wiped, setWiped] = useState(false);
+  // A wiped device keeps no names on the screen, whichever request heard of it; the folder that is open
+  // stays, to say what happened.
+  const unlocked = (s: VaultSession | null) => {
+    setVault(s); setWiped(!s);
+    if (s) return;
+    joined.current = null; setFarewell(''); onMakingFolder?.(false);
+    if (people) onPeopleChange?.({ make: false, folders: people.folders.filter(f => f.id === selected).map(f => ({ ...f, name: '' })) });
+  };
+  const forgetAll = useRef(unlocked);
+  forgetAll.current = unlocked;
+  useEffect(() => onDeviceWiped(() => forgetAll.current(null)), []);
+  const [folderList, setFolderList] = useState<FolderList>(hosted ? 'loading' : 'listed');
+  const loadShared = useCallback(async () => {
+    if (!hosted || !vault) return;
+    let listed = false;
+    try { await loadFolders(vault, folders => { listed = true; if (mounted.current) onPeopleChange?.({ folders, make }); }); }
+    finally { if (mounted.current) setFolderList(was => listed || was === 'listed' ? 'listed' : 'failed'); }
+  }, [hosted, vault, make, onPeopleChange]);
+  useEffect(() => { void loadShared().catch(() => {}); }, [loadShared, selected]);
+  // A folder that is no longer listed was deleted, or somebody took this account out of it.
+  const opened = useRef<PeopleFolder | null>(null);
+  useEffect(() => {
+    if (shared) { if (opened.current?.id !== shared.id) setFarewell(''); opened.current = shared; }
+    else if (people && opened.current?.id === selected) { setFarewell(`You are no longer in “${titleOf(opened.current)}”.`); opened.current = null; onSelectWorkspace(''); }
+  }, [people, selected]);
   const path = breadcrumb(folders, parent);
   const pageTitle = view === 'settings' ? 'Workspace settings' : trash ? 'Trash' : path.at(-1)?.name ?? current?.name ?? 'Workspaces';
   const visibleFolders = trash ? folders : folders.filter(d => d.parent === parent);
@@ -391,10 +431,22 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
     return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>
       <div className="panel drive-empty"><FolderOpen size={32} aria-hidden="true" /><h3>{title}</h3><p>{body}</p></div></section>;
   }
-  if (current?.role && (hosted || userId && encrypted)) {
-    return vaultConfig && userId ? <EncryptedDrive workspace={current} workspaces={workspaces} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === current.id}
-      onBound={reload}
-      onPlaintext={() => { setPlaintext(p => new Set(p).add(current.id)); void reload().catch(() => {}); }} /> : <section className="page drive-page"><p role="status">Loading…</p></section>;
+  const shownWorkspace: Workspace | undefined = shared ? asWorkspace(shared)
+    : current?.role && (hosted || userId && encrypted) ? current : undefined;
+  if (shownWorkspace) {
+    if (!vaultConfig || !userId) return <section className="page drive-page"><p role="status">Loading…</p></section>;
+    return <>
+      {farewell && <div style={{ marginBottom: '1rem' }}><Alert tone="info">{farewell} <button className="btn-link" onClick={() => setFarewell('')}>Close</button></Alert></div>}
+      {shared?.deleted && wiped ? <section className="page drive-page"><Alert>{new DeviceWiped().message}</Alert></section>
+        : shared?.deleted && vault ? <DeletedFolder session={vault} folder={shared} onRestored={() => { setFarewell(''); void loadShared().catch(() => {}); }} />
+        : <EncryptedDrive workspace={shownWorkspace} workspaces={[...workspaces, ...(people?.folders ?? []).filter(f => !f.deleted).map(asWorkspace)]} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === shownWorkspace.id} folderList={folderList} onUnlocked={unlocked}
+          shared={shared && { folder: shared, joined: () => { const at = joined.current; joined.current = null; return at?.id === shared.id ? at : null; }, reload: loadShared, onNewFolder: make ? () => onMakingFolder?.(true) : undefined,
+            onOut: note => { opened.current = null; setFarewell(note); onSelectWorkspace(''); void loadShared().catch(() => {}); } }}
+          onBound={reload}
+          onPlaintext={() => { setPlaintext(p => new Set(p).add(shownWorkspace.id)); void reload().catch(() => {}); }} />}
+      {makingFolder && vault && <NewFolder session={vault} onClose={() => onMakingFolder?.(false)}
+        onMade={(id, names, missing) => { joined.current = { id, names, missing }; onMakingFolder?.(false); setFarewell(''); void loadShared().catch(() => {}).then(() => onSelectWorkspace(id)); }} />}
+    </>;
   }
   const vaultNote = vaultConfig && current?.role && !current.vault ? 'This workspace already holds files that are not end-to-end encrypted, so it stays as it is.' : '';
   if (current?.vault && vaultConfig === null) return <section className="page drive-page"><header className="ky-page-head drive-head"><div><h1 className="ky-page-title">{current.name}</h1></div></header>

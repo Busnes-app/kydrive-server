@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, Archive, Folder, FolderCog, LogOut, Server, Users } from 'lucide-react';
+import { Activity, Archive, Folder, FolderCog, FolderPlus, LogOut, Server, Users } from 'lucide-react';
 import { SHARED_WITH_ME, bytes } from '../pages/drive/client';
 import type { Workspace } from '../pages/Drive';
 import mitLicenseText from '../mit.txt?raw';
@@ -27,6 +27,9 @@ interface AppHeaderProps {
   workspaces: Workspace[];
   selectedWorkspace: string;
   onWorkspaceSelect: (id: string) => void;
+  /** Folders that people share with this account, and the way to make one. */
+  folders?: { id: string; name: string }[];
+  onNewFolder?: () => void;
   version?: string;
   apps?: SuiteApp[];
   children?: React.ReactNode;
@@ -64,7 +67,7 @@ export function StorageBar({ used, quota }: { used: number; quota: number }) {
 }
 
 /** The ky-ui app frame: sidebar (a sticky header on phones) around the page in `children`. */
-export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false, activeTab, onTabChange, user, onLogout, workspaces, selectedWorkspace, onWorkspaceSelect, version, apps = [], children }) => {
+export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false, activeTab, onTabChange, user, onLogout, workspaces, selectedWorkspace, onWorkspaceSelect, folders = [], onNewFolder, version, apps = [], children }) => {
   const navRef = useRef<HTMLElement>(null);
   const aboutRef = useRef<HTMLDialogElement>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -126,6 +129,9 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false,
           <p className="ky-nav-section">Personal</p>
           {workspaces.filter(w => w.kind === 'personal').map(w => item(w.id, 'My files', Folder, drive(w.id), () => onWorkspaceSelect(w.id)))}
           {item(SHARED_WITH_ME, 'Shared with me', Users, drive(SHARED_WITH_ME), () => onWorkspaceSelect(SHARED_WITH_ME))}
+          {(folders.length > 0 || onNewFolder) && <p className="ky-nav-section">Shared folders</p>}
+          {folders.map(f => item(f.id, f.name, Folder, drive(f.id), () => onWorkspaceSelect(f.id)))}
+          {onNewFolder && item('new-shared-folder', 'New shared folder', FolderPlus, false, onNewFolder)}
           {workspaces.some(w => w.kind === 'shared') && <p className="ky-nav-section">Shared workspaces</p>}
           {workspaces.filter(w => w.kind === 'shared').map(w => item(w.id, w.name, Folder, drive(w.id), () => onWorkspaceSelect(w.id)))}
           {user.role === 'admin' && <><p className="ky-nav-section">Administration</p>{tabs(adminItems)}</>}
