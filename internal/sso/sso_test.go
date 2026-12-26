@@ -337,7 +337,8 @@ func TestKySignOnWebhookMFAResetRepeats(t *testing.T) {
 }
 
 // With the time of the reset (ky_event_at) a delivery that comes late, or is sent again by hand under
-// another ID, ends what the reset was for and nothing newer. Any other value means the delivery's time.
+// another ID, ends what the reset was for, with 10 s for the difference between KyIdentity's clocks, and
+// nothing newer. Any other value means the delivery's time, without the 10 s.
 func TestKySignOnWebhookMFAResetTime(t *testing.T) {
 	t.Parallel()
 	client, st := webhookClient(t)
@@ -373,14 +374,14 @@ func TestKySignOnWebhookMFAResetTime(t *testing.T) {
 	for _, l := range []struct {
 		hash   string
 		issued time.Time
-	}{{"before", at.Add(-time.Minute)}, {"same second", at}, {"after", at.Add(time.Second)}} {
+	}{{"before", at.Add(-time.Minute)}, {"same second", at}, {"9 s after", at.Add(9 * time.Second)}, {"10 s after", at.Add(10 * time.Second)}, {"11 s after", at.Add(11 * time.Second)}} {
 		if err := login(l.hash, l.issued); err != nil {
 			t.Fatal(err)
 		}
 	}
 	left := func(when string, want ...string) {
 		t.Helper()
-		for _, hash := range []string{"before", "same second", "after"} {
+		for _, hash := range []string{"before", "same second", "9 s after", "10 s after", "11 s after"} {
 			_, err := st.Sessions().GetSession(ctx, hash)
 			if (err == nil) != slices.Contains(want, hash) {
 				t.Errorf("%s: %s: %v", when, hash, err)
@@ -388,13 +389,15 @@ func TestKySignOnWebhookMFAResetTime(t *testing.T) {
 		}
 	}
 	reset("late", unix(at))
-	left("a late delivery", "after")
+	left("a late delivery", "11 s after")
 	reset("by hand", unix(at))
-	left("sent again by hand", "after")
-	if err := login("before again", at); !errors.Is(err, store.ErrSSOSessionEnded) {
-		t.Errorf("a sign-in from the reset's own second: %v", err)
+	left("sent again by hand", "11 s after")
+	for _, after := range []time.Duration{0, 9 * time.Second} {
+		if err := login("again", at.Add(after)); !errors.Is(err, store.ErrSSOSessionEnded) {
+			t.Errorf("a sign-in from %s after the reset that arrives now: %v", after, err)
+		}
 	}
-	for i, value := range []string{"", "null", `"soon"`, "0", "-5", "1.5", unix(sent.Add(time.Hour))} {
+	for i, value := range []string{"", "null", `"soon"`, "0", "-5", "1.5", unix(sent.Add(11 * time.Second)), unix(sent.Add(time.Hour))} {
 		hash := "value " + strconv.Itoa(i)
 		// Each of these resets counts from its delivery, so only a sign-in from after it gets in.
 		reset(hash, value)
@@ -405,6 +408,17 @@ func TestKySignOnWebhookMFAResetTime(t *testing.T) {
 	}
 	if err := login("new", sent.Add(time.Second)); err != nil {
 		t.Errorf("signed in after all of them: %v", err)
+	}
+	// The server that signs the message can be behind the one that handled the reset.
+	reset("signed by a server that is behind", unix(sent.Add(5*time.Second)))
+	if _, err := st.Sessions().GetSession(ctx, "new"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("signed in before a reset from a server that is ahead: %v", err)
+	}
+	if err := login("14 s", sent.Add(14*time.Second)); !errors.Is(err, store.ErrSSOSessionEnded) {
+		t.Errorf("signed in 9 s after that reset: %v", err)
+	}
+	if err := login("16 s", sent.Add(16*time.Second)); err != nil {
+		t.Errorf("signed in 11 s after that reset: %v", err)
 	}
 }
 
