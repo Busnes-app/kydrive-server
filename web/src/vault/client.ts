@@ -624,7 +624,7 @@ export class VaultSession {
   }
 
   // createKey makes the account's key, keeps it sealed under the passphrase in this browser,
-  // enrolls its public half and registers a recovery key, which it returns to show once.
+  // and registers it with a recovery key, which it returns to show once.
   async createKey(passphrase: string): Promise<string | null> {
     if (passphrase.length < 12) throw new Error('Choose a passphrase of at least 12 characters.');
     const sealed = this.b.call<string>('createKey', passphrase);
@@ -634,17 +634,16 @@ export class VaultSession {
     return this.finish();
   }
 
-  // enroll publishes the key's public half unless the server already holds it, so an
-  // enrollment cut short is finished by the next unlock.
-  private async enroll() {
-    const key = this.b.call<Key>('publicKey');
+  // isEnrolled: the server has this browser's key; it throws for another one.
+  private async isEnrolled(): Promise<boolean> {
     const current = await this.request('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
-    if (current.status === 404) await this.api('PUT', '/api/vault-keys', key);
-    else await response(current);
-    await this.checkEnrolled(key);
+    if (current.status === 404) return false;
+    this.matches(await response(current), this.b.call<Key>('publicKey'));
+    return true;
   }
 
-  // registerRecovery keeps the new recovery key and its exact registration, sealed to the
+  // registerRecovery sends the account's key and its recovery key in one request, so the server has
+  // both or neither; a key that an earlier version enrolled alone gets its recovery key. It keeps the new recovery key and its exact registration, sealed to the
   // account's key, until the server acknowledges it: a reply lost after the commit resumes with
   // the same key on the next unlock (the server takes the same registration again). Without a keyring,
   // which holds it, it stays here until the person confirms that they saved it (recoverySaved), so a
@@ -652,6 +651,7 @@ export class VaultSession {
   // or the server can't take it now and may not have it any more, so there is nothing to confirm yet.
   // Also null with a keyring: it holds the key, so there is nothing to save.
   private async registerRecovery(): Promise<string | null> {
+    const enrolled = await this.isEnrolled();
     const pending = localStorage.getItem(pendingName(this.user)), sent = pending?.startsWith(SENT) ?? false;
     const sealed = sent ? pending!.slice(SENT.length) : pending === '1' ? null : pending;
     const made = this.b.call<{ recovery: string; upload: unknown; sealed: string }>('recoveryCreate', { Sealed: sealed });
@@ -659,8 +659,10 @@ export class VaultSession {
     if (!sent) localStorage.setItem(pendingName(this.user), made.sealed);
     const upload = this.keys ? { ...(made.upload as object), keyring_envelope: toBase64(await this.keys.seal('recovery', new TextEncoder().encode(made.recovery))) } : made.upload;
     try { await this.api('POST', '/api/vault-recovery', upload); } catch (e) {
+      // Refused: another browser set up first, and its key is the account's now.
+      if (!enrolled && e instanceof HttpError && e.status === 409) await this.checkEnrolled(this.b.call<Key>('publicKey'));
       if (!sent || !(e instanceof HttpError)) throw e;
-      if (e.status === 429) return !this.keys && await this.serverHasRecovery(made.upload) ? made.recovery : null; // too many reloads
+      if (e.status === 429 && enrolled) return !this.keys && await this.serverHasRecovery(made.upload) ? made.recovery : null; // too many reloads
       if (e.status !== 409) throw e;
       this.recoverySaved();
       return null;
@@ -678,8 +680,8 @@ export class VaultSession {
   // recoverySaved forgets the recovery key here once the person has it.
   recoverySaved() { localStorage.removeItem(pendingName(this.user)); }
 
-  private async checkEnrolled(key: Key) {
-    const enrolled = await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`);
+  private async checkEnrolled(key: Key) { this.matches(await this.api('GET', `/api/vault-keys/${encodeURIComponent(this.user)}`), key); }
+  private matches(enrolled: unknown, key: Key) {
     if (!isKey(enrolled) || enrolled.recipient !== key.recipient || enrolled.signing !== key.signing) throw new OtherKey();
   }
 
@@ -702,7 +704,7 @@ export class VaultSession {
   // to show without a keyring (registerRecovery). Asked twice at once, it runs once.
   private finishing?: Promise<string | null>;
   finish(): Promise<string | null> {
-    return this.finishing ??= this.enroll().then(() => this.registerRecovery()).finally(() => { this.finishing = undefined; });
+    return this.finishing ??= this.registerRecovery().finally(() => { this.finishing = undefined; });
   }
 
   // unlockReading opens the account's key for an export-only sign-in. This browser's link belongs to

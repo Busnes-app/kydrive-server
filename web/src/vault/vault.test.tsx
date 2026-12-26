@@ -100,7 +100,7 @@ describe('vault client', () => {
       for (const f of forms) expect(seen.includes(f), `${r.method} ${r.url} carries ${f}`).toBe(false);
     }
     // The flow really used the routes that carry ciphertext, names and keys.
-    for (const k of ['PUT /api/vault-keys', 'POST /api/vault-recovery', 'POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id',
+    for (const k of ['POST /api/vault-recovery', 'POST /api/vaults/:id/files/:id/uploads', 'PUT /api/vault-uploads/:id',
       'POST /api/vault-uploads/:id/complete', 'POST /api/vaults/:id/items/:id', 'GET /api/vaults/:id/files/:id/versions/1']) expect(kinds).toContain(k);
   });
 
@@ -958,12 +958,38 @@ describe('vault client', () => {
   it('finishes an enrollment cut short at the next unlock', async () => {
     const s = new VaultSession('u1', config, fake.bridge);
     await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
-    fake.failKeyPut = true;
+    fake.failRecoveryPost = true;
     await expect(s.createKey(PASSPHRASE)).rejects.toThrow();
     expect(fake.keys.has('u1')).toBe(false);
     const reloaded = new VaultSession('u1', config, fake.bridge);
     expect(await reloaded.unlock(PASSPHRASE)).toBe(RECOVERY);
     expect(fake.keys.get('u1')).toEqual({ recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+  });
+
+  it('gets a recovery key for a key that an earlier version enrolled alone', async () => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    fake.failRecoveryPost = true;
+    await expect(s.createKey(PASSPHRASE)).rejects.toThrow();
+    fake.keys.set('u1', { recipient: 'age1pqpublic', signing: 'c2lnbmluZw==' });
+    expect(await new VaultSession('u1', config, fake.bridge).unlock(PASSPHRASE)).toBe(RECOVERY);
+    expect(fake.recoveryPosts).toHaveLength(1);
+  });
+
+  // Two browsers set up at once: the second learns that the account's key is another one, also when
+  // the first was quicker only after it had looked.
+  it.each([['before it looks', true], ['after it looked', false]])('refuses its key when another browser set up first, %s', async (_, before) => {
+    const s = new VaultSession('u1', config, fake.bridge);
+    await s.link(body => fake.fetch('/api/devices/approve', { method: 'POST', body: JSON.stringify(body) }).then(r => r.json()));
+    const theirs = { recipient: 'age1pqother', signing: 'b3RoZXI=' };
+    if (before) fake.keys.set('u1', theirs);
+    else vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/vault-recovery') fake.keys.set('u1', theirs);
+      return fake.fetch(input, init);
+    });
+    await expect(s.createKey(PASSPHRASE)).rejects.toThrow('does not match this browser');
+    expect(fake.keys.get('u1')).toEqual(theirs);
+    expect(fake.recoveryPosts).toHaveLength(0);
   });
 
   it('shows a recovery key again after a reload, until the person says it is saved', async () => {

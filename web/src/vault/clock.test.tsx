@@ -804,7 +804,7 @@ async function setUp(id: string) {
 }
 const passphrase = (...labels: string[]) => { for (const l of labels) fireEvent.change(screen.getByLabelText(l), { target: { value: PASSPHRASE } }); };
 it.each([
-  ['enrolling the key', (url: string, method: string) => method === 'PUT' && url === '/api/vault-keys'],
+  ['looking up its key', (url: string, method: string) => method === 'GET' && url === '/api/vault-keys/u1'],
   ['registering the recovery key', (url: string, method: string) => method === 'POST' && url === '/api/vault-recovery'],
 ])('finishes a setup that the clock stopped at %s, and shows the recovery key', async (_, at) => {
   await setUp(at.toString());
@@ -824,7 +824,7 @@ it.each([
   expect(approvals()).toBe(1);
   fireEvent.click(screen.getByRole('button', { name: 'I saved my recovery key' }));
   await waitFor(() => expect(fake.records.size).toBe(1));
-  expect(fake.requests.filter(r => r.method === 'PUT' && r.url === '/api/vault-keys')).toHaveLength(1);
+  expect(new Set(fake.recoveryPosts).size).toBe(1); // the same registration, however often it is asked
 });
 
 it('gives a form back as it was filled in when the key did not open yet', async () => {

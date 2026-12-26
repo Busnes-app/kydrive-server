@@ -56,7 +56,8 @@ export class FakeVault {
   recoveryBody: { keyring_envelope?: string } | null = null;
   // loseRecoveryReply commits the next registration, then drops its reply.
   loseRecoveryReply = false;
-  failKeyPut = false;
+  // failRecoveryPost drops the next registration before the server has it.
+  failRecoveryPost = false;
   // badRecoveryCopy makes recoveryRestore refuse, as a copy the recovery key does not open.
   badRecoveryCopy = false;
   // restoreAs makes recoveryRestore yield a key of that account (a recovery copy of someone else).
@@ -433,7 +434,7 @@ export class FakeVault {
       case 'recoveryCreate': {
         // A sealed pending copy gives back the same key and registration; else a new one.
         const n = input?.Sealed ? Number(dec.decode(fromBase64(String(input.Sealed))).replace('pending-', '')) : ++this.recoveries;
-        return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
+        return { recovery: n === 1 ? RECOVERY : `${RECOVERY}-${n}`, upload: { record: { user: this.user, sequence: n, key: this.bridge.call('publicKey') }, copy: toBase64(enc.encode('age-ciphertext')) }, sealed: toBase64(enc.encode(`pending-${n}`)) };
       }
       // As the adapter: only while it holds no key.
       case 'recoveryRestore': {
@@ -612,11 +613,12 @@ export class FakeVault {
     if (path === '/api/devices/approve') return json({ redirect: `${location.origin}/?code=c0de&state=${text().state}` });
     if (path === '/api/vault-browser/token') return json({ token: 'kyd_token', user_id: this.user, org_id: 'o1' });
     if ((m = path.match(/^\/api\/vault-keys\/(.+)$/))) { const k = this.keys.get(decodeURIComponent(m[1])); return k ? json(k) : json({ error: 'Not found' }, 404); }
-    if (path === '/api/vault-keys' && method === 'PUT') {
-      if (this.failKeyPut) { this.failKeyPut = false; throw new TypeError('network'); }
-      this.keys.set(this.user, text()); return json(null, 204);
-    }
     if (path === '/api/vault-recovery' && method === 'POST') {
+      if (this.failRecoveryPost) { this.failRecoveryPost = false; throw new TypeError('network'); }
+      // As drive.CommitVaultRecovery: it enrols the key of an account that has none.
+      const { key } = (text() as unknown as { record: { key: { recipient: string; signing: string } } }).record, now = this.keys.get(this.user);
+      if (now && JSON.stringify(now) !== JSON.stringify(key)) return json({ error: 'Vault state conflict' }, 409);
+      this.keys.set(this.user, key);
       this.recoveryPosts.push(dec.decode(body));
       this.recoveryBody = JSON.parse(dec.decode(body)) as { keyring_envelope?: string };
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
