@@ -49,7 +49,7 @@ func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user
 		s.vaultError(w, vault.ErrInvalid)
 		return
 	}
-	if err := s.store.Drive().BindVaultWorkspace(r.Context(), user, r.PathValue("id"), in.Workspace); err != nil {
+	if err := s.store.Drive().BindVaultWorkspace(r.Context(), s.stagingRoot(), user, r.PathValue("id"), in.Workspace); err != nil {
 		s.vaultError(w, err)
 		return
 	}

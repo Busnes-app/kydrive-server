@@ -80,7 +80,7 @@ func (s *Server) driveAppendUpload(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		u, err = s.store.Drive().AppendUpload(r.Context(), s.stagingRoot(), user, id, start, end-start+1, r.Body)
 	}
-	if errors.Is(err, drive.ErrConflict) {
+	if errors.Is(err, drive.ErrConflict) && !errors.Is(err, drive.ErrEncrypted) {
 		if u, err = s.store.Drive().Upload(r.Context(), user, id); err == nil {
 			w.Header().Set("Upload-Offset", strconv.FormatInt(u.Received, 10))
 			err = drive.ErrConflict

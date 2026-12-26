@@ -382,6 +382,7 @@ own origin is the vault browser origin: the browser links with the PKCE approval
 - `PUT /api/vaults/{id}/workspace` `{"workspace": "<id>"}`: binds a vault with no versions,
   uploads or editor bindings to a workspace with no files that the caller manages, in the same
   org, for good. The vault's quota moves to the workspace. Audited `vault.bind_workspace`.
+  Unfinished uploads of files that are not encrypted are cancelled, and what was sent of them is deleted.
 - `GET /api/vaults/{id}/workspace-members`: the workspace's entitled accounts, groups expanded,
   with workspace roles. `gone` names the vault's members whose account was
   erased or, on a self-hosted server, deleted. A record with a new vault key is answered 409 while it wraps that key for one of them, unless it removes one:
@@ -392,7 +393,7 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   restore the list is that of the backup.
 - In a bound vault a membership record never adds someone without workspace access or gives a
   vault role above the workspace role, and only a workspace manager signs one. A member who
-  loses access keeps only the records. The workspace refuses plaintext with 409.
+  loses access keeps only the records. The workspace refuses plaintext with 409 and the code `workspace_encrypted`.
 - Deleting a bound workspace is always recoverable; purging it deletes the vault.
 
 ### Record caps

@@ -520,7 +520,7 @@ func TestDeletedMemberComesOutFirst(t *testing.T) {
 }
 
 // TestBoundWorkspaceRefusesPlaintext: every plaintext way into a bound workspace answers 409
-// "This workspace is end-to-end encrypted"; the vault's ciphertext still goes in.
+// "This workspace is end-to-end encrypted" with the code workspace_encrypted; the vault's ciphertext still goes in.
 func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
 	t.Parallel()
 	w := newWorkspaceVault(t, "manager", "editor")
@@ -549,7 +549,7 @@ func TestBoundWorkspaceRefusesPlaintext(t *testing.T) {
 		{"PUT", "/api/drive/files/" + file.ID + "/location", string(loc)},
 	} {
 		out := send(t, w.srv, c.method, c.path, c.body, mgr, "")
-		if out.Code != 409 || !strings.Contains(out.Body.String(), "This workspace is end-to-end encrypted") {
+		if out.Code != 409 || strings.TrimSpace(out.Body.String()) != `{"code":"workspace_encrypted","error":"This workspace is end-to-end encrypted"}` {
 			t.Errorf("%s %s: %d %s", c.method, c.path, out.Code, out.Body)
 		}
 	}

@@ -266,7 +266,10 @@ Own drive schema and domain operations over the application's database and blob 
   deleted with its vault (FK cascade) and by `removeWorkspace`. `BindVaultWorkspace` needs a
   vault manager who manages the live workspace of the same org, no file in the workspace (any
   state) and no version, upload or editor binding in the vault; it moves `drive_vaults.workspace`
-  and writes `vault.bind_workspace` in one transaction. `vaultCeiling` is the caller's workspace
+  and writes `vault.bind_workspace` in one transaction, which also ends the workspace's open
+  file upload sessions, claimed ones too (`upload.cancelled` each); their staging goes right after
+  it, and `AppendUpload` and `CompleteUpload` answer `ErrEncrypted` for a session left by an older
+  release (`TestBindingEndsReadableUploads`, `TestBindingRacesReadableUploads`). `vaultCeiling` is the caller's workspace
   rank (`rankSQL`) for a bound vault, else manager. `vaultAccess` (behind `vaultDocumentScope`,
   `CheckVaultAccess` and manager purges) is the one place vault access is resolved: role capped
   by the ceiling, so a member without workspace access is refused ciphertext, tree, upload,

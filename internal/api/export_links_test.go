@@ -12,6 +12,7 @@ import (
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/google/uuid"
 )
@@ -192,7 +193,7 @@ func TestExportOnlyCallerWritesNoVault(t *testing.T) {
 	for name, write := range map[string]func() error{
 		"CommitVaultRecord": func() error { _, err := d.CommitVaultRecord(ctx, "usr_upmgr", v.head); return err },
 		"BindVaultWorkspace": func() error {
-			return d.BindVaultWorkspace(ctx, "usr_upmgr", v.head.Vault, v.m.ids["org-a"]["workspace"])
+			return d.BindVaultWorkspace(ctx, objects.DirTree(t.TempDir()), "usr_upmgr", v.head.Vault, v.m.ids["org-a"]["workspace"])
 		},
 		"CancelVaultIntent": func() error {
 			_, err := d.CancelVaultIntent(ctx, "usr_upmgr", v.head.Vault, intentAt(t, vault.Head{}, time.Now()).ID)
