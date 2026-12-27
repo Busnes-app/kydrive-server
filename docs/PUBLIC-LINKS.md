@@ -135,7 +135,7 @@ so the list has none.
 or referrer: `GET /api/public/{id}` for size and expiry, then on Download
 `GET /api/public/{id}/content`, decrypted by the WebAssembly and saved under the decrypted name
 only after the whole download verified. Any 404 shows the same "This link is not available";
-429 says to wait and 503 that the link is temporarily unavailable. It shows the unverified-code notice of the encrypted drive. `ReportSlot` is
+429 says to wait and 503 that the link is temporarily unavailable. `ReportSlot` is
 the empty placeholder for the Report button below.
 
 

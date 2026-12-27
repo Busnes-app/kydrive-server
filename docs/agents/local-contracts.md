@@ -11,7 +11,7 @@
 - A local pass is not production readiness or a suite-wide installer.
 - Opt-in vault versions use signed ciphertext revisions and a separate catalogue.
   The web app opens My files and shared workspaces as vaults through the `cmd/vault-browser`
-  WebAssembly, served from KyDrive's own origin with the persistent unverified-code notice (D13
+  WebAssembly, served from KyDrive's own origin, with the browser trust text in Settings → Files (D13
   as amended 29 Nov); the separate-origin site in `deploy/vault-browser` stays a staging-only
   fixture. Signed native apps and the signed extension are the verified path (Q13). The
   Enterprise Key Steward is off: `KYDRIVE_KEY_STEWARD` other than `off` refuses startup.

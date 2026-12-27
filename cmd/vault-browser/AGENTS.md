@@ -3,8 +3,8 @@
 ## Purpose
 Own the vault WebAssembly adapter (`kyDriveVault`, `kyDriveVaultBytes`, `kyDriveVaultAsync`,
 `kyDriveVaultFeed`). Under D13's 29 Nov
-amendment it also ships inside the main web app, which shows the persistent unverified-code
-notice. The separate-origin site in `deploy/vault-browser` stays staging-only (Q13). The
+amendment it also ships inside the main web app, whose Settings → Files says whom a browser
+trusts for its code. The separate-origin site in `deploy/vault-browser` stays staging-only (Q13). The
 actions are the contract in `docs/superpowers/specs/2026-12-04-workspace-vaults.md` (Browser
 adapter). Put client protocol changes in `pkg/vaultclient`.
 
