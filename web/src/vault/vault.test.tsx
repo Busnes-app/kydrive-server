@@ -3161,8 +3161,10 @@ describe('EncryptedDrive', () => {
       await vi.waitFor(() => expect(refused).toBe(1));
       await wait(6000);
       expect(screen.getByText('Still connecting…')).toBeTruthy();
-      for (let i = 0; i < 60 && !screen.queryByRole('button', { name: 'New' }); i++) { await wait(1000); await new Promise(r => setImmediate(r)); }
-      expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
+      // Only the waits are the clock's. The opening after them is real work (hashing): a count of turns runs out on a busy machine.
+      while (refused >= 0) await wait(1000);
+      vi.useRealTimers();
+      expect(await screen.findByRole('button', { name: 'New' })).toBeTruthy();
       expect(screen.queryByRole('alert')).toBeNull();
     } finally { vi.useRealTimers(); }
   });
@@ -3187,7 +3189,8 @@ describe('EncryptedDrive', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // it waits
       const sent = asked.length;
       rerender(page('w2', next));
-      for (let i = 0; i < 400 && !screen.queryByRole('button', { name: 'New' }); i++) await act(async () => { await vi.advanceTimersByTimeAsync(1); await new Promise(r => setImmediate(r)); });
+      // Until it shows, however many turns the real work takes; the test's own time limit ends a hang.
+      while (!screen.queryByRole('button', { name: 'New' })) await act(async () => { await vi.advanceTimersByTimeAsync(1); await new Promise(r => setImmediate(r)); });
       expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
       await act(async () => { await vi.advanceTimersByTimeAsync(90_000); });
       expect(asked).toHaveLength(sent);
