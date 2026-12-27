@@ -55,6 +55,39 @@ const unavailable = JSON.stringify({ available: false });
 // FLOOR is the header carrying this device's generation floor on every read (KyIdentity #473
 // §7.2, K3): detection only, KyIdentity alerts its operator when the floor is above what it serves.
 const FLOOR = 'KyDrive-Seen-Generation-Floor';
+// WAITS are the seconds to wait, in turn, before a refused request is sent again. The limit may be shared
+// with everyone on this KyDrive, so each wait is spread. PATIENCE is when the last repeat is sent, after
+// the first such answer: a limit counts for a minute, so that one meets the next.
+const WAITS = [1, 2, 4, 8, 15];
+const PATIENCE = 60_000;
+
+// Patience is how long requests are repeated while active says so: WAITS and PATIENCE for all that share
+// it, and anew after each answer that is no refusal. gaveUp hears that they ran out.
+export class Patience {
+  private waited = 0;
+  private until = 0;
+  constructor(private readonly refused = [429, 503], private readonly active: () => boolean = () => true, private readonly gaveUp: () => void = () => {}) {}
+
+  // apart is a Patience like this one with its own waits.
+  apart(): Patience { return new Patience(this.refused, this.active, this.gaveUp); }
+
+  // paused waits when r is a refusal the request should be repeated after; false otherwise, and when
+  // that was done enough. stop ends the wait as it ends a request.
+  async paused(r: Response, stop?: AbortSignal): Promise<boolean> {
+    if (!this.refused.includes(r.status)) { this.waited = this.until = 0; return false; }
+    if (!this.active()) return false;
+    this.until ||= Date.now() + PATIENCE;
+    if (this.waited >= WAITS.length || Date.now() >= this.until) { this.gaveUp(); return false; }
+    const seconds = Math.max(WAITS[this.waited++], Math.min(Number(r.headers.get('Retry-After')) || 0, 15));
+    const wait = Math.min(seconds * 1000 * (1 + Math.random() / 2), this.until - Date.now());
+    await new Promise<void>((done, fail) => {
+      const end = () => { clearTimeout(timer); fail(stop!.reason); };
+      const timer = setTimeout(() => { stop?.removeEventListener('abort', end); done(); }, wait);
+      if (stop?.aborted) end(); else stop?.addEventListener('abort', end, { once: true });
+    });
+    return true;
+  }
+}
 const isHead = (v: unknown): v is ServedHead => record(v) && typeof v.log_index === 'number' && typeof v.log === 'string' && typeof v.sequence === 'number' && typeof v.hash === 'string';
 const isKey = (v: unknown): v is RecordKey => record(v) && typeof v.fingerprint === 'string' && typeof v.generation === 'number';
 const isPage = (v: unknown): v is Page => record(v) && typeof v.log_index === 'number' && Array.isArray(v.entries) && typeof v.more === 'boolean' &&
@@ -85,9 +118,15 @@ export class SeenRecord {
   // 'account' when it names none), or '' when no append was refused for space.
   full = '';
 
+  // limited is the last answer that refused this record's requests for their rate (VaultSession.seenRecord).
+  limited: Response | null = null;
+
+  // naming is identify's: KyDrive's answer about the token says nothing about KyIdentity's record.
+  private readonly naming: Patience;
+
   // witness is null without a seen-heads witness: the record is then read live on every open.
   constructor(private readonly b: Bridge, private readonly origin: string, private readonly request: Request, private readonly witness: Witness | null,
-    private readonly token: SeenToken = { tokenSHA256: '', sub: '' }) {}
+    private readonly token: SeenToken = { tokenSHA256: '', sub: '' }, private patience = new Patience()) { this.naming = patience.apart(); }
 
   private get tokenSHA256() { return this.token.tokenSHA256; }
   private set tokenSHA256(v: string) { this.token.tokenSHA256 = v; }
@@ -99,7 +138,8 @@ export class SeenRecord {
   // nothing from this page any more.
   private async identify(): Promise<boolean> {
     if (this.signInAgain) return false;
-    const r = await this.request('GET', `${RELAY}/token`).catch(() => null);
+    let r: Response | null;
+    do r = await this.request('GET', `${RELAY}/token`).catch(() => null); while (r && await this.naming.paused(r));
     if (r) await this.ended(r);
     if (r?.status === 400) await response(r); // KyDrive's own word to a page older than itself: the page says it
     const v: unknown = r?.ok ? await r.json().catch(() => null) : null;
@@ -110,21 +150,25 @@ export class SeenRecord {
   }
 
   // send signs path (KyIdentity's URI) and relays it. A 401 means the relay's token changed (a
-  // refresh) since this page hashed it, so it hashes the token again and retries once.
+  // refresh) since this page hashed it, so it hashes the token again and retries once. A repeat after
+  // a refusal keeps the token it has.
   private async send(method: string, path: string, body?: unknown, ifMatch?: string, extra: Record<string, string> = {}): Promise<Response | null> {
     if (this.signInAgain) return null;
     const bytes = body === undefined ? undefined : new TextEncoder().encode(JSON.stringify(body));
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if ((!this.tokenSHA256 || attempt) && !await this.identify()) return null;
+    for (let stale = false, renewed = false; ;) {
+      if ((!this.tokenSHA256 || stale) && !await this.identify()) return null;
+      stale = false;
       const headers = this.b.call<Record<string, string>>('seenSign', { Origin: this.origin, Method: method, Path: path, IfMatch: ifMatch ?? '',
         TokenSHA256: this.tokenSHA256, Body: toBase64(bytes ?? new Uint8Array()) });
       let r: Response;
       try { r = await this.request(method, RELAY + path.slice(API.length), bytes, { ...extra, ...headers, ...(ifMatch && { 'If-Match': ifMatch }) }); } catch { return null; }
       if (await this.ended(r)) return null;
+      if (await this.patience.paused(r)) continue;
       if (r.status === 400) await this.identify(); // KyIdentity's, unless KyDrive refuses this page itself
       if (r.status !== 401) return r;
+      if (renewed) return null;
+      stale = renewed = true;
     }
-    return null;
   }
 
   // ended notes KyDrive's sign_in_again answer (internal/api seenUnavailable): true when r is one.
@@ -344,8 +388,9 @@ export class SeenRecord {
 
   // reportPin tells KyIdentity this device's saved record pin (after it is stored locally), so
   // compaction keeps every entry from it. A failure keeps the server's older pin, which keeps
-  // more entries, never fewer.
+  // more entries, never fewer. It has a patience of its own: nothing waits for it.
   async reportPin(device: string, counter: number, pin: SeenPin): Promise<void> {
+    this.patience = new Patience();
     if (!this.sub && !await this.identify()) return;
     const id = device.replace(/-/g, '');
     const op = this.b.call<{ signature: string }>('seenOp', { Op: 'pin', Origin: this.origin, Sub: this.sub, Generation: this.generation,

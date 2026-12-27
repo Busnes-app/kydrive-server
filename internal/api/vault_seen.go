@@ -51,7 +51,9 @@ var (
 	}
 	seenQuery     = regexp.MustCompile(`^log=(0|[1-9][0-9]{0,9})&after=(0|[1-9][0-9]{0,19})$`)
 	seenPinDevice = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	seenHeaders   = []string{"KyIdentity-Device-Key", "KyIdentity-Date", "KyIdentity-Nonce", "KyIdentity-Signature"}
+	// seenRetryAfter is the only form of Retry-After passed on: seconds.
+	seenRetryAfter = regexp.MustCompile(`^[0-9]{1,4}$`)
+	seenHeaders    = []string{"KyIdentity-Device-Key", "KyIdentity-Date", "KyIdentity-Nonce", "KyIdentity-Signature"}
 	// seenFloorHeader carries the device's generation floor on a read, at most 18 digits.
 	seenFloorHeader = "KyDrive-Seen-Generation-Floor"
 	seenFloor       = regexp.MustCompile(`^(0|[1-9][0-9]{0,17})$`)
@@ -419,7 +421,7 @@ func (s *Server) seenUnavailable(w http.ResponseWriter, err error) {
 
 // relaySeen forwards one allowlisted seen-heads request to KyIdentity with the sign-in's access
 // token: the same method, the URI the page signed, its KyIdentity-* headers, If-Match on an
-// append, and its body. The answer's status, Content-Type and body come back.
+// append, and its body. The answer's status, Content-Type, Retry-After and body come back.
 func (s *Server) relaySeen(w http.ResponseWriter, r *http.Request, user string) {
 	uri, ok := seenHeadsAPI, true
 	switch {
@@ -500,6 +502,9 @@ func (s *Server) relaySeen(w http.ResponseWriter, r *http.Request, user string) 
 	}
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
+	}
+	if after := resp.Header.Get("Retry-After"); (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) && seenRetryAfter.MatchString(after) {
+		w.Header().Set("Retry-After", after)
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(resp.StatusCode)

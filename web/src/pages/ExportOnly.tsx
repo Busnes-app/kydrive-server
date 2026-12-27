@@ -73,7 +73,7 @@ export function ExportOnly({ user, until, onLogout, onSignedOut, go = u => locat
       if (found.some(w => w.id === w.vault)) {
         named([]);
         // Without them everything can still be downloaded.
-        await loadFolders(s, named).catch(e => { if (removedDevice(e) || e instanceof ClockWrong) throw e; if (live) setUnnamed(true); });
+        await loadFolders(s, named, () => !live).catch(e => { if (removedDevice(e) || e instanceof ClockWrong) throw e; if (live) setUnnamed(true); });
       }
       if (live) setSession(s);
     })().catch(async e => { if (live && !await moved() && live) fail(e); });

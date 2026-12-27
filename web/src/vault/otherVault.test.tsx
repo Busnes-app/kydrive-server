@@ -331,12 +331,12 @@ describe('a workspace whose vault changed', () => {
     expect(onReplace).toHaveBeenCalledTimes(1);
   });
 
-  // hold keeps the first answer whose URL matches until it is let go.
-  function hold(url: RegExp) {
+  // hold keeps the first answer whose URL matches, once when says so, until it is let go.
+  function hold(url: RegExp, when = () => true) {
     let reached = () => {}, go = () => {}, done = false;
     const asked = new Promise<void>(r => { reached = r; }), held = new Promise<void>(r => { go = r; });
     vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => {
-      if (!done && url.test(String(i))) { done = true; reached(); await held; }
+      if (!done && when() && url.test(String(i))) { done = true; reached(); await held; }
       return fake.fetch(i, o);
     });
     return { asked, go };
@@ -347,7 +347,7 @@ describe('a workspace whose vault changed', () => {
     const { VaultSession } = await import('./client');
     const loads = vi.spyOn(VaultSession.prototype, 'loadTree');
     const { rerender } = render(page({ id: 'w3', vault: other }));
-    const { asked, go } = hold(new RegExp(other));
+    const { asked, go } = hold(new RegExp(other), () => loads.mock.calls.length > 0); // while w3 is checked
     await unlock();
     await asked;
     rerender(page({ id: 'w4', name: 'Elsewhere', vault: other }));
@@ -367,7 +367,8 @@ describe('a workspace whose vault changed', () => {
     const { rerender } = render(page({ vault: other }));
     await unlock();
     await screen.findByRole('heading', { name: TITLE });
-    const { asked, go } = hold(new RegExp(other));
+    const loads = vi.spyOn(VaultSession.prototype, 'loadTree');
+    const { asked, go } = hold(new RegExp(other), () => loads.mock.calls.length > 0); // while w1 is checked
     fake.outcomes.push({ code: 'rolled_back' });
     confirmBy('Use the folder the server shows', 'Team');
     await asked;
@@ -377,7 +378,7 @@ describe('a workspace whose vault changed', () => {
     go();
     expect(await screen.findByRole('heading', { name: 'Nothing earlier to compare with' })).toBeTruthy();
     await new Promise(r => setTimeout(r, 50));
-    look.disconnect();
+    look.disconnect(); loads.mockRestore();
     expect(fake.outcomes).toEqual([]);
     expect(seen.filter(t => /older than before|Manage/.test(t))).toEqual([]);
     expect(screen.queryByRole('button', { name: 'Manage' })).toBeNull();
