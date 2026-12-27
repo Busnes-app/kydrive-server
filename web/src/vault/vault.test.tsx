@@ -365,7 +365,7 @@ describe('vault client', () => {
         statuses.push(r.status);
         return r;
       });
-      const open = () => run(() => s.patiently(async () => { await s.open(vault); await s.loadTree(); }));
+      const open = () => run(() => s.again(async () => { await s.open(vault); await s.loadTree(); }));
       let began = Date.now();
       await open();
       expect(statuses.filter(x => x === 429)).toHaveLength(2);
@@ -382,13 +382,65 @@ describe('vault client', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('holds nothing while it waits to start over, and starts over only for a limit that nothing else waited out', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      let refused = 1, asked = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        asked++;
+        return refused-- > 0 ? Response.json({ error: 'busy' }, { status: 429, headers: { 'Retry-After': '15' } }) : fake.fetch(input, init);
+      });
+      const before = locks!.asked.length;
+      const opening = s.again(async () => { await s.open(vault); await s.loadTree(); });
+      await vi.waitFor(() => expect(refused).toBe(0));
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1)); // it waits
+      const taken = [...new Set(locks!.asked.slice(before))];
+      expect(taken.length).toBeGreaterThan(0);
+      for (const name of taken) expect(await locks!.request(name, { ifAvailable: true }, async lock => !!lock)).toBe(true);
+      await run(() => opening);
+      // What a check found is no limit, although one was met on the way.
+      refused = 1; asked = 0;
+      await expect(run(() => s.again(async () => { await s.request('GET', '/api/vaults'); throw new VaultRefused('found'); }))).rejects.toThrow('found');
+      expect(asked).toBe(1);
+      // Whoever left meanwhile asks nothing more.
+      let left = false;
+      refused = 1; asked = 0;
+      const going = s.again(() => s.sync(), () => left);
+      going.catch(() => {});
+      await vi.waitFor(() => expect(refused).toBe(0));
+      left = true;
+      const sent = asked;
+      await expect(run(() => going)).rejects.toMatchObject({ status: 429 });
+      expect(asked).toBe(sent);
+      // What is saved waited for its minute already.
+      refused = Infinity;
+      let tries = 0;
+      await expect(run(() => s.again(() => { tries++; return s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'one' }, vault); }))).rejects.toMatchObject({ status: 429 });
+      expect(tries).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('downloads a file by itself after the server was too busy for a while', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      await run(() => s.upload(vault, '', new File(['private'], 'one.txt'), 'one.txt', () => {}));
+      const file = s.list('').find(i => i.name === 'one.txt')!;
+      let refused = 1;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/versions/') && refused-- > 0 ? Response.json({ error: 'busy' }, { status: 429, headers: { 'Retry-After': '5' } }) : fake.fetch(input, init));
+      expect(await (await run(() => s.again(() => s.download(vault, file))) as Blob).text()).toBe('private');
+      expect(refused).toBeLessThan(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('waits out KyIdentity\'s limit when a workspace opens, and says at once when KyIdentity is away', async () => {
     const { s, vault } = await readyVault();
     clock();
     try {
       const kept = fake.account = new FakeRecord();
       await s.loadTree();
-      const open = () => run(() => s.patiently(async () => { await s.open(vault); await s.loadTree(); }));
+      const open = () => run(() => s.again(async () => { await s.open(vault); await s.loadTree(); }));
       let n = 0;
       kept.refuse = what => what === 'read' && ++n <= 3;
       await open();
@@ -3074,6 +3126,35 @@ describe('EncryptedDrive', () => {
       for (let i = 0; i < 60 && !screen.queryByRole('button', { name: 'New' }); i++) { await wait(1000); await new Promise(r => setImmediate(r)); }
       expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
       expect(screen.queryByRole('alert')).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('opens another workspace at once while a busy server holds up the one that was left, and does nothing more in that one', async () => {
+    const { s, vault } = await readyVault(), next = await s.createWorkspaceVault('w2');
+    resetVaultSession();
+    const page = (id: string, vault: string) => <EncryptedDrive workspace={ws({ id, vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />;
+    const { rerender } = render(page('w1', vault));
+    fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
+    fake.resigned = true;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const asked: string[] = [];
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!String(input).includes(vault)) return fake.fetch(input, init);
+        asked.push(String(input));
+        return Response.json({ error: 'busy' }, { status: 429, headers: { 'Retry-After': '15' } });
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+      await vi.waitFor(() => expect(asked).not.toEqual([]));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // it waits
+      const sent = asked.length;
+      rerender(page('w2', next));
+      for (let i = 0; i < 400 && !screen.queryByRole('button', { name: 'New' }); i++) await act(async () => { await vi.advanceTimersByTimeAsync(1); await new Promise(r => setImmediate(r)); });
+      expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(90_000); });
+      expect(asked).toHaveLength(sent);
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
     } finally { vi.useRealTimers(); }
   });
 

@@ -92,8 +92,8 @@ witness signing key, accounts and storage should be independent of the KyDrive d
   over all replicas) and 24,000 from one address on each replica. The web client needs about 45 for a
   small file. Past a limit the answer is `429` with `Retry-After`, given before anything is done, so a
   client may send the same request again, newly signed. A `429` or `503` of KyIdentity's record keeps
-  its own `Retry-After`. While it saves something, the web client waits and repeats such requests by itself; while
-  it opens or reads something for a person, it does so for a `429`.
+  its own `Retry-After`. While it saves something, the web client waits and repeats such requests by itself. When
+  it opens or reads something for a person, it waits after a `429` and starts that over.
 - Set `KYDRIVE_CRYPTPAD_ORIGIN` and `KYDRIVE_CRYPTPAD_SANDBOX_ORIGIN` together (with both vault
   keys) to CryptPad's two distinct HTTPS origins (matching `KY_VAULT_RELAY_ORIGIN` and
   `KY_VAULT_SANDBOX_ORIGIN`, separate from `KY_APP_URL`; loopback HTTP in development only). When

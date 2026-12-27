@@ -89,7 +89,7 @@ const counts = (who: FolderMember[]) => [who.some(isGone), who.filter(m => m.sta
 const LOST = 'This folder was restored from a backup that is missing its newest changes. Only someone who manages it could confirm that, and nobody can any more.';
 
 // Opening says what the page is doing until files show, and after 5 seconds that it still is: a
-// busy sign-on server can hold an open for a minute (seen.ts WAITS).
+// busy server can hold an open for a minute (VaultSession.again).
 function Opening({ children }: { children: string }) {
   const [slow, setSlow] = useState(false);
   useEffect(() => { const t = setTimeout(() => setSlow(true), 5000); return () => clearTimeout(t); }, []);
@@ -338,15 +338,21 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     }
     bindings.delete(bindingKey(user, id));
     setPhase('opening');
-    const left = await serial(async () => {
+    // Whoever left it meanwhile changes nothing in it any more, and holds up no other workspace.
+    const at = now(), away = () => gone(at) || !mounted.current;
+    const left = await s.again(() => serial(async () => {
+      if (away()) return null;
       s.expectVault(id, vault, kind);
       await s.open(vault);
-      if (shared) { const members = await s.folderMembers(); setInside({ folder: vault, members }); setInvited(s.invited()); }
+      if (away()) return null;
+      if (shared) { const members = await s.folderMembers(); if (away()) return null; setInside({ folder: vault, members }); setInvited(s.invited()); }
       const w = workspace.kind === 'shared' && !shared ? await s.reconcile(again) : { waiting: [], undecided: [] };
+      if (away()) return null;
       await s.loadTree();
+      if (away()) return null;
       return { ...w, unplaced: await s.finishUploads() };
-    });
-    if (shown.current.workspace !== id || shown.current.vault !== vault) return;
+    }), away);
+    if (!left || away()) return;
     setWaiting(left.waiting); setUndecided(left.undecided); setUnplaced(left.unplaced); setParent(''); setPath([]); setTrash(false);
     show(s, '', false);
     // Reduced assurance (§4.5): nothing earlier to compare with, so the user chooses.
@@ -368,7 +374,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       return;
     }
     setPhase('loading');
-    vaultSession(user, config).then(s => s.patiently(async () => {
+    vaultSession(user, config).then(async s => {
       if (!live) return;
       setSession(s);
       // openAll finishes a setup that was cut short, which may have a recovery key to show first (a
@@ -404,9 +410,9 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         const orTheirs = async (work: () => Promise<void>) => { try { await work(); } catch (e) { if (!await s.giveWay(e)) throw e; await openKey(); } };
         if (!s.isUnlocked()) {
           try {
-            if (s.isLinking() && s.hasKey()) await orTheirs(() => s.relinkHosted(approve)); // cut short after it linked
-            else if (s.needsPassphrase()) { setPhase('unlock'); return; }
-            else await orTheirs(openKey);
+            const cut = () => s.isLinking() && s.hasKey(); // short after it linked
+            if (!cut() && s.needsPassphrase()) { setPhase('unlock'); return; }
+            await s.again(() => orTheirs(() => cut() ? s.relinkHosted(approve) : openKey()), () => !live);
           } catch (e) {
             if (staleDevice(e)) await relink(e);
             // A revoked or wiped device is told so: signing in again cannot bring it back.
@@ -423,7 +429,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         return;
       } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
       try { await openAll(); } catch (e) { if (!await s.giveWay(e)) throw e; if (live) await takeTheirs(s); }
-    })).catch(e => { if (live || e instanceof DeviceWiped) fail(e, at); }).finally(() => { void vaultSession(user, config).then(s => { if (live && s.isUnlocked()) unlocked.current?.(s); }, () => {}); });
+    }).catch(e => { if (live || e instanceof DeviceWiped) fail(e, at); }).finally(() => { void vaultSession(user, config).then(s => { if (live && s.isUnlocked()) unlocked.current?.(s); }, () => {}); });
     return () => { live = false; };
     // Only a change of workspace or vault, or Try again, reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role, tries]);
@@ -436,8 +442,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   async function run(action: (left: () => boolean) => Promise<unknown>): Promise<boolean> {
     const at = now();
     setBusy(true); setMessage('');
-    const go = () => action(() => gone(at));
-    try { await (session ? session.patiently(go) : go()); } catch (e) { fail(e, at); return false; } finally { setBusy(false); }
+    try { await action(() => gone(at)); } catch (e) { fail(e, at); return false; } finally { setBusy(false); }
     if (gone(at)) return true;
     // In an open workspace only a check that passed tells that the clock is right.
     if (phase !== 'ready' || !session) setClock('');
@@ -468,7 +473,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (!rolled?.canAccept || !session) return;
     let live = true;
     const at = now();
-    serial(() => session.patiently(() => session.restoreOffer())).then(o => { if (live) setOffer(o ?? 'none'); }, e => { if (live) { setOffer('none'); fail(e, at); } });
+    session.again(() => serial(() => session.restoreOffer()), () => !live).then(o => { if (live) setOffer(o ?? 'none'); }, e => { if (live) { setOffer('none'); fail(e, at); } });
     return () => { live = false; };
   }, [rolled, session, fail]);
   // accept posts a restart the manager confirmed; the panel, and its button, stay until it is
@@ -539,13 +544,13 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setBusy(true); setMessage(''); setNews('');
     const look = async () => { setInside({ folder: vault, members: await session.folderMembers() }); setInvited(session.invited()); show(session); };
     try {
-      await serial(() => session.patiently(async () => {
+      await serial(async () => {
         if (shown.current.vault !== vault) throw new VaultChanged();
         // The last change may have closed it: it is saved, and only the witness did not answer.
         if (!session.role(vault)) await session.renew(id, vault, kind);
         try { await work(); } catch (e) { if (!closes(e)) await look().catch(() => {}); throw e; }
         await look();
-      }));
+      });
       if (shown.current.vault === vault) setNews(done);
       void shared.reload().catch(() => {});
     } catch (e) {
@@ -651,7 +656,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
 
   const saveFile = (item: Item) => {
     const vault = shown.current.vault;
-    return session && vault && run(() => serial(async () => saveAs(await session.download(vault, item), item.name_error ? 'download' : item.name)));
+    return session && vault && run(async left => saveAs(await session.again(() => serial(() => session.download(vault, item)), left), item.name_error ? 'download' : item.name));
   };
 
   // Uploads run one file at a time, each sealed in this browser before any byte is sent. A
@@ -1091,7 +1096,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       note={!canPurge ? 'Only a manager can delete them.' : canEdit ? '' : 'They can be deleted once an earlier change from this browser is checked.'} onClose={() => setHistory(null)}
       onDownload={v => void saveFile({ ...history.item, latest: v.number })} onDelete={v => void deleteVersion(history, v)} />}
     {sharing && session && <PublicLinkDialog name={sharing.item.name} onClose={() => setSharing(null)} onWiped={e => fail(e, now())}
-      seal={() => serial(() => session.patiently(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item))))} />}
+      seal={() => session.again(() => serial(async () => sealLink(await loadBridge(), sharing.item.name, await session.download(sharing.vault, sharing.item))))} />}
     {peopleOpen && session && shared && ready && <People session={session} folder={workspace.name} members={who} checked={people} user={user} manager={manager} unconfirmed={!!unconfirmed} invited={invited}
       act={changePeople} onVerify={p => void verify(p, who.find(m => m.user_id === p.user)?.name)} onClose={() => setPeopleOpen(false)} />}
     {renaming !== null && shared && <Dialog title={`Rename ${workspace.name}`} onClose={() => setRenaming(null)}

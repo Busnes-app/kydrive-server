@@ -147,13 +147,14 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
   forgetAll.current = unlocked;
   useEffect(() => onDeviceWiped(() => forgetAll.current(null)), []);
   const [folderList, setFolderList] = useState<FolderList>(hosted ? 'loading' : 'listed');
-  const loadShared = useCallback(async () => {
+  // left: a person waits for the list, until then (loadFolders).
+  const loadShared = useCallback(async (left?: () => boolean) => {
     if (!hosted || !vault) return;
     let listed = false;
-    try { await loadFolders(vault, folders => { listed = true; if (mounted.current) onPeopleChange?.({ folders, make }); }); }
-    finally { if (mounted.current) setFolderList(was => listed || was === 'listed' ? 'listed' : 'failed'); }
+    try { await loadFolders(vault, folders => { listed = true; if (mounted.current) onPeopleChange?.({ folders, make }); }, left); }
+    finally { if (mounted.current && !left?.()) setFolderList(was => listed || was === 'listed' ? 'listed' : 'failed'); }
   }, [hosted, vault, make, onPeopleChange]);
-  useEffect(() => { void loadShared().catch(() => {}); }, [loadShared, selected]);
+  useEffect(() => { let live = true; void loadShared(() => !live).catch(() => {}); return () => { live = false; }; }, [loadShared, selected]);
   // A folder that is no longer listed was deleted, or somebody took this account out of it.
   const opened = useRef<PeopleFolder | null>(null);
   useEffect(() => {
@@ -440,7 +441,7 @@ export function Drive({ admin, workspaces, onWorkspacesChange, selected, onSelec
       {shared?.deleted && wiped ? <section className="page drive-page"><Alert>{new DeviceWiped().message}</Alert></section>
         : shared?.deleted && vault ? <DeletedFolder session={vault} folder={shared} onRestored={() => { setFarewell(''); void loadShared().catch(() => {}); }} />
         : <EncryptedDrive workspace={shownWorkspace} workspaces={[...workspaces, ...(people?.folders ?? []).filter(f => !f.deleted).map(asWorkspace)]} user={userId} config={vaultConfig} settings={canManage ? <>{message && <Alert>{message}</Alert>}{settingsPanel}</> : undefined} openSettings={returned === shownWorkspace.id} folderList={folderList} onUnlocked={unlocked}
-          shared={shared && { folder: shared, joined: () => { const at = joined.current; joined.current = null; return at?.id === shared.id ? at : null; }, reload: loadShared, onNewFolder: make ? () => onMakingFolder?.(true) : undefined,
+          shared={shared && { folder: shared, joined: () => { const at = joined.current; joined.current = null; return at?.id === shared.id ? at : null; }, reload: () => loadShared(), onNewFolder: make ? () => onMakingFolder?.(true) : undefined,
             onOut: note => { opened.current = null; setFarewell(note); onSelectWorkspace(''); void loadShared().catch(() => {}); } }}
           onBound={reload}
           onPlaintext={() => { setPlaintext(p => new Set(p).add(shownWorkspace.id)); void reload().catch(() => {}); }} />}

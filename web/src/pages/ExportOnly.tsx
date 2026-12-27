@@ -67,13 +67,13 @@ export function ExportOnly({ user, until, onLogout, onSignedOut, go = u => locat
       if (!kek) { setLocked(true); return; }
       const s = await vaultSession(user, { ...config, read_only: true });
       s.useKeyring(wrapFor(kek));
-      if (!s.isUnlocked()) await s.patiently(() => s.unlockReading(body => change('/api/devices/approve', 'POST', body)));
+      if (!s.isUnlocked()) await s.unlockReading(body => change('/api/devices/approve', 'POST', body));
       // The server knows the folders people share only without their names. One whose name can't be read is listed too.
       const named = (folders: PeopleFolder[]) => { if (live) setPlaces(found.map(w => { if (w.id !== w.vault) return w; const f = folders.find(f => f.id === w.id); return { ...w, name: f ? titleOf(f) : FOLDER }; })); };
       if (found.some(w => w.id === w.vault)) {
         named([]);
         // Without them everything can still be downloaded.
-        await loadFolders(s, named).catch(e => { if (removedDevice(e) || e instanceof ClockWrong) throw e; if (live) setUnnamed(true); });
+        await loadFolders(s, named, () => !live).catch(e => { if (removedDevice(e) || e instanceof ClockWrong) throw e; if (live) setUnnamed(true); });
       }
       if (live) setSession(s);
     })().catch(async e => { if (live && !await moved() && live) fail(e); });

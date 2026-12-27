@@ -374,6 +374,8 @@ export class OtherVaultShown extends VaultRefused {
 // than its witness signed, seen_behind, is a refusal). Like a lost connection it
 // says nothing about the files: an earlier check's list may stay on the screen.
 export class NotRecorded extends VaultRefused {}
+// limited: a server's limit can be behind this failure. Whatever a check found wrong is none.
+const limited = (e: unknown) => e instanceof HttpError && e.status === 429 || e instanceof NotRecorded || e instanceof Error && e.message === BUSY;
 // SeenRefused is the account's record refusing this device (seen_refused): a restore or a reset
 // of the record at the identity provider, or a changed server. The user may re-check the device
 // (VaultSession.recheck), which reads the record again from its current log.
@@ -508,8 +510,9 @@ export class VaultSession {
   // saving: writes and uploads under way; onSaving's listeners hear when it starts and stops, and
   // while it waits long for its turn (inLine), how many others save before it.
   private saving = 0;
-  // asked: what a person waits for that is no save (patiently).
-  private asked = 0;
+  // over counts the refusals for the rate, overBy is the last one (again).
+  private over = 0;
+  private overBy = new Response();
   private readonly savingListeners = new Set<(saving: boolean, ahead: number) => void>();
   constructor(readonly user: string, private readonly config: VaultConfig, private readonly b: Bridge, private readonly origin = location.origin, private readonly held: Histories = histories) {}
 
@@ -544,11 +547,10 @@ export class VaultSession {
 
   // request signs method, path and body with the device key and sends them without cookies. A 429
   // refused it before anything was done: while something is being saved, whatever it is, it is signed
-  // and sent again after a wait. So it is for what else a person waits for (patiently) when the answer
-  // says when to come back: a refusal that lasts longer doesn't. The download of all files waits by
-  // itself, and says so (export.ts).
+  // and sent again after a wait. What else a person waits for starts over instead (again). The
+  // download of all files waits by itself, and says so (export.ts).
   async request(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, stop?: AbortSignal): Promise<Response> {
-    const patience = new Patience([429], r => this.saving > 0 || this.asked > 0 && r.headers.has('Retry-After'), () => { this.crowded++; });
+    const patience = new Patience([429], () => this.saving > 0, () => { this.crowded++; });
     let r: Response;
     do r = await this.ask(method, path, body, extra, stop); while (await patience.paused(r, stop));
     return r;
@@ -557,6 +559,8 @@ export class VaultSession {
     const r = await this.requestOnce(method, path, body, extra, stop).catch(e => { if (e instanceof TypeError) this.busy++; throw e; });
     if (await orgStopped(r)) this.stops++;
     if (r.status === 429 || r.status >= 500) this.busy++;
+    // One that lasts longer, as after too many tries of a recovery key, says no time to come back.
+    if (r.status === 429 && (r.headers.has('Retry-After') || path.startsWith('/api/vault-seen-heads'))) { this.over++; this.overBy = r; }
     return r;
   }
   // stop ends the request unless it has answered 401, which may be a wipe and is always read.
@@ -808,10 +812,10 @@ export class VaultSession {
   // an earlier sign-in unless the page was reloaded, so it is linked again when the server refuses it,
   // but never once it was removed (removedDevice).
   // The key saved here is tried before the server's copy: it may be the only one.
+  // Each step waits out a busy server by itself (again): all of it once more would link another device.
   async unlockReading(approve: (request: Record<string, string>) => Promise<unknown>): Promise<void> {
     if (this.hasKey() && !this.needsPassphrase()) try {
-      await this.unlockHosted();
-      await this.checkEnrolled(this.b.call<Key>('publicKey'));
+      await this.again(async () => { await this.unlockHosted(); await this.checkEnrolled(this.b.call<Key>('publicKey')); });
       return;
     } catch (e) {
       if (e instanceof HttpError && e.status === 404) throw new VaultRefused(NO_KEY);
@@ -819,15 +823,15 @@ export class VaultSession {
       if (e instanceof ClockWrong || e instanceof HttpError && e.status !== 401 && e.status !== 403) throw e;
     }
     this.lock();
-    if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
+    if (await this.again(() => this.link(approve)) === 'new') throw new VaultRefused(NO_KEY);
     const kept = await this.keptHosted();
     if (kept) try { await this.keep('existing', kept); return; } catch (e) {
       if (!(e instanceof OtherKey)) throw e;
       // The key was replaced since. The WebAssembly holds the old one now and takes another only on a new link.
       this.lock();
-      if (await this.link(approve) === 'new') throw new VaultRefused(NO_KEY);
+      if (await this.again(() => this.link(approve)) === 'new') throw new VaultRefused(NO_KEY);
     }
-    await this.restoreHosted();
+    await this.again(() => this.restoreHosted());
   }
 
   // restore opens the account's key on a newly linked browser with the recovery key.
@@ -1674,11 +1678,25 @@ export class VaultSession {
     if (this.saving++ === 0) this.tell(0);
     try { return await work(); } finally { if (--this.saving === 0) { this.tell(0); void this.sendPins(); } }
   }
-  // patiently does what a person asked for and waits for, such as opening a workspace or a file: what a
-  // server refuses meanwhile for its rate is sent again for about a minute (request).
-  async patiently<T>(work: () => Promise<T>): Promise<T> {
-    this.asked++;
-    try { return await work(); } finally { this.asked--; }
+  // again does work that a person waits for, such as opening a workspace or a file. If a server's limit
+  // cut it short, it waits and does all of it again, as Try again would, for a minute at most: so nothing
+  // is locked or in line while it waits, and what a check found is said at once. What it saves waits by
+  // itself (request), and once that gave up, so does again. left ends it, for whoever went elsewhere;
+  // whole says of a result that nothing is missing in it.
+  async again<T>(work: () => Promise<T>, left: () => boolean = () => false, whole: (done: T) => boolean = () => true): Promise<T> {
+    for (const patience = new Patience([429]); ;) {
+      const before = this.over, gaveUp = this.crowded, cut = () => this.over !== before && this.crowded === gaveUp;
+      let end: () => T;
+      try {
+        const done = await work();
+        if (!cut() || whole(done)) return done;
+        end = () => done;
+      } catch (e) {
+        if (!cut() || !limited(e)) throw e;
+        end = () => { throw e; };
+      }
+      if (left() || !await patience.paused(this.overBy) || left()) return end();
+    }
   }
   private tell(ahead: number) { for (const l of this.savingListeners) l(this.saving > 0, ahead); }
 
@@ -1875,11 +1893,10 @@ export class VaultSession {
 
   // seenRecord is the account's record through KyDrive's relay. The seen-heads witness is optional.
   // While something is being saved it waits out a 429 or 503 itself, so its requests go through ask.
-  // Whoever only opens a workspace waits out a 429, and hears at once that KyIdentity is away.
   private seenRecord(): SeenRecord {
     return new SeenRecord(this.b, this.identityOrigin(), (method, path, body, extra) => this.ask(method, path, body, extra),
       this.config.seen_witness_key ? (method, log, body) => this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body) : null, this.seenToken,
-      new Patience(undefined, r => this.saving > 0 || this.asked > 0 && r.status === 429, () => { this.crowded++; }));
+      new Patience(undefined, () => this.saving > 0, () => { this.crowded++; }));
   }
 
   // deviceConfig is the device's own configuration (pkg/vaultclient/vaulttest Config); the

@@ -61,12 +61,12 @@ const FLOOR = 'KyDrive-Seen-Generation-Floor';
 const WAITS = [1, 2, 4, 8, 15];
 const PATIENCE = 60_000;
 
-// Patience is how long requests are repeated while active says so of the refusal: WAITS and PATIENCE for all that share
+// Patience is how long requests are repeated while active says so: WAITS and PATIENCE for all that share
 // it, and anew after each answer that is no refusal. gaveUp hears that they ran out.
 export class Patience {
   private waited = 0;
   private until = 0;
-  constructor(private readonly refused = [429, 503], private readonly active: (r: Response) => boolean = () => true, private readonly gaveUp: () => void = () => {}) {}
+  constructor(private readonly refused = [429, 503], private readonly active: () => boolean = () => true, private readonly gaveUp: () => void = () => {}) {}
 
   // apart is a Patience like this one with its own waits.
   apart(): Patience { return new Patience(this.refused, this.active, this.gaveUp); }
@@ -75,7 +75,7 @@ export class Patience {
   // that was done enough. stop ends the wait as it ends a request.
   async paused(r: Response, stop?: AbortSignal): Promise<boolean> {
     if (!this.refused.includes(r.status)) { this.waited = this.until = 0; return false; }
-    if (!this.active(r)) return false;
+    if (!this.active()) return false;
     this.until ||= Date.now() + PATIENCE;
     if (this.waited >= WAITS.length || Date.now() >= this.until) { this.gaveUp(); return false; }
     const seconds = Math.max(WAITS[this.waited++], Math.min(Number(r.headers.get('Retry-After')) || 0, 15));
