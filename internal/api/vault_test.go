@@ -423,9 +423,6 @@ func TestVaultBudgetsArePerDeviceAndOrg(t *testing.T) {
 	}
 }
 
-// On multi-tenant PostgreSQL, vault-device and vault-org budgets are enforced fleet-wide
-// across replicas via leased shared_windows chunks: traffic split across two replicas
-// never exceeds the stated Device or Org limit.
 // A used-up window is refused from memory: whoever goes on asking makes no more writes. It opens again
 // when it ends.
 func TestUsedUpBudgetWritesNothingMore(t *testing.T) {
@@ -467,6 +464,9 @@ func TestUsedUpBudgetWritesNothingMore(t *testing.T) {
 	}
 }
 
+// On multi-tenant PostgreSQL, vault-device and vault-org budgets are enforced fleet-wide
+// across replicas via leased shared_windows chunks: traffic split across two replicas
+// never exceeds the stated Device or Org limit.
 func TestVaultBudgetsAreFleetWideAcrossReplicas(t *testing.T) {
 	t.Parallel()
 	if !testdb.Postgres() {
