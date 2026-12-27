@@ -4,7 +4,7 @@ import { names, profile } from '../brand';
 import { startSignIn } from '../vault/keyring';
 import { LegalFooter } from '../components/LegalFooter';
 
-export function SignInNotice({ title, children, notice }: { title: string; children: ReactNode; notice?: boolean }) {
+export function SignInNotice({ title, children }: { title: string; children: ReactNode }) {
   return <main className="ky-auth">
     <div className="ky-auth-body">
       <div className="stack" style={{ justifyItems: 'start' }}>
@@ -12,7 +12,7 @@ export function SignInNotice({ title, children, notice }: { title: string; child
         {children}
       </div>
     </div>
-    <LegalFooter notice={notice} />
+    <LegalFooter />
   </main>;
 }
 

@@ -4,7 +4,7 @@ import { Devices } from './Devices';
 import { KyPostSwitch } from './KyPost';
 import { OwnPassword } from './OwnPassword';
 import { PublicLinks } from '../vault/PublicLinks';
-import { names, profile } from '../brand';
+import { names, profile, TRUST_TEXT } from '../brand';
 
 export const SETTINGS_SECTIONS = [
   { id: 'account', label: 'Account' },
@@ -51,6 +51,7 @@ export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, use
           <KyPostSwitch />
         </div>}
         {open.id === 'files' && <PublicLinks />}
+        {open.id === 'files' && <p className="hint">{TRUST_TEXT}</p>}
       </section>
     </section>
   );

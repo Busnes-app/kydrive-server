@@ -45,5 +45,5 @@ it('ends the signed-out page with the legal footer, with the notice in the hoste
   const krotri = profile === 'krotri';
   expect(footer?.querySelector('.ky-legal-line')?.textContent).toBe(krotri ? 'Krotri, built on Ky\u00a0Technologies.' : 'Built on Ky Technologies.');
   expect([...footer!.querySelectorAll('a')].map(a => a.textContent)).toEqual(krotri ? ['EULA', 'Privacy Policy'] : []);
-  expect(screen.queryByRole('note')?.textContent ?? null).toBe(krotri ? "Code not verified: you're trusting Krotri's server for this page." : null);
+  expect(screen.queryByRole('note')).toBeNull();
 });

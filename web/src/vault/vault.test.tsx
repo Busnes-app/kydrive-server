@@ -10,20 +10,11 @@ import { SeenRecord } from './seen';
 import type { Histories } from './history';
 import { HttpError, PAUSED } from '../pages/drive/client';
 import type { Workspace } from '../pages/drive/client';
-import { useState } from 'react';
-import type { ReactNode } from 'react';
-import { CodeNoticeContext, LegalFooter } from '../components/LegalFooter';
 
 let fake: FakeVault;
 let locks: FakeLocks | undefined;
 vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
-const { EncryptedDrive, NOTICE } = await import('./EncryptedDrive');
-
-// EncryptedDrive turns the notice on under the app frame's legal footer; frame it the same way here.
-function Framed({ children }: { children: ReactNode }) {
-  const [notice, setNotice] = useState(false);
-  return <CodeNoticeContext.Provider value={setNotice}>{children}<LegalFooter notice={notice} /></CodeNoticeContext.Provider>;
-}
+const { EncryptedDrive } = await import('./EncryptedDrive');
 
 // identity_origin is KyIdentity's origin: without it no vault opens (NO_RECORD_CONFIG).
 const config: { enabled: boolean; witness_key: string; origin: string; identity_origin?: string; read_only?: boolean } = { enabled: true, witness_key: 'd2l0bmVzcw==', origin: location.origin, identity_origin: 'https://id.example' };
@@ -2987,8 +2978,7 @@ const ws = (over: Partial<Workspace> = {}): Workspace => ({ id: 'w1', name: 'My 
 describe('EncryptedDrive', () => {
   it('sets up a key, shows the recovery key once with its warning, then creates and binds the vault', async () => {
     const bound = vi.fn();
-    render(<Framed><EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} /></Framed>);
-    expect(screen.getByText(NOTICE).closest('footer.ky-legal-footer')).toBeTruthy();
+    render(<EncryptedDrive workspace={ws()} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Set up encryption' }));
     const [pass, again] = await screen.findAllByLabelText(/Passphrase/);
     fireEvent.change(pass, { target: { value: 'short' } });
@@ -3207,9 +3197,8 @@ describe('EncryptedDrive', () => {
   });
 
   it('tells a non-manager that a manager must open the workspace first', async () => {
-    render(<Framed><EncryptedDrive workspace={ws({ kind: 'shared', role: 'editor', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} /></Framed>);
+    render(<EncryptedDrive workspace={ws({ kind: 'shared', role: 'editor', name: 'Team' })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     expect(await screen.findByText(/A manager of this workspace must open it once/)).toBeTruthy();
-    expect(screen.getByText(NOTICE)).toBeTruthy();
     expect(fake.requests).toEqual([]);
   });
 
@@ -3232,11 +3221,10 @@ describe('EncryptedDrive', () => {
     await s.change({ Action: 'create', Kind: 'folder', Item: crypto.randomUUID(), Parent: '', Name: 'Plans' });
     await s.upload(vault, '', new File(['x'], 'notes.txt'), 'notes.txt', () => {});
     resetVaultSession();
-    render(<Framed><EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} /></Framed>);
+    render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     expect(await screen.findByRole('button', { name: 'notes.txt' })).toBeTruthy();
-    expect(screen.getByText(NOTICE)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Plans' }));
     expect(await screen.findByText('This folder is empty')).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Plans' })).toBeTruthy();

@@ -9,7 +9,6 @@ test.use({ baseURL: 'http://127.0.0.1:5394' });
 const PASSPHRASE = 'browser vault passphrase 42', LATE_PASSPHRASE = 'late browser passphrase 42';
 // keyed is the browser state of the test that set up the key and the vault, recoveryKey what it saved, for the tests after it.
 let keyed, recoveryKey;
-const NOTICE = "Code not verified: you're trusting Ky's server for this page.";
 
 // withRecord serves the account's seen-heads record as KyDrive's relay would (the test server has
 // no KyIdentity): /api/vault/config names an identity origin, and one log, kept across this file's
@@ -79,7 +78,6 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   const name = `secret-${randomBytes(4).toString('hex')}.bin`;
 
   await page.goto('/');
-  await expect(page.getByText(NOTICE)).toBeVisible();
   await toPassphrase(page, PASSPHRASE);
   // Another browser and another tab of this one are as far.
   const context = await browser.newContext({ baseURL: 'http://127.0.0.1:5394' });
@@ -214,7 +212,6 @@ test('set up a key, see the recovery key once, create My files vault, upload and
   const doc = await share.goto(url);
   expect(doc.headers()['x-robots-tag']).toBe('noindex, nofollow');
   await expect(share.locator('meta[name="robots"]')).toHaveAttribute('content', 'noindex,nofollow');
-  await expect(share.getByText(NOTICE)).toBeVisible();
   expect(await share.evaluate(() => location.href)).toBe('http://127.0.0.1:5394/s/');
   const [got] = await Promise.all([share.waitForEvent('download'), share.getByRole('button', { name: 'Download' }).click()]);
   expect(got.suggestedFilename()).toBe(name);
