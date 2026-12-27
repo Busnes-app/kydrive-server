@@ -434,6 +434,54 @@ describe('vault client', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('hears of a limit at once, holding nothing, while an upload is only paused', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      let stopped = true, refused = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (stopped && String(input).endsWith('/uploads')) return Response.json({ error: 'Your organization is not active', code: 'org_not_active' }, { status: 403 });
+        return refused-- > 0 ? Response.json({ error: 'busy' }, { status: 429, headers: { 'Retry-After': '15' } }) : fake.fetch(input, init);
+      });
+      const heard: boolean[] = [], sent = s.upload(vault, '', new File(['private'], 'p.txt'), 'p.txt', () => {}, undefined, on => heard.push(on));
+      await vi.waitFor(() => expect(heard).toEqual([true]));
+      expect(s.isSaving()).toBe(true);
+      refused = 1;
+      const began = Date.now();
+      await expect(s.open(vault)).rejects.toMatchObject({ status: 429 }); // no timer ran: it did not wait
+      expect(Date.now()).toBe(began);
+      const kept = fake.account = new FakeRecord();
+      kept.refuse = what => what === 'read';
+      await s.open(vault);
+      await expect(s.loadTree()).rejects.toThrow('Can\'t record this workspace');
+      expect(Date.now()).toBe(began);
+      kept.refuse = () => false;
+      stopped = false;
+      await run(() => sent);
+      expect(s.list('').map(i => i.name)).toEqual(['p.txt']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('says at once that KyIdentity is away, although something else met a limit meanwhile', async () => {
+    const { s, vault } = await readyVault();
+    clock();
+    try {
+      fake.account = new FakeRecord();
+      let limited = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/people-folders')) { limited++; return Response.json({ error: 'busy' }, { status: 429, headers: { 'Retry-After': '15' } }); }
+        if (!url.startsWith('/api/vault-seen-heads')) return fake.fetch(input, init);
+        await s.peopleFolders().catch(() => {}); // the look at the folders, beside it
+        return Response.json({ error: 'unavailable' }, { status: 503 });
+      });
+      const began = Date.now();
+      await expect(run(() => s.again(async () => { await s.open(vault); await s.loadTree(); }))).rejects.toThrow('Can\'t record this workspace');
+      expect(limited).toBeGreaterThan(0);
+      expect(Date.now() - began).toBeLessThan(1_000);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('waits out KyIdentity\'s limit when a workspace opens, and says at once when KyIdentity is away', async () => {
     const { s, vault } = await readyVault();
     clock();

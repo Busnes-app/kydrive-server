@@ -18,12 +18,13 @@ export function version(v: unknown): v is Version { return record(v) && typeof v
 // HttpError keeps the status, and the server's code, step-up method and step-up action when it sends them, so
 // callers can react to a conflict (409) or step_up_required without reading the message.
 // wipe is a revoked device's wipe answer (device_revoked), null when the server sent none.
-export class HttpError extends Error { constructor(message: string, readonly status: number, readonly code = '', readonly method = '', readonly action = '', readonly wipe: boolean | null = null) { super(message); } }
+// from is the answer it was made of, for its headers.
+export class HttpError extends Error { from: Response | null = null; constructor(message: string, readonly status: number, readonly code = '', readonly method = '', readonly action = '', readonly wipe: boolean | null = null) { super(message); } }
 // ownFilesRefused is the server's refusal of My files to a dedicated installer administrator
 // (internal/api allowInstallerActor); any other failure still counts.
 export const ownFilesRefused = (e: unknown) => e instanceof HttpError && e.status === 403 && e.message.startsWith('Use your everyday identity');
 const text = (v: unknown, k: string) => record(v) && typeof v[k] === 'string' ? v[k] : '';
-export async function response(r: Response): Promise<unknown> { const v: unknown = await r.json().catch(() => null); if (!r.ok) throw new HttpError(text(v, 'error') || 'Drive request failed', r.status, text(v, 'code'), text(v, 'method'), text(v, 'action'), record(v) && typeof v.wipe === 'boolean' ? v.wipe : null); return v; }
+export async function response(r: Response): Promise<unknown> { const v: unknown = await r.json().catch(() => null); if (!r.ok) throw Object.assign(new HttpError(text(v, 'error') || 'Drive request failed', r.status, text(v, 'code'), text(v, 'method'), text(v, 'action'), record(v) && typeof v.wipe === 'boolean' ? v.wipe : null), { from: r }); return v; }
 // A stopped org (org_not_active) refuses every request for now and ends nothing: an upload under
 // way waits, asking every ORG_PAUSE, and goes on where it was. PAUSED is what its row says.
 export const ORG_PAUSE = 30_000;

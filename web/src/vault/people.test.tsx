@@ -151,6 +151,20 @@ describe('people folders: the client', () => {
     expect(asked).toBeGreaterThan(1);
   });
 
+  it('shows no list of folders that was read for a place the person has left, and reads no more names for it', async () => {
+    fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+    const s = await ready(), shown: unknown[] = [], names = vi.spyOn(s, 'folderName');
+    let left = false;
+    vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => { if (String(i).endsWith('/people-folders')) left = true; return fake.fetch(i, o); });
+    await loadFolders(s, f => shown.push(f), () => left);
+    expect([shown, names.mock.calls]).toEqual([[], []]);
+    left = false;
+    names.mockImplementation(async () => { left = true; return 'Budget'; });
+    vi.stubGlobal('fetch', fake.fetch);
+    await loadFolders(s, f => shown.push(f), () => left);
+    expect(shown).toHaveLength(1);
+  });
+
   it('reads a name with the key it holds of somebody whose key the server lost', async () => {
     fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
     const s = await ready(), held = (s as unknown as { held: { get: () => Promise<unknown> } }).held, [f] = await s.peopleFolders();
@@ -334,6 +348,26 @@ describe('people folders: the client', () => {
     expect(posts('/uploads').length - started).toBe(2);
     expect(s.list('').map(i => i.name).sort()).toEqual(['one.txt', 'two.txt']);
     expect(Object.keys(localStorage).filter(k => k.startsWith('kydrive-vault-upload:'))).toEqual([]);
+  });
+
+  it('asks again for the new key after a busy server, while an upload waits for it', async () => {
+    fake.addFolder(T, 'Budget', [member('u1', 'manager'), member('ben')]);
+    const s = await opened(await ready());
+    let once = false, refused = 2;
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!once && init?.method === 'PUT' && url.startsWith('/api/vault-uploads/')) { once = true; fake.folders.get(T)!.left.push('ben'); }
+      return url.endsWith('/people-folders') && refused-- > 0 ? Response.json({ error: 'busy' }, { status: 429, headers: { 'Retry-After': '15' } }) : fake.fetch(input, init);
+    });
+    const said: string[] = [];
+    let done = false;
+    const up = s.upload(T, '', new File(['two'], 'two.txt'), 'two.txt', () => {}, undefined, (on, text) => { if (on && text) said.push(text); }).finally(() => { done = true; });
+    up.catch(() => {});
+    while (!done) { await vi.advanceTimersByTimeAsync(5_000); await new Promise(r => setImmediate(r)); }
+    await up;
+    expect([refused < 0, said]).toEqual([true, [KEY_CHANGE]]);
+    expect(s.list('').map(i => i.name)).toEqual(['two.txt']);
   });
 
   // A key change ends an upload at any of its requests, and the server says so in two ways.

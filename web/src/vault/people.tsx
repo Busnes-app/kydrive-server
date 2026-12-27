@@ -33,8 +33,14 @@ export const removedNews = (out: FolderMember[]) => {
 // person waits for them, so it waits out a busy server, until left (VaultSession.again).
 export async function loadFolders(session: VaultSession, show: (folders: PeopleFolder[]) => void, left?: () => boolean): Promise<void> {
   const folders = await (left ? session.again(() => session.peopleFolders(), left) : session.peopleFolders());
+  if (left?.()) return;
   show(folders);
-  for (const f of folders) if (f.name === null) { f.name = await (left ? session.again(() => session.folderName(f), left, name => name !== '') : session.folderName(f)); show([...folders]); }
+  for (const f of folders) if (f.name === null) {
+    // One that a limit left unread is read with the next list, as after anything else that passes.
+    f.name = await (left ? session.again(() => session.folderName(f, true), left).catch(e => { if (e instanceof HttpError && e.status === 429) return ''; throw e; }) : session.folderName(f));
+    if (left?.()) return;
+    show([...folders]);
+  }
 }
 
 function Line({ name, address, fingerprint, safety, off, children, actions }: { name: string; address: string; fingerprint?: string; safety?: string; off?: boolean; children?: ReactNode; actions?: ReactNode }) {

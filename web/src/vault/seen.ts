@@ -118,6 +118,9 @@ export class SeenRecord {
   // 'account' when it names none), or '' when no append was refused for space.
   full = '';
 
+  // limited is the last answer that refused this record's requests for their rate (VaultSession.seenRecord).
+  limited: Response | null = null;
+
   // naming is identify's: KyDrive's answer about the token says nothing about KyIdentity's record.
   private readonly naming: Patience;
 
