@@ -8,7 +8,6 @@ import { FileIcon, FolderIcon } from '../pages/drive/FileIcon';
 import { freeName, fromDataTransfer, fromFolderInput } from '../pages/drive/upload';
 import type { Entry } from '../pages/drive/upload';
 import { Alert } from '../components/Alert';
-import { useCodeNotice } from '../components/LegalFooter';
 import { askForHelp, names } from '../brand';
 import { Dialog, useConfirm } from '../components/Dialog';
 import { Menu } from '../components/Menu';
@@ -33,8 +32,6 @@ import { isGone } from './client';
 import type { Entitled, FolderMember, Invite, Item, Kept, PeopleFolder, Undecided, Unplaced, VaultConfig, VaultKind, VaultSession, Version } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
-// The "Code not verified" notice shows boxed under the app frame's legal footer (useCodeNotice).
-export { NOTICE } from '../components/LegalFooter';
 
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'relink' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<boolean> };
@@ -106,7 +103,6 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const say = (text: string) => shared ? text.replaceAll('workspace', 'folder') : text;
   // Only what the page shows as a shared folder is opened as one, whatever the server says it is.
   const kind: VaultKind = shared ? 'people' : 'workspace';
-  useCodeNotice();
   const [session, setSession] = useState<VaultSession | null>(null);
   const [phase, setPhase] = useState<Phase>('loading');
   const [message, setMessage] = useState('');

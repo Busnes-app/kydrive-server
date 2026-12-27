@@ -5,7 +5,7 @@ import type { Workspace } from '../pages/Drive';
 import mitLicenseText from '../mit.txt?raw';
 import { appMark } from '../ky-ui/appmarks.js';
 import { SettingsMenu } from './SettingsMenu';
-import { CodeNoticeContext, LegalFooter } from './LegalFooter';
+import { LegalFooter } from './LegalFooter';
 import { names, brandLine, profile } from '../brand';
 
 function revealNavItem(row: HTMLElement, item: Element) {
@@ -71,7 +71,6 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false,
   const navRef = useRef<HTMLElement>(null);
   const aboutRef = useRef<HTMLDialogElement>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [codeNotice, setCodeNotice] = useState(false);
   const year = new Date().getFullYear();
   const name = appName || names.drive;
   const role = user.role === 'admin' ? 'Administrator' : profile === 'krotri' ? null : 'Everyday account';
@@ -150,9 +149,9 @@ export const AppHeader: React.FC<AppHeaderProps> = ({ appName, operated = false,
         </div>
       </header>
       <main className="ky-content">
-        <CodeNoticeContext.Provider value={setCodeNotice}>{children}</CodeNoticeContext.Provider>
+        {children}
         <footer className="ky-content-foot"><AppRail apps={apps} />{storage}{licence}</footer>
-        <LegalFooter notice={codeNotice} />
+        <LegalFooter />
       </main>
       {aboutOpen && <dialog ref={aboutRef} className="ky-about" aria-label={`About ${name}`} {...{ closedby: 'any' }} onClose={() => setAboutOpen(false)}>
         <div className="ky-about-head">

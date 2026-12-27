@@ -5,19 +5,10 @@ import { VaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
 import { linkURL, openLink, parseFragment, sealLink, takeShareFragment } from './links';
 import type { Workspace } from '../pages/drive/client';
-import { useState } from 'react';
-import type { ReactNode } from 'react';
-import { CodeNoticeContext, LegalFooter } from '../components/LegalFooter';
 
 let fake: FakeVault;
 vi.mock('./bridge', async (original) => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
-const { EncryptedDrive, NOTICE } = await import('./EncryptedDrive');
-
-// EncryptedDrive turns the notice on under the app frame's legal footer; frame it the same way here.
-function Framed({ children }: { children: ReactNode }) {
-  const [notice, setNotice] = useState(false);
-  return <CodeNoticeContext.Provider value={setNotice}>{children}<LegalFooter notice={notice} /></CodeNoticeContext.Provider>;
-}
+const { EncryptedDrive } = await import('./EncryptedDrive');
 const { PublicLinkDialog } = await import('./PublicLinkDialog');
 const { PublicLinks } = await import('./PublicLinks');
 const { SharePage, ReportSlot } = await import('../pages/SharePage');
@@ -113,7 +104,7 @@ describe('public links from the encrypted drive', () => {
     resetVaultSession();
     fake.requests = [];
     const ws: Workspace = { id: 'w1', name: 'My files', role: 'manager', kind: 'personal', quota: 1 << 30, used: 0, trash_days: 0, keep_versions: 0, editors_share: false, items: 1, vault };
-    render(<Framed><EncryptedDrive workspace={ws} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} /></Framed>);
+    render(<EncryptedDrive workspace={ws} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
     fireEvent.change(await screen.findByLabelText('Passphrase'), { target: { value: PASSPHRASE } });
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
     await screen.findByRole('button', { name: 'Actions for quarterly-report.txt' });
@@ -133,7 +124,6 @@ describe('public links from the encrypted drive', () => {
     const parts = fake.links.get(id)!.parts;
     expect(parts.reduce((n, p) => n + p.length, 0)).toBe(enc.encode(content).length);
     expect(leaks([key, LINK_KEY, 'PUBLIC SECRET CONTENT', 'quarterly-report', PASSPHRASE])).toEqual([]);
-    expect(screen.getByText(NOTICE)).toBeTruthy();
   });
 
   it('offers no Public link while sharing is off', async () => {
@@ -217,7 +207,6 @@ describe('SharePage', () => {
     expect(fragment).toBe(`${id}.${key}`);
     expect(location.href).toBe(`${location.origin}/s/`);
     render(<SharePage fragment={fragment} />);
-    expect(screen.getByText(NOTICE)).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Download' }));
     expect(await screen.findByText('Saved holiday photo.jpg.')).toBeTruthy();
     expect(saved.map(s => s.name)).toEqual(['holiday photo.jpg']);

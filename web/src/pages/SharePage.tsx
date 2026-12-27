@@ -72,6 +72,6 @@ export function SharePage({ fragment }: { fragment: string }) {
     </section>}
     {message && <p role="status" className="alert alert-info">{message}</p>}
     <p className="guest-note">Shared through {names.drive}.</p>
-    <LegalFooter notice />
+    <LegalFooter />
   </main>;
 }

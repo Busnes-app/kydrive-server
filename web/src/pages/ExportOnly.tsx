@@ -90,7 +90,7 @@ export function ExportOnly({ user, until, onLogout, onSignedOut, go = u => locat
   }, [open, moved]);
 
   const unlock = () => void startSignIn('/', keyringScope()?.[0] ?? '', true).catch(fail);
-  return <><SignInNotice title="Download your files" notice={encrypted.length > 0}>
+  return <><SignInNotice title="Download your files">
     <p>{names.drive} is no longer active for your organization. You can still download your files here, but you can’t change them.</p>
     {until && <p className="alert alert-warn">Everything your organization stored here is deleted on {new Date(until).toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' })}. Download your files before then.</p>}
     {message && <Alert>{message}</Alert>}

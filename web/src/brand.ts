@@ -12,6 +12,11 @@ export const names = {
   account: brand.products.kyidentity.name,
 };
 
+/** Said in the settings: whose code a browser runs, and how the phone apps differ. */
+export const TRUST_TEXT = [brand.strings.browserTrustLine, brand.strings.phoneAppsLine, brand.strings.phoneSignInLine]
+  .filter(Boolean)
+  .join(' ');
+
 /** Whom a person asks for help, as part of a sentence: a Krotri build is only ever run by its operator. */
 export const askForHelp = brand.suite === 'Ky' ? 'tell your administrator' : `contact ${brand.suite} support`;
 
