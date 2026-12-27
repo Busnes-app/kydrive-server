@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Records go by age, over several batches, except the newest event and a request to close an account.
+// Records go by age, over several batches, except the events of the newest second and a request to close an account.
 func TestPruneAuditByAge(t *testing.T) {
 	t.Parallel()
 	o := multiTenant(t)
@@ -31,25 +31,26 @@ func TestPruneAuditByAge(t *testing.T) {
 	}
 	add("at", cutoff)
 	add("later", cutoff.Add(1500*time.Millisecond))
+	add("whole", cutoff.Add(time.Second)) // the same second, and its text sorts after the later one
 	exec(`INSERT INTO drive_events(id,user_id,action,resource,created,org_id) VALUES('close','staff','account.close_required','account=a1','2026-01-01T00:00:00Z','org-a')`)
 
 	if n, err := o.d.PruneAudit(o.ctx, cutoff.Add(500*time.Microsecond)); err != nil || n != 2*old {
 		t.Fatalf("removed %d, %v", n, err)
 	}
-	if got := strs(t, o.db, `SELECT action FROM audit_records ORDER BY action`); !slices.Equal(got, []string{"at", "later"}) {
+	if got := strs(t, o.db, `SELECT action FROM audit_records ORDER BY action`); !slices.Equal(got, []string{"at", "later", "whole"}) {
 		t.Fatal("audit records left: ", got)
 	}
-	if got := strs(t, o.db, `SELECT action FROM drive_events ORDER BY action`); !slices.Equal(got, []string{"account.close_required", "at", "later"}) {
+	if got := strs(t, o.db, `SELECT action FROM drive_events ORDER BY action`); !slices.Equal(got, []string{"account.close_required", "at", "later", "whole"}) {
 		t.Fatal("events left: ", got)
 	}
 
-	// Long after, only the newest event and the request are left, and a second pass finds nothing.
-	for _, want := range []int64{3, 0} {
+	// Long after, only the newest second and the request are left, and a second pass finds nothing.
+	for _, want := range []int64{4, 0} {
 		if n, err := o.d.PruneAudit(o.ctx, cutoff.AddDate(1, 0, 0)); err != nil || n != want {
 			t.Fatalf("removed %d, want %d, %v", n, want, err)
 		}
 	}
-	if got := fmt.Sprint(strs(t, o.db, `SELECT action FROM drive_events ORDER BY action`)); got != "[account.close_required later]" {
+	if got := fmt.Sprint(strs(t, o.db, `SELECT action FROM drive_events ORDER BY action`)); got != "[account.close_required later whole]" {
 		t.Fatal("events left: ", got)
 	}
 }
