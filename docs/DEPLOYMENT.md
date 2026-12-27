@@ -69,6 +69,16 @@ The list is empty by default. Ranges broader than /16 (IPv4) or /48 (IPv6), loop
 
 List only networks you control. Everyone behind a listed address loses the per-address limit, so never list guest Wi-Fi, a shared or public network, a VPN provider's exit, or the reverse proxy's own address (with an incomplete `KY_TRUSTED_PROXIES`, every client appears to come from the proxy, and listing it would exempt the whole internet). A compromised machine on a listed network can still guess at most 10 passwords per account per 15 minutes, but across many accounts.
 
+### How long audit records are kept
+
+Audit records and the activity log are kept for good by default. `KYDRIVE_AUDIT_RETENTION` (a duration
+of at least `1h`, such as `8760h` for a year) has the server delete older ones, at start and then
+hourly, so a record can stay up to an hour longer. The newest activity entry and requests to close an
+account (`account.close_required`) stay, and so do copyright strikes, the erasure list and the records
+of access that ended, which are not part of either log. Deleted records come back only from a backup, and a
+backup keeps the records it was made with. With several replicas, one of them does this: set
+the same value on all.
+
 ## Kubernetes rendering
 
 `deploy/render.py` renders the single-instance Kubernetes drive: persistence, service and TLS ingress. It performs no installation. It needs a digest-pinned drive image and an already provisioned independent bulk PVC.
@@ -296,7 +306,7 @@ unreadable when the org key is destroyed.
   any more. After a restore it waits until every encrypted workspace of the organisation has its history
   back or is deleted;
 - the erasure list: KyIdentity's ID for the account, the organisation and the times;
-- the activity log, with the account ID.
+- the activity log, with the account ID, for as long as `KYDRIVE_AUDIT_RETENTION` keeps it.
 
 The encrypted copy of their keys for the recovery key goes as soon as KyIdentity reports the erasure,
 before the rest of their data.

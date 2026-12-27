@@ -106,6 +106,8 @@ type DriveConfig struct {
 	// at least 32 bytes) pair KyPost from the environment; empty leaves pairing to KyIdentity.
 	KyPostURL    string `json:"kypost_url,omitempty"`
 	KyPostSecret []byte `json:"-"`
+	// AuditRetention (KYDRIVE_AUDIT_RETENTION) is how long audit records and activity are kept; 0 is for good.
+	AuditRetention time.Duration `json:"audit_retention,omitempty"`
 }
 
 // ServerConfig defines HTTP and network settings.
@@ -451,6 +453,10 @@ func load(existing bool) (*Config, error) {
 	if err != nil || writeTimeout < 15*time.Second || writeTimeout > 15*time.Minute {
 		return nil, fmt.Errorf("KY_WRITE_TIMEOUT must be between 15s and 15m")
 	}
+	auditRetention, err := getEnvDuration("KYDRIVE_AUDIT_RETENTION", 0)
+	if err != nil || auditRetention != 0 && auditRetention < time.Hour {
+		return nil, fmt.Errorf("KYDRIVE_AUDIT_RETENTION must be 0 (keep for good) or a duration of at least 1h")
+	}
 	maxFile, err := getEnvSize("KYDRIVE_MAX_FILE_SIZE", 10<<30)
 	if err != nil {
 		return nil, err
@@ -577,6 +583,7 @@ func load(existing bool) (*Config, error) {
 			CompletionCellLimit:  completionCell,
 			CompletionOrgLimit:   completionOrg,
 			CompletionQueueLimit: completionQueue,
+			AuditRetention:       auditRetention,
 		},
 	}
 

@@ -22,7 +22,8 @@ func ReplicaField(key []byte, name, value string) string {
 }
 
 // ReplicaFingerprint covers effective shared config. DataDir, bind addresses, pools, proxies, certificate/secret file
-// paths and local backup directories belong to each host, not to the shared database.
+// paths and local backup directories belong to each host, not to the shared database. KYDRIVE_AUDIT_RETENTION
+// stays out so that it can be changed replica by replica.
 func ReplicaFingerprint(c *Config) map[string]string {
 	b := strconv.FormatBool
 	scim := ""

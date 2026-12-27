@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReplicaFingerprint(t *testing.T) {
@@ -34,6 +35,7 @@ func TestReplicaFingerprint(t *testing.T) {
 	cfg.Server.Port = 9999
 	cfg.Backup.Dir = "/other/backups"
 	cfg.Security.TLSCertFile = "/different/path"
+	cfg.Drive.AuditRetention = 24 * time.Hour
 	cfg.SCIM.BearerToken = "per-process-disabled-token"
 	if !reflect.DeepEqual(original, ReplicaFingerprint(&cfg)) {
 		t.Fatal("host-local config changed shared fingerprint")
