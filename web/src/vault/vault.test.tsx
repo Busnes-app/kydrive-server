@@ -3146,7 +3146,7 @@ describe('EncryptedDrive', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
-  it('opens a workspace by itself after the server was too busy for a while', async () => {
+  it('opens a workspace by itself after the server was too busy for a while', async ({ signal }) => {
     const { vault } = await readyVault();
     resetVaultSession();
     render(<EncryptedDrive workspace={ws({ vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
@@ -3162,14 +3162,14 @@ describe('EncryptedDrive', () => {
       await wait(6000);
       expect(screen.getByText('Still connecting…')).toBeTruthy();
       // Only the waits are the clock's. The opening after them is real work (hashing): a count of turns runs out on a busy machine.
-      while (refused >= 0) await wait(1000);
+      while (refused >= 0 && !signal.aborted) await wait(1000);
       vi.useRealTimers();
       expect(await screen.findByRole('button', { name: 'New' })).toBeTruthy();
       expect(screen.queryByRole('alert')).toBeNull();
     } finally { vi.useRealTimers(); }
   });
 
-  it('opens another workspace at once while a busy server holds up the one that was left, and does nothing more in that one', async () => {
+  it('opens another workspace at once while a busy server holds up the one that was left, and does nothing more in that one', async ({ signal }) => {
     const { s, vault } = await readyVault(), next = await s.createWorkspaceVault('w2');
     resetVaultSession();
     const page = (id: string, vault: string) => <EncryptedDrive workspace={ws({ id, vault })} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />;
@@ -3189,8 +3189,8 @@ describe('EncryptedDrive', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // it waits
       const sent = asked.length;
       rerender(page('w2', next));
-      // Until it shows, however many turns the real work takes; the test's own time limit ends a hang.
-      while (!screen.queryByRole('button', { name: 'New' })) await act(async () => { await vi.advanceTimersByTimeAsync(1); await new Promise(r => setImmediate(r)); });
+      // Until it shows, however many turns the real work takes; the test's own time limit ends a hang (signal).
+      while (!signal.aborted && !screen.queryByRole('button', { name: 'New' })) await act(async () => { await vi.advanceTimersByTimeAsync(1); await new Promise(r => setImmediate(r)); });
       expect(screen.getByRole('button', { name: 'New' })).toBeTruthy();
       await act(async () => { await vi.advanceTimersByTimeAsync(90_000); });
       expect(asked).toHaveLength(sent);
