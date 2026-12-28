@@ -213,9 +213,15 @@ jobs:
           GOARCH: arm64
           CGO_ENABLED: "0"
         run: |
-          go build ./pkg/vaultclient/...
-          deps=$(go list -deps ./pkg/vaultclient/...)
+          go build ./pkg/vaultclient/... ./pkg/vaultmobile
+          deps=$(go list -deps ./pkg/vaultclient/... ./pkg/vaultmobile)
           if grep -i sqlite <<<"$deps"; then exit 1; fi
+      # gobind leaves out what it cannot bind and still succeeds.
+      - name: phone apps get every function of the vault client
+        run: |
+          go tool gobind -lang=java -outdir="$RUNNER_TEMP/gobind" ./pkg/vaultmobile
+          test -s "$RUNNER_TEMP/gobind/java/vaultmobile/Client.java"
+          if grep -rE 'skipped (function|method|constructor|variable|const)' "$RUNNER_TEMP/gobind/java"; then exit 1; fi
       - run: scripts/check-test-build-tag.sh
       - run: node web/src/ky-ui/check-brand.mjs web
       # web/dist is built here, not committed, so the Go steps embed the bundle from this commit.
