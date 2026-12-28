@@ -47,7 +47,7 @@ var (
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
 		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "FirstPaymentsRead", "RecordFirstPayment", "RecordFirstPayments", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
-		"PruneAudit", "PruneChanges", "PruneDevices", "PruneVaultIntents", "PurgeDeletedWorkspaces", "DropGoneKeys", "ReconcileLogoutFences", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeLinkedDevices", "RevokeSessionGrants", "RevokeUserCredentials", "RequireSignInAgain", "EndUserAccess", "AccessRead", "AccessConfirmed", "Unread", "DropOldWipes", "EraseUserAccess", "KeepFinalWipes", "EndDeletedUser", "KeepRemoval", "ForgetRemoval", "Removal", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
+		"PruneAudit", "PruneChanges", "PruneDevices", "PruneVaultIntents", "PurgeDeletedWorkspaces", "DropGoneKeys", "ReconcileLogoutFences", "ReconcileSuiteGroups", "RedeemLink", "RedeemPhone", "SignInPhone", "RenewablePhone", "ClaimPhoneBinding", "RevokeSSOSIDGrants", "RevokeSSOSubjectGrants", "RevokeLinkedDevices", "RevokeSessionGrants", "RevokeUserCredentials", "RequireSignInAgain", "EndUserAccess", "AccessRead", "AccessConfirmed", "Unread", "DropOldWipes", "EraseUserAccess", "KeepFinalWipes", "EndDeletedUser", "KeepRemoval", "ForgetRemoval", "Removal", "SealLegacyBlobs", "ServiceToken", "SweepOrphans", "UnlinkDevice", "UpgradeBlobs",
 	}
 )
 

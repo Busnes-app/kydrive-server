@@ -43,7 +43,7 @@ func (s *Server) driveRoutes() {
 	s.mux.HandleFunc("GET /api/drive/kypost", s.requireAuthenticated(s.handleKyPostSetting))
 	s.mux.HandleFunc("PUT /api/drive/kypost", s.requireAuthenticated(s.handleKyPostSetting))
 	s.mux.HandleFunc("POST /api/drive/workspaces/{id}/documents", s.plaintext(s.requireAuthenticated(s.driveNewDocument)))
-	s.mux.HandleFunc("GET /api/drive/workspaces", s.requireAuthenticated(s.driveWorkspaces))
+	s.mux.HandleFunc("GET /api/drive/workspaces", readOnly(s.requireAuthenticated(s.driveWorkspaces)))
 	s.mux.HandleFunc("POST /api/drive/workspaces", s.singleTenantAdmin(s.driveCreateWorkspace))
 	s.mux.HandleFunc("GET /api/drive/directory", s.orgAdmin(s.driveDirectory))
 	s.mux.HandleFunc("GET /api/drive/audit", s.orgAdmin(s.driveAudit))

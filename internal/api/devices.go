@@ -30,8 +30,8 @@ func (s *Server) deviceRoutes() {
 	s.mux.HandleFunc("GET /api/devices", s.requireAuthenticated(s.handleDevices))
 	s.mux.HandleFunc("DELETE /api/devices/{id}", s.requireAuthenticated(s.handleRevokeDevice))
 	s.mux.HandleFunc("POST /api/devices/{id}/wipe", s.requireAuthenticated(s.handleWipeDevice))
-	s.mux.HandleFunc("DELETE /api/devices/self", s.handleUnlinkDevice)
-	s.mux.HandleFunc("GET /api/drive/device", s.handleDeviceAccount)
+	s.mux.HandleFunc("DELETE /api/devices/self", readOnlySignedOut(s.handleUnlinkDevice))
+	s.mux.HandleFunc("GET /api/drive/device", readOnlySignedOut(s.handleDeviceAccount))
 	s.mux.HandleFunc("GET /api/drive/device-policy", s.requireAuthenticated(s.driveDevicePolicy))
 	s.mux.HandleFunc("PUT /api/drive/device-policy", s.platformAdmin(s.driveSetDevicePolicy))
 }
@@ -355,33 +355,8 @@ func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string
 	p, err := s.store.Drive().DeviceAuth(r.Context(), token, func(device string, key *drive.DeviceKey) error {
 		return s.verifyDeviceRequest(r, device, key)
 	})
-	var revoked drive.ErrDeviceRevoked
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.Is(err, errDeviceSignature), errors.Is(err, errDeviceBody):
-		s.writeError(w, 401, "Invalid device credential")
-		return drive.DevicePrincipal{}, false
-	case errors.Is(err, errDeviceKeyRequired):
-		s.writeJSON(w, 401, map[string]string{"error": "device_key_required"})
-		return drive.DevicePrincipal{}, false
-	case errors.As(err, &tooLarge):
-		s.writeError(w, http.StatusRequestEntityTooLarge, "Request body too large")
-		return drive.DevicePrincipal{}, false
-	case errors.As(err, &revoked):
-		if revoked.WipePending {
-			s.writeJSON(w, 401, map[string]string{"error": "device_wipe_pending"})
-			return drive.DevicePrincipal{}, false
-		}
-		s.writeJSON(w, 401, map[string]any{"error": "device_revoked", "wipe": revoked.Wipe})
-		return drive.DevicePrincipal{}, false
-	case errors.Is(err, drive.ErrDenied):
-		s.writeError(w, 401, "Invalid device credential")
-		return drive.DevicePrincipal{}, false
-	case errors.Is(err, drive.ErrExportOnly):
-		s.writeError(w, http.StatusForbidden, "Only personal data export is available")
-		return drive.DevicePrincipal{}, false
-	case err != nil:
-		s.writeUnavailable(w, err)
+	if err != nil {
+		s.writeDeviceRefusal(w, err)
 		return drive.DevicePrincipal{}, false
 	}
 	if dedicated, err := s.store.InstallerAdministrator(r.Context(), p.UserID); err != nil && !errors.Is(err, store.ErrInstallerRecord) {
@@ -395,6 +370,34 @@ func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string
 		return drive.DevicePrincipal{}, false
 	}
 	return p, true
+}
+
+// writeDeviceRefusal answers why drive.DeviceAuth refused a device.
+func (s *Server) writeDeviceRefusal(w http.ResponseWriter, err error) {
+	var revoked drive.ErrDeviceRevoked
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.Is(err, errDeviceSignature), errors.Is(err, errDeviceBody):
+		s.writeError(w, 401, "Invalid device credential")
+	case errors.Is(err, errDeviceKeyRequired):
+		s.writeJSON(w, 401, map[string]string{"error": "device_key_required"})
+	case errors.As(err, &tooLarge):
+		s.writeError(w, http.StatusRequestEntityTooLarge, "Request body too large")
+	case errors.As(err, &revoked) && revoked.WipePending:
+		s.writeJSON(w, 401, map[string]string{"error": "device_wipe_pending"})
+	case errors.As(err, &revoked):
+		s.writeJSON(w, 401, map[string]any{"error": "device_revoked", "wipe": revoked.Wipe})
+	case errors.Is(err, drive.ErrSignInAgain): // the link goes on: nothing on the phone is to be erased
+		s.writeJSON(w, 401, map[string]string{"error": "sign_in_again"})
+	case errors.Is(err, drive.ErrDenied):
+		s.writeError(w, 401, "Invalid device credential")
+	case errors.Is(err, drive.ErrReadOnly):
+		s.writeError(w, http.StatusForbidden, "This phone only reads")
+	case errors.Is(err, drive.ErrExportOnly):
+		s.writeError(w, http.StatusForbidden, "Only personal data export is available")
+	default:
+		s.writeUnavailable(w, err)
+	}
 }
 
 func (s *Server) devicePrincipal(w http.ResponseWriter, r *http.Request, token string) (*store.User, string, bool) {

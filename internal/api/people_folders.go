@@ -11,7 +11,7 @@ import (
 // People folders (drive/people_folders.go). They are in no list of workspaces: a program that does
 // not ask here never learns of them. Everything in a folder goes through the vault's own routes.
 func (s *Server) peopleFolderRoutes() {
-	s.mux.HandleFunc("GET /api/drive/people-folders", s.vaultRead(s.peopleFolders))
+	s.mux.HandleFunc("GET /api/drive/people-folders", readOnly(s.vaultRead(s.peopleFolders)))
 	s.mux.HandleFunc("POST /api/drive/people-folders", s.vaultDevice(s.makePeopleFolder))
 	s.mux.HandleFunc("GET /api/drive/people-folders/{id}/members", s.vaultDevice(s.peopleFolderMembers))
 	s.mux.HandleFunc("PUT /api/drive/people-folders/{id}/name", s.vaultDevice(s.renamePeopleFolder))

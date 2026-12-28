@@ -268,49 +268,8 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	user, err := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject)
-	if errors.Is(err, store.ErrNotFound) && (s.config.SSO.AutoProvision || multi) && !exportOnly {
-		user, err = s.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{
-			Provider: "kysignon", Subject: claims.Subject, Username: claims.PreferredUsername,
-			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org, SignedIn: claims.IssuedAt,
-		})
-		if errors.Is(err, store.ErrAlreadyExists) {
-			// Two first sign-ins at once make one account, and this one lost. Else the name is taken.
-			if made, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); lookupErr == nil {
-				user, err = made, nil
-			}
-		}
-		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) || errors.Is(err, store.ErrStale) {
-			fail(http.StatusForbidden, "User account not provisioned")
-			return
-		}
-		if err != nil {
-			log.Printf("sso: auto-provision: %s", qmark.LogText(err))
-			fail(http.StatusInternalServerError, "Failed to provision SSO user")
-			return
-		}
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		fail(http.StatusForbidden, "User account not provisioned")
-		return
-	}
-	if err != nil {
-		fail(http.StatusInternalServerError, "Authentication error")
-		return
-	}
-	if ok, err := s.inOrg(r, user, org, "sign-in"); err != nil {
-		fail(http.StatusInternalServerError, "Authentication error")
-		return
-	} else if !ok {
-		fail(http.StatusForbidden, "User account not provisioned")
-		return
-	}
-
-	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
-		fail(http.StatusForbidden, "User account not provisioned")
-		return
-	} else if err != nil {
-		fail(http.StatusInternalServerError, "Authentication error")
+	user, ok := s.ssoAccount(r, claims, org, (s.config.SSO.AutoProvision || multi) && !exportOnly, fail)
+	if !ok {
 		return
 	}
 	need := store.Member
@@ -364,6 +323,57 @@ func (s *Server) handleKySignOnCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	http.Redirect(w, r, back, http.StatusFound)
+}
+
+// ssoAccount is the account that claims, already checked, sign in, with the role they give it. create
+// makes one for a subject that has none. fail answers a refusal.
+func (s *Server) ssoAccount(r *http.Request, claims *sso.IdentityClaims, org string, create bool, fail func(status int, message string)) (*store.User, bool) {
+	user, err := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject)
+	if errors.Is(err, store.ErrNotFound) && create {
+		user, err = s.store.Users().ApplyDirectoryUser(r.Context(), &store.DirectoryUser{
+			Provider: "kysignon", Subject: claims.Subject, Username: claims.PreferredUsername,
+			Email: claims.Email, DisplayName: claims.Name, Active: true, OrgID: org, SignedIn: claims.IssuedAt,
+		})
+		if errors.Is(err, store.ErrAlreadyExists) {
+			// Two first sign-ins at once make one account, and this one lost. Else the name is taken.
+			if made, lookupErr := store.DirectorySubject(r.Context(), s.store.Users(), claims.Subject); lookupErr == nil {
+				user, err = made, nil
+			}
+		}
+		if errors.Is(err, store.ErrInvalidUsername) || errors.Is(err, store.ErrAlreadyExists) || errors.Is(err, store.ErrErased) || errors.Is(err, store.ErrStale) {
+			fail(http.StatusForbidden, "User account not provisioned")
+			return nil, false
+		}
+		if err != nil {
+			log.Printf("sso: auto-provision: %s", qmark.LogText(err))
+			fail(http.StatusInternalServerError, "Failed to provision SSO user")
+			return nil, false
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		fail(http.StatusForbidden, "User account not provisioned")
+		return nil, false
+	}
+	if err != nil {
+		fail(http.StatusInternalServerError, "Authentication error")
+		return nil, false
+	}
+	if ok, err := s.inOrg(r, user, org, "sign-in"); err != nil {
+		fail(http.StatusInternalServerError, "Authentication error")
+		return nil, false
+	} else if !ok {
+		fail(http.StatusForbidden, "User account not provisioned")
+		return nil, false
+	}
+
+	if user, err = s.tokenRole(r.Context(), user, claims); errors.Is(err, store.ErrNotFound) {
+		fail(http.StatusForbidden, "User account not provisioned")
+		return nil, false
+	} else if err != nil {
+		fail(http.StatusInternalServerError, "Authentication error")
+		return nil, false
+	}
+	return user, true
 }
 
 // exportPollWait bounds the org poll that an export-only sign-in waits for.

@@ -50,6 +50,8 @@ type fakeKySignOn struct {
 	authorize http.HandlerFunc // answers /authorize, where a browser is sent, else 404
 	// refresh, when set, answers every refresh_token grant instead (and grants does not record it).
 	refresh http.HandlerFunc
+	// codeSpent answers every code as one that ran out or was used.
+	codeSpent bool
 }
 
 func newFakeKySignOn(t *testing.T) *fakeKySignOn {
@@ -131,6 +133,11 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 			_ = r.ParseForm()
 			if f.refresh != nil && r.PostForm.Get("grant_type") == "refresh_token" {
 				f.refresh(w, r)
+				return
+			}
+			if f.codeSpent && r.PostForm.Get("grant_type") == "authorization_code" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"said by the provider"}`))
 				return
 			}
 			f.grants = append(f.grants, r.PostForm.Get("grant_type")+" "+r.PostForm.Get("refresh_token"))

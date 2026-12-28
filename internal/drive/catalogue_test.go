@@ -200,9 +200,10 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 66 so older-schema upgrade tests
+// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 67 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
+	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS read_only, DROP COLUMN IF EXISTS sign_in_until, DROP COLUMN IF EXISTS sign_in_binding, DROP COLUMN IF EXISTS sign_in_binding_until, DROP COLUMN IF EXISTS old_hash, DROP COLUMN IF EXISTS old_pubkey`, // schema 67
 	// schema 66
 	`DROP FUNCTION IF EXISTS drive_vaults_kind_fixed, drive_vault_records_kind, drive_workspace_vaults_kind CASCADE`,
 	`DROP TABLE IF EXISTS drive_people_members, drive_people_folders`,
@@ -331,7 +332,8 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP INDEX drive_shares_workspace`,
 		`DROP INDEX drive_devices_sids`,
 		`DROP INDEX drive_devices_session`,
-		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at, DROP COLUMN export_only`,
+		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at, DROP COLUMN export_only,
+			DROP COLUMN read_only, DROP COLUMN sign_in_until, DROP COLUMN sign_in_binding, DROP COLUMN sign_in_binding_until, DROP COLUMN old_hash, DROP COLUMN old_pubkey`,
 		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		`ALTER TABLE drive_orgs DROP COLUMN storage_erasure_due, DROP COLUMN purged_at`,
 		`ALTER TABLE drive_erasures DROP COLUMN storage_erasure_due, DROP COLUMN erased_at`,
