@@ -191,6 +191,10 @@ and the WebAssembly adapter.
   `ErrRevisionTaken` when the file has that version already or takes none. The opener's `End` refuses unless the whole ciphertext's size and
   SHA-256 equal the manifest. The opener runs age in a goroutine fed over channels, so it never
   waits on a JavaScript event.
+- `random.go` (`OpenRandom`) opens a downloaded revision for reads at any position. It takes the
+  `Tree` itself and refuses unless that is confirmed and records this exact manifest, then checks the whole
+  ciphertext's size and SHA-256 before it returns a reader. The caller keeps the ciphertext where nobody
+  else can write, and decides before each read whether access still stands.
 - `ChangeMembership` takes `Role` for `add` (default editor) and the `role` action, which
   rotates the key as `vault.Kind.Verify` requires.
 - `HistoryInput.Kind` is what the caller opens the vault as, never the server's word. It has no
@@ -265,10 +269,11 @@ and the WebAssembly adapter.
   exports the fixtures as JSON for clients outside Go; they expire with the checkpoints
   (5 minutes) and hold throwaway private keys. Add a scenario for every new refusal or floor;
   `TestSuiteCatchesMissingChecks` must fail a named scenario when a check is dropped.
-- Keep crypto portable between native Go and WebAssembly. Use the protocol in
+- Keep crypto portable between native Go, Android and WebAssembly. Use the protocol in
   `internal/vault`, age hybrid recipients and `ky-primitives/hybridsig`.
 
 ## Verification
 
 - `go test -race -count=1 ./pkg/vaultclient/... ./cmd/vault-conformance`
 - CI runs `./pkg/vaultclient/...` through `go_js_wasm_exec` with `GOOS=js GOARCH=wasm`.
+- CI builds `./pkg/vaultclient/...` with `GOOS=android GOARCH=arm64` and fails when it holds SQLite.

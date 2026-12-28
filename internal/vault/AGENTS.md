@@ -51,7 +51,8 @@ Owns membership verification and the witness protocol. See the [vault runbook](.
   (`ErrWitnessPin`), no redirects, a caller-set timeout, `ErrMissing` on 404. It returns the
   checkpoint unverified; callers verify it with the witness key. A 404 is unsigned: never treat
   it as proof that a log does not exist.
-- Browser WebAssembly builds the wire verification code. The SQLite witness is native-only.
+- Browser WebAssembly and Android build the wire verification code without the SQLite witness
+  (`witness.go`), which is for servers and desktops. CI checks that the Android build holds no SQLite.
 
 - Sign document revisions and room bindings under separate domains. The signed scope includes
   tenant, vault, file, signer and witnessed head. Wrap the editor capability separately for
