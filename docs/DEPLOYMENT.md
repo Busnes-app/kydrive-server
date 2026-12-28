@@ -292,7 +292,7 @@ does not commit a write after KyDrive gave up on it. KyDrive cannot prove the se
 records every S3 publish in its database before sending it and clears the record only once
 the service confirms it. If the database cannot take the record, the upload is refused and
 sent again by the client. A failed, timed-out or interrupted publish stays recorded, is
-hidden before any date in its org, and is rechecked for 32 days; a dated purged org's prefix is looked at again every six hours until a day after its date. An object found current again is
+hidden before any date in its org, and is rechecked for 32 days; a dated purged org's prefix is looked at again every six hours until it was found empty after its date, and once after a restart. An object found current again is
 hidden, its dates are withdrawn and given again later, and the server logs
 `ALERT storage:`, raises the `kydrive_storage_reappeared` counter and writes a
 `platform.storage_reappeared` platform event. Clocks of replicas, the worker and the

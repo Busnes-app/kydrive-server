@@ -888,7 +888,7 @@ covered the fence. Upload chunks are fenced like blobs. Every S3 publish is reco
 is sent and cleared once confirmed (a database error refuses or fails it), so failed,
 timed-out or interrupted S3 publishes are
 recorded (`drive_unresolved_writes`), hidden before any date in their org and rechecked for
-the lifecycle period; dated purged orgs' prefixes are rechecked every six hours until a day after the date. A reappearing object
+the lifecycle period; dated purged orgs' prefixes are rechecked every six hours until found empty after the date. A reappearing object
 withdraws the dates it may affect and raises an alert, so every date is a conditional
 lifecycle estimate. A storage failure
 never holds back steps 5 and 6: the column stays NULL, and later passes retry the objects.

@@ -8,10 +8,11 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
 
 // A purged org whose storage was confirmed empty is not looked at on every pass: every six hours,
-// a minute's worth a pass when the storage is slow, until a day after its storage date. A failed
+// a minute's worth a pass when the storage is slow, until it was found empty after its storage date. A failed
 // look is repeated without holding up the others, and a restart looks at every org anew.
 func TestConfirmedOrgsAreRecheckedNowAndThen(t *testing.T) {
 	t.Parallel()
@@ -32,7 +33,10 @@ func TestConfirmedOrgsAreRecheckedNowAndThen(t *testing.T) {
 			t.Errorf("%s was hidden again", org)
 			return true, nil
 		},
-		empty: func(_ context.Context, org string) (bool, error) {
+		empty: func(ctx context.Context, org string) (bool, error) {
+			if end, ok := ctx.Deadline(); !ok || time.Until(end) > time.Minute {
+				t.Errorf("a look without a limit of a minute: %v", end)
+			}
 			clock = clock.Add(takes)
 			looks[org]++
 			if org == failing {
@@ -88,11 +92,20 @@ func TestConfirmedOrgsAreRecheckedNowAndThen(t *testing.T) {
 	}
 	takes, failing = 0, ""
 
-	// The last look is after the date, and then none.
-	clock = due.Add(time.Hour)
+	// The last look is after the date, and then none; but one that failed goes on until it succeeds.
+	clock, failing = due.Add(time.Hour), "gone-0000"
 	pass(orgs)
-	clock = due.Add(24 * time.Hour)
+	clock = due.Add(72 * time.Hour)
+	pass(1)
+	failing = ""
+	pass(1)
+	clock = clock.Add(72 * time.Hour)
 	pass(0)
+	restarted, err := drive.OpenMulti(o.ctx, o.db, testdb.Key)
+	noErr(t, "restart", err)
+	o.d = restarted
+	watch(o.d)
+	pass(orgs)
 	if n := o.count(t, `SELECT COUNT(*) FROM drive_orgs WHERE id LIKE 'gone-%' AND storage_erasure_due=?`, due.Unix()); n != orgs {
 		t.Fatalf("%d dates kept, want %d", n, orgs)
 	}

@@ -186,26 +186,38 @@ func (s *Store) ReconcileWrites(ctx context.Context) error {
 const (
 	// orgRecheck is how often the prefix of a purged org already confirmed empty is looked at again.
 	orgRecheck = 6 * time.Hour
-	// orgRecheckAfter is how long after its storage date it still is: the last look is after the date.
-	orgRecheckAfter = 24 * time.Hour
-	// orgRecheckBudget ends a pass's rechecks, so slow storage holds up nothing else for long; the
-	// next pass goes on with the rest.
+	// orgRecheckBudget ends a pass's rechecks, and also each single one, so slow storage holds up
+	// nothing else for long; the next pass goes on with the rest.
 	orgRecheckBudget = time.Minute
 )
 
 // recheckDatedOrgs looks again at the prefix of each purged org that was confirmed empty, every
-// orgRecheck until orgRecheckAfter past its storage date. That date came from a hide after the
+// orgRecheck until one look after its storage date finds it empty. That date came from a hide after the
 // org's write fence, so only what nobody expects is found here: a write the provider committed
 // late, or an object put back. One that is not empty raises an alert and is reopened: the next pass
 // hides it again and dates it anew. A failed look is repeated on the next pass, behind those that
 // wait longer. The schedule is only in memory: a restart, or another elected replica, looks at
-// every org anew.
+// every org anew, long past dates included.
 func (s *Store) recheckDatedOrgs(ctx context.Context) error {
 	s.recheckMu.Lock()
 	defer s.recheckMu.Unlock()
-	orgs, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE status='deleted' AND purged=1 AND seeded=0
-AND storage_erasure_due IS NOT NULL AND storage_erasure_due>? AND home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`, s.now().Add(-orgRecheckAfter).Unix())
+	rows, err := s.db.QueryContext(ctx, `SELECT id,storage_erasure_due FROM drive_orgs WHERE status='deleted' AND purged=1 AND seeded=0
+AND storage_erasure_due IS NOT NULL AND home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`)
 	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var orgs []string
+	due := map[string]int64{}
+	for rows.Next() {
+		var org string
+		var at int64
+		if err := rows.Scan(&org, &at); err != nil {
+			return err
+		}
+		orgs, due[org] = append(orgs, org), at
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
 	next := make(map[string]time.Time, len(orgs)) // drops the orgs no longer rechecked
@@ -223,7 +235,9 @@ AND storage_erasure_due IS NOT NULL AND storage_erasure_due>? AND home_region<>'
 		if ctx.Err() != nil || next[org].After(now) || now.After(until) {
 			break
 		}
-		empty, err := s.storage.OrgEmpty(ctx, org)
+		lookCtx, cancel := context.WithTimeout(ctx, orgRecheckBudget)
+		empty, err := s.storage.OrgEmpty(lookCtx, org)
+		cancel()
 		switch {
 		case err != nil:
 			next[org] = s.now()
@@ -231,6 +245,8 @@ AND storage_erasure_due IS NOT NULL AND storage_erasure_due>? AND home_region<>'
 		case !empty:
 			delete(next, org)
 			errs = append(errs, s.reappeared(ctx, org, "purged org prefix", time.Time{}))
+		case now.Unix() > due[org]:
+			next[org] = now.AddDate(1000, 0, 0) // done
 		default:
 			next[org] = s.now().Add(orgRecheck)
 		}
