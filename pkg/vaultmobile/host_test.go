@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient/vaulttest"
 )
 
 // scripted answers with one Answer after the other, the last one again and again.
@@ -121,6 +124,30 @@ func TestLateAnswerIsRefused(t *testing.T) {
 			if err := cl.late(); !errors.Is(err, errCheckTime) {
 				t.Errorf("%d after %v and verifying: %v", status, step, err)
 			}
+		}
+	}
+}
+
+// TestLateResultIsNotShown: verifying the last answer can pass the limit too.
+func TestLateResultIsNotShown(t *testing.T) {
+	t.Parallel()
+	refused := []string{vaulttest.Refused, codeNotListed, codeKeyChanged, codeFounderChanged}
+	for _, code := range slices.Concat(shownCodes, openCodes, refused) {
+		clock := time.Now()
+		cl := &client{begun: clock, now: func() time.Time { return clock }}
+		out, v := Outcome{Result: vaulttest.Result{Code: code}}, &Vault{}
+		clock = clock.Add(maxCheckTime)
+		if got, err := cl.checked(out, v); err != nil || got.Vault() != v || got.outcome.Code != code {
+			t.Errorf("%s in time: %v, %v", code, got, err)
+		}
+		clock = clock.Add(1)
+		got, err := cl.checked(out, v)
+		if slices.Contains(refused, code) {
+			if err != nil || got.outcome.Code != code {
+				t.Errorf("%s late: %v, %v", code, got, err)
+			}
+		} else if !errors.Is(err, errCheckTime) || got != nil {
+			t.Errorf("%s late: %v, %v", code, got, err)
 		}
 	}
 }

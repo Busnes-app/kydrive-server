@@ -173,9 +173,14 @@ func (c *Client) Check(id, kind string, acks []byte) (_ *Checked, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if slices.Contains(openCodes, out.Code) {
-		// The account's record takes a missing answer for a server that is down, and verifying takes time too.
-		if err := requests.late(); err != nil {
+	return requests.checked(out, v)
+}
+
+// checked is the check's result, if it came in time. The account's record takes a missing answer for a server
+// that is down, and verifying takes time too. A refusal stands however late it was reached.
+func (c *client) checked(out Outcome, v *Vault) (*Checked, error) {
+	if slices.Contains(shownCodes, out.Code) || slices.Contains(openCodes, out.Code) {
+		if err := c.late(); err != nil {
 			return nil, err
 		}
 	}
