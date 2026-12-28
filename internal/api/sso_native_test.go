@@ -41,7 +41,8 @@ type phoneSignIn struct {
 	*exportVault
 	pk, verifier string
 	now          time.Time
-	say          map[string]any // said in every ID token, over what finish says
+	say          map[string]any // said in every ID token, over what begin says
+	from         string         // the address post comes from, "" for the usual one
 }
 
 // phoneFlow is one sign-in between its start and its exchange.
@@ -76,6 +77,9 @@ func (h *phoneSignIn) post(path string, body map[string]any, headers ...string) 
 	r := httptest.NewRequest("POST", path, bytes.NewReader(data))
 	for i := 0; i+1 < len(headers); i += 2 {
 		r.Header.Set(headers[i], headers[i+1])
+	}
+	if h.from != "" {
+		r.RemoteAddr = h.from
 	}
 	return serve(h.srv, r)
 }
@@ -300,16 +304,18 @@ func TestPhoneCallbackPage(t *testing.T) {
 
 func TestPhoneExchangeRefuses(t *testing.T) {
 	h := newPhoneSignIn(t)
+	tries := 0
 	links := func() int { return h.m.count(t, `SELECT COUNT(*) FROM drive_devices WHERE read_only=1`) }
 	try := func(name string, change map[string]any, code int, want string) {
 		t.Helper()
+		tries++
+		h.from = fmt.Sprintf("192.0.2.%d:1", tries) // each its own attempt limit
 		body := h.body(h.begin("upmgr"), phoneKey(h))
 		maps.Copy(body, change)
 		w := h.post(nativeExchange, body)
 		if w.Code != code || !strings.Contains(w.Body.String(), want) || links() != 0 {
 			t.Errorf("%s: %d %s, want %d %s; %d links", name, w.Code, w.Body, code, want, links())
 		}
-		h.now = h.now.Add(time.Minute) // past the attempt limits
 	}
 	key, _ := xwing.Generate()
 	pk := base64.RawURLEncoding.EncodeToString(key.Public().Bytes())
