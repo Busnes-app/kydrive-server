@@ -207,6 +207,15 @@ jobs:
       - run: node --test deploy/vault-gateway/*.test.mjs
       - name: verify the vault client and browser adapter in WebAssembly
         run: GOOS=js GOARCH=wasm go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 ./pkg/vaultclient/... ./cmd/vault-browser
+      - name: the vault client builds for Android without SQLite
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: |
+          go build ./pkg/vaultclient/...
+          deps=$(go list -deps ./pkg/vaultclient/...)
+          if grep -i sqlite <<<"$deps"; then exit 1; fi
       - run: scripts/check-test-build-tag.sh
       - run: node web/src/ky-ui/check-brand.mjs web
       # web/dist is built here, not committed, so the Go steps embed the bundle from this commit.
