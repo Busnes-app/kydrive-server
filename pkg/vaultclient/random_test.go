@@ -74,6 +74,8 @@ func TestOpenRandomRefuses(t *testing.T) {
 	changed[len(changed)/2] ^= 1
 	forged := first.Manifest
 	forged.Signature = second.Manifest.Signature
+	empty := NewTree(first.Manifest.Vault)
+	empty.confirmed = true
 	whole := good
 	whole.Body = first.Body
 	for _, c := range []struct {
@@ -84,7 +86,7 @@ func TestOpenRandomRefuses(t *testing.T) {
 	}{
 		{"no tree", nil, good, first.Body},
 		{"a tree nobody confirmed", unconfirmed, good, first.Body},
-		{"a file the tree does not hold", NewTree(first.Manifest.Vault), good, first.Body},
+		{"a file the tree does not hold", empty, good, first.Body},
 		{"another signed revision than the tree's", confirmedAt(first.Manifest), RevisionRead{File: file, Number: 1, Manifest: second.Manifest}, second.Body},
 		{"a signature that is not this manifest's", confirmedAt(first.Manifest), RevisionRead{File: file, Number: 1, Manifest: forged}, first.Body},
 		{"another number", confirmedAt(first.Manifest), RevisionRead{File: file, Number: 2, Manifest: first.Manifest}, first.Body},
@@ -98,6 +100,9 @@ func TestOpenRandomRefuses(t *testing.T) {
 		if r, _, err := rd.OpenRandom(c.tree, c.in, bytes.NewReader(c.body)); err == nil || r != nil {
 			t.Errorf("%s was opened", c.name)
 		}
+	}
+	if r, _, err := rd.OpenRandom(confirmedAt(first.Manifest), good, nil); err == nil || r != nil {
+		t.Error("no source was opened")
 	}
 	if _, _, err := rd.OpenRandom(confirmedAt(first.Manifest), good, bytes.NewReader(first.Body)); err != nil {
 		t.Fatal(err)

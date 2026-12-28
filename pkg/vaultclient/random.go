@@ -15,15 +15,15 @@ import (
 // ciphertext in src had its size and SHA-256. in.Body must be empty. It returns the reader and the
 // plaintext's size.
 //
-// src must stay as it was checked: a caller keeps it where nobody else can write. Each read still
-// authenticates the chunks it decrypts, so a chunk changed later is an error, never other
-// plaintext. The reader stays usable after the Session moves on: when access ends is the caller's to
+// src must stay as it was checked: a caller keeps it where nobody else can write, and changing it
+// later is not supported. A changed chunk then fails to authenticate when it is next decrypted; one
+// the reader still remembers gives its checked plaintext without an error. The reader stays usable after the Session moves on: when access ends is the caller's to
 // decide before each read.
 func (b *Session) OpenRandom(t *Tree, in RevisionRead, src io.ReaderAt) (io.ReaderAt, int64, error) {
 	if t == nil || !t.Confirmed() {
 		return nil, 0, errors.New("The vault's files are not confirmed")
 	}
-	if len(in.Body) != 0 {
+	if src == nil || len(in.Body) != 0 {
 		return nil, 0, errors.New("Invalid file revision")
 	}
 	// An older, validly signed revision served instead of this one is a rollback.
