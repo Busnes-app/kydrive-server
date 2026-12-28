@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,7 +22,24 @@ import (
 // its sign-in ends (Unix seconds, 0 once ended); sign_in_binding is its keyring handoff binding, to be
 // claimed once before sign_in_binding_until; old_hash and old_pubkey are the token and key the last
 // renewal replaced, until the new ones are first used. sso_sid and login_at are the sign-in's.
-const nativeSignInSchema = `
+//
+// The triggers end the sign-ins that a logout covers when its record is deleted. A release before 67
+// that shares the database during a rollout deletes those records too and knows nothing of these
+// links, so without them a sign-in would open again. They must stay in step with ssoFencedSQL.
+func nativeSignInSchema(d dialect) string {
+	before := `julianday(login_at,'unixepoch')<julianday(REPLACE(OLD.cutoff,' +0000 UTC','Z'))`
+	if d.pg {
+		before = `to_timestamp(login_at)<OLD.cutoff`
+	}
+	const end = `UPDATE drive_devices SET sign_in_until=0,sign_in_binding='' WHERE read_only=1 AND revoked_at=0 AND `
+	return nativeSignInColumns +
+		d.afterTrigger("drive_phone_sid_logout", "DELETE", "sso_logouts", "OLD.sid<>''",
+			end+`sso_sid<>'' AND sso_sid=OLD.sid AND (OLD.org_id='' OR org_id=OLD.org_id);`) +
+		d.afterTrigger("drive_phone_subject_logout", "DELETE", "sso_subject_logouts", "OLD.subject<>''",
+			end+`user_id IN (SELECT u.id FROM users u WHERE u.sso_subject=OLD.subject AND (u.sso_provider=OLD.provider OR (OLD.provider='kysignon' AND u.sso_provider='scim'))) AND `+before+`;`)
+}
+
+const nativeSignInColumns = `
 ALTER TABLE drive_devices ADD COLUMN read_only BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_devices ADD COLUMN sign_in_until BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE drive_devices ADD COLUMN sign_in_binding TEXT NOT NULL DEFAULT '';
@@ -30,6 +48,19 @@ ALTER TABLE drive_devices ADD COLUMN old_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE drive_devices ADD COLUMN old_pubkey TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX drive_devices_old_hash ON drive_devices(old_hash) WHERE old_hash<>'';
 `
+
+// readOnlyPrefix starts the token of a read-only link. The dot is in no other device token.
+const readOnlyPrefix = DevicePrefix + "ro."
+
+// deviceHash is how a device token is stored. That of a read-only link is marked, so that a release
+// before schema 67, which looks for the bare hash and would take the link for an ordinary one, never
+// finds it and refuses the token.
+func deviceHash(token string) string {
+	if strings.HasPrefix(token, readOnlyPrefix) {
+		return "ro:" + tokenHash(token)
+	}
+	return tokenHash(token)
+}
 
 // NativeSignInLife is how long one sign-in opens files, counted from KyIdentity's own time of it.
 const NativeSignInLife = 24 * time.Hour
@@ -106,7 +137,7 @@ func (s *Store) SignInPhone(ctx context.Context, in PhoneSignIn) (token, device 
 	pubkey := base64.StdEncoding.EncodeToString(in.Key)
 	var made bool
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		token, device, made = DevicePrefix+secret256(), "", false
+		token, device, made = readOnlyPrefix+secret256(), "", false
 		if live, err := s.phoneSignInLive(ctx, tx, in); err != nil {
 			return err
 		} else if !live {
@@ -143,7 +174,7 @@ func (s *Store) SignInPhone(ctx context.Context, in PhoneSignIn) (token, device 
 			_, err := tx.ExecContext(ctx, `UPDATE drive_devices SET
 old_hash=CASE WHEN old_hash='' THEN hash ELSE old_hash END,old_pubkey=CASE WHEN old_hash='' THEN pubkey ELSE old_pubkey END,
 hash=?,pubkey=?,name=?,last_used=?,hard_expires_at=?,sso_sid=?,login_at=?,sign_in_until=?,sign_in_binding=?,sign_in_binding_until=? WHERE id=?`,
-				tokenHash(token), pubkey, in.Name, now.Unix(), hard, in.SID, in.IssuedAt.Unix(), until, in.Binding, bindingUntil, device)
+				deviceHash(token), pubkey, in.Name, now.Unix(), hard, in.SID, in.IssuedAt.Unix(), until, in.Binding, bindingUntil, device)
 			return err
 		}
 		if err := s.deviceSlot(ctx, tx, in.User, ""); err != nil {
@@ -151,7 +182,7 @@ hash=?,pubkey=?,name=?,last_used=?,hard_expires_at=?,sso_sid=?,login_at=?,sign_i
 		}
 		device, made = uuid.NewString(), true
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_devices(id,user_id,name,platform,hash,created,last_used,pubkey,sso_sid,login_at,hard_expires_at,org_id,read_only,sign_in_until,sign_in_binding,sign_in_binding_until) VALUES(?,?,?,?,?,?,?,?,?,?,?,`+userOrg("?")+`,1,?,?,?)`,
-			device, in.User, in.Name, in.Platform, tokenHash(token), now.Format(time.RFC3339Nano), now.Unix(), pubkey, in.SID, in.IssuedAt.Unix(), hard, in.User, until, in.Binding, bindingUntil); err != nil {
+			device, in.User, in.Name, in.Platform, deviceHash(token), now.Format(time.RFC3339Nano), now.Unix(), pubkey, in.SID, in.IssuedAt.Unix(), hard, in.User, until, in.Binding, bindingUntil); err != nil {
 			return err
 		}
 		return event(ctx, tx, in.User, "device.linked", device)
@@ -166,9 +197,9 @@ hash=?,pubkey=?,name=?,last_used=?,hard_expires_at=?,sso_sid=?,login_at=?,sign_i
 	// here leaves no sign-in open either.
 	if live, err := s.phoneSignInLive(ctx, s.db, in); err != nil || !live {
 		if made {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=? AND hash=? AND revoked_at=0`, device, tokenHash(token))
+			_, _ = s.db.ExecContext(ctx, `DELETE FROM drive_devices WHERE id=? AND hash=? AND revoked_at=0`, device, deviceHash(token))
 		} else {
-			_, _ = s.db.ExecContext(ctx, `UPDATE drive_devices SET sign_in_until=0,sign_in_binding='' WHERE id=? AND hash=?`, device, tokenHash(token))
+			_, _ = s.db.ExecContext(ctx, `UPDATE drive_devices SET sign_in_until=0,sign_in_binding='' WHERE id=? AND hash=?`, device, deviceHash(token))
 		}
 		if err != nil {
 			return "", "", err
@@ -253,14 +284,14 @@ func (s *Store) ClaimPhoneBinding(ctx context.Context, token string) (string, er
 	var binding string
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		now := s.nowTime().Unix()
-		err := tx.QueryRowContext(ctx, `SELECT sign_in_binding FROM drive_devices WHERE hash=? AND revoked_at=0 AND sign_in_binding<>'' AND sign_in_binding_until>?`, tokenHash(token), now).Scan(&binding)
+		err := tx.QueryRowContext(ctx, `SELECT sign_in_binding FROM drive_devices WHERE hash=? AND revoked_at=0 AND sign_in_binding<>'' AND sign_in_binding_until>?`, deviceHash(token), now).Scan(&binding)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET sign_in_binding='' WHERE hash=? AND revoked_at=0 AND sign_in_binding=?`, tokenHash(token), binding)
+		res, err := tx.ExecContext(ctx, `UPDATE drive_devices SET sign_in_binding='' WHERE hash=? AND revoked_at=0 AND sign_in_binding=?`, deviceHash(token), binding)
 		if err != nil {
 			return err
 		}

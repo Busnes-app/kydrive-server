@@ -411,7 +411,7 @@ func (s *Store) createPostgres(ctx context.Context) error {
 		}
 		fallthrough
 	case 66:
-		if _, err := tx.ExecContext(ctx, nativeSignInSchema); err != nil {
+		if _, err := tx.ExecContext(ctx, nativeSignInSchema(dialect{pg: true})); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_schema(version) VALUES(67)`); err != nil {
@@ -434,7 +434,7 @@ func (s *Store) createPostgres(ctx context.Context) error {
 // postgresSchema is the drive schema at postgresVersion.
 func postgresSchema() string {
 	pg := dialect{pg: true}
-	return postgresTables + nameFreeSchema(pg) + tenancySchema(pg, orgOwned, orgNullable) + staffAdminSchema(pg) + erasuresSchema(pg) + poolSchema(pg) + cellsSearchSchema(pg) + vaultSchema(pg) + vaultDocumentsSchema + vaultEditorBlobsSchema + vaultCheckpointsSchema + vaultRecoverySchema + vaultStorageSchema + vaultTreeSchema + vaultHistorySchema + vaultRecoveryErasSchema + completionsSchema + vaultMeterSchema + vaultRestoredSchema + suiteFeedSchema + fileReservationSchema + workspaceVaultsSchema(pg) + publicLinksSchema(pg) + vaultWitnessRestoredSchema + vaultRecoveryEnvelopeSchema + deviceSessionLifetimeSchema + deviceLogoutIndexSchema + vaultFeedLinkSchema(pg) + storageErasureSchema + vaultIntentSchema + vaultNoticeSchema + vaultSelfCheckSchema + orgUsageSchema(pg) + uploadReceiptSchema + endedDevicesSchema + vaultReplayedSchema + removalsSchema + unreadAccountsSchema + orgExportSchema + vaultUnplacedSchema + vaultTurnsSchema + peopleFoldersSchema(pg) + nativeSignInSchema
+	return postgresTables + nameFreeSchema(pg) + tenancySchema(pg, orgOwned, orgNullable) + staffAdminSchema(pg) + erasuresSchema(pg) + poolSchema(pg) + cellsSearchSchema(pg) + vaultSchema(pg) + vaultDocumentsSchema + vaultEditorBlobsSchema + vaultCheckpointsSchema + vaultRecoverySchema + vaultStorageSchema + vaultTreeSchema + vaultHistorySchema + vaultRecoveryErasSchema + completionsSchema + vaultMeterSchema + vaultRestoredSchema + suiteFeedSchema + fileReservationSchema + workspaceVaultsSchema(pg) + publicLinksSchema(pg) + vaultWitnessRestoredSchema + vaultRecoveryEnvelopeSchema + deviceSessionLifetimeSchema + deviceLogoutIndexSchema + vaultFeedLinkSchema(pg) + storageErasureSchema + vaultIntentSchema + vaultNoticeSchema + vaultSelfCheckSchema + orgUsageSchema(pg) + uploadReceiptSchema + endedDevicesSchema + vaultReplayedSchema + removalsSchema + unreadAccountsSchema + orgExportSchema + vaultUnplacedSchema + vaultTurnsSchema + peopleFoldersSchema(pg) + nativeSignInSchema(pg)
 }
 
 // dialect spells what the two backends write differently: triggers and IS NOT between values.

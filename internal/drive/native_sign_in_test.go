@@ -3,6 +3,7 @@ package drive_test
 import (
 	"crypto/elliptic"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -382,6 +383,75 @@ func TestLogoutEndsThePhoneSignIn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A release before schema 67 may share the database while replicas are replaced. It looks tokens up by
+// their bare hash, and deletes the record of a logout without ending the sign-ins it covers.
+func TestOlderReleaseAndPhoneLinks(t *testing.T) {
+	t.Parallel()
+	p := newPhones(t)
+	_, key := deviceKey(t, elliptic.P256())
+	_, next := deviceKey(t, elliptic.P256())
+	token, id := p.signIn(t, p.in(key, "first"))
+	in := p.in(next, "second")
+	in.Renew, in.RenewKey = id, parsed(t, key)
+	renewed, _ := p.signIn(t, in)
+	unseen := func(when, table string) {
+		t.Helper()
+		for _, tok := range []string{token, renewed} {
+			if n := p.count(t, `SELECT COUNT(*) FROM `+table+` WHERE hash=?`, drive.TokenHash(tok)); n != 0 {
+				t.Fatalf("%s: an older release finds the link", when)
+			}
+		}
+	}
+	unseen("renewed", "drive_devices")
+	laptop := p.device(t, "a1", "laptop", "linux", 0, 0)
+	for what, c := range map[string]struct{ made, gone string }{
+		"session": {`INSERT INTO sso_logouts(sid,org_id,expires_at) VALUES('SID','org-a',?)`, `DELETE FROM sso_logouts`},
+		"any org": {`INSERT INTO sso_logouts(sid,org_id,expires_at) VALUES('SID','',?)`, `DELETE FROM sso_logouts`},
+		"subject": {`INSERT INTO sso_subject_logouts(provider,subject,cutoff,expires_at) VALUES('kysignon','sub-a1',?,?)`, `DELETE FROM sso_subject_logouts`},
+	} {
+		sid := "sid-" + what
+		in := p.in(next, sid)
+		in.Renew, in.RenewKey = id, parsed(t, next)
+		renewed, _ = p.signIn(t, in)
+		in = p.in(devKey, "other-"+what)
+		in.User = "a2"
+		others, _ := p.signIn(t, in)
+		p.signedIn(t, what, renewed, next)
+		args := []any{p.now.UTC()}
+		if what == "subject" {
+			args = []any{p.now.Add(500 * time.Millisecond).UTC(), p.now.UTC()}
+		}
+		p.exec(t, strings.ReplaceAll(c.made, "SID", sid), args...)
+		p.signedOut(t, what+", recorded", renewed, next)
+		p.exec(t, c.gone)
+		p.signedOut(t, what+", its record deleted", renewed, next)
+		if _, err := p.d.ClaimPhoneBinding(p.ctx, renewed); !errors.Is(err, drive.ErrNotFound) {
+			t.Fatalf("%s: the binding is left: %v", what, err)
+		}
+		p.signedIn(t, what+", somebody else", others, devKey)
+		// A sign-in from after the logout is not covered by it.
+		if what == "subject" {
+			p.exec(t, c.made, p.now.Add(-time.Minute).UTC(), p.now.UTC())
+			p.exec(t, c.gone)
+			p.signedIn(t, "signed in after the logout", others, devKey)
+			in := p.in(next, "later")
+			in.Renew, in.RenewKey = id, parsed(t, next)
+			renewed, _ = p.signIn(t, in)
+			p.exec(t, c.made, p.now.Add(-time.Minute).UTC(), p.now.UTC())
+			p.exec(t, c.gone)
+			p.signedIn(t, "signed in after the logout", renewed, next)
+		}
+	}
+	if _, err := p.d.DeviceAuth(p.ctx, laptop, func(string, *drive.DeviceKey) error { return nil }); err != nil {
+		t.Fatalf("a computer was touched: %v", err)
+	}
+	if err := p.st.Users().DeleteDirectoryUser(p.ctx, "a1", 0, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	unseen("deleted", "drive_ended_devices")
+	p.revoked(t, "deleted", renewed, next, true)
 }
 
 // Whatever ends an account's access reaches a phone whose sign-in is long over.

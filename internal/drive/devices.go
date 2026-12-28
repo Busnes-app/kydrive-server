@@ -546,7 +546,7 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	if !strings.HasPrefix(token, DevicePrefix) {
 		return DevicePrincipal{}, ErrDenied
 	}
-	hash := tokenHash(token)
+	hash := deviceHash(token)
 	p, err := s.authDevice(ctx, byToken, hash, verify)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return p, err
@@ -845,7 +845,7 @@ func (s *Store) WipeRevokedDevice(ctx context.Context, user, id string) error {
 func (s *Store) UnlinkDevice(ctx context.Context, user, token string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var id string
-		err := tx.QueryRowContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE hash=? AND user_id=? AND revoked_at=0 RETURNING id`, s.nowTime().Unix(), tokenHash(token), user).Scan(&id)
+		err := tx.QueryRowContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE hash=? AND user_id=? AND revoked_at=0 RETURNING id`, s.nowTime().Unix(), deviceHash(token), user).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrDenied
 		}
