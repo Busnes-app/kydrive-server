@@ -173,8 +173,11 @@ func (c *Client) Check(id, kind string, acks []byte) (_ *Checked, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if requests.spent != nil && slices.Contains(openCodes, out.Code) {
-		return nil, requests.spent // the account's record takes a missing answer for a server that is down
+	if slices.Contains(openCodes, out.Code) {
+		// The account's record takes a missing answer for a server that is down, and verifying takes time too.
+		if err := requests.late(); err != nil {
+			return nil, err
+		}
 	}
 	return &Checked{out, v}, nil
 }
@@ -449,7 +452,8 @@ func (c *Client) Recheck() (err error) {
 }
 
 // Report tells KyIdentity this phone's place in the account's record. The app calls it in the background
-// after a Check that showed a workspace; nothing depends on its result.
+// after a Check that showed a workspace. An error means KyIdentity may not have it; the next Report says it
+// again, and nothing else depends on it.
 func (c *Client) Report() (err error) {
 	defer caught(&err)
 	if err := c.account.begin(); err != nil {

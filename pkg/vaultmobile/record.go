@@ -413,10 +413,12 @@ func (r *record) append(log int64, l vaultclient.SeenLink, generation int64, res
 	return vaulttest.PutAccepted, nil
 }
 
+var errNotReported = errors.New("KyIdentity did not take this phone's place in the record")
+
 // report tells KyIdentity which entry this device last verified, so it keeps the ones after it.
 func (r *record) report(device string, counter int64, pin vaultclient.SeenPin) error {
 	if r.token.sub == "" && !r.identify() {
-		return nil
+		return errNotReported
 	}
 	id := strings.ReplaceAll(device, "-", "")
 	signature, _, err := r.signOp("pin", r.generation, id, strconv.FormatInt(counter, 10), strconv.FormatInt(pin.Log, 10), strconv.FormatInt(pin.Head.Sequence, 10))
@@ -427,6 +429,9 @@ func (r *record) report(device string, counter int64, pin vaultclient.SeenPin) e
 	if err != nil {
 		return err
 	}
-	_, err = r.send("PUT", recordAPI+"/pins/"+id, body, "", nil)
+	a, err := r.send("PUT", recordAPI+"/pins/"+id, body, "", nil)
+	if err == nil && (a == nil || a.Status/100 != 2) {
+		return errNotReported
+	}
 	return err
 }

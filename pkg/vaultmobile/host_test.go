@@ -91,6 +91,40 @@ func TestRequestsAreBounded(t *testing.T) {
 	}
 }
 
+// slow is a server whose answers each take step.
+type slow struct {
+	scripted
+	clock *time.Time
+	step  time.Duration
+}
+
+func (h *slow) Do(m, p string, headers, body []byte, limit int64) (*Answer, error) {
+	*h.clock = h.clock.Add(h.step)
+	return h.scripted.Do(m, p, headers, body, limit)
+}
+
+func TestLateAnswerIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		for step, want := range map[time.Duration]error{maxCheckTime: nil, maxCheckTime + 1: errCheckTime} {
+			clock := time.Now()
+			h := &slow{scripted{answers: []Answer{{Status: status, Body: []byte(`{"error":"device_revoked"}`)}}}, &clock, step}
+			cl := &client{host: h, sleep: func(time.Duration) {}, closed: open, now: func() time.Time { return clock }}
+			if err := cl.late(); err != nil {
+				t.Errorf("before the first request: %v", err)
+			}
+			a, err := cl.do("GET", "/x", nil, nil)
+			if !errors.Is(err, want) || (a == nil) != (want != nil) || want != nil && cl.ended != nil {
+				t.Errorf("%d after %v: %v, %v", status, step, a, err)
+			}
+			clock = clock.Add(1) // verifying the answer passes the limit
+			if err := cl.late(); !errors.Is(err, errCheckTime) {
+				t.Errorf("%d after %v and verifying: %v", status, step, err)
+			}
+		}
+	}
+}
+
 // pagedFeed is a server whose feed never ends.
 type pagedFeed struct {
 	scripted

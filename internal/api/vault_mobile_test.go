@@ -452,6 +452,28 @@ func TestPhoneOpensWorkspace(t *testing.T) {
 	if err := c.Report(); err != nil || p.record.pins[device] != [2]int64{3, 5} {
 		t.Fatalf("the counter began anew: %v, %v", p.record.pins, err)
 	}
+
+	// A report KyIdentity did not take is an error, whichever request fails.
+	for _, failing := range []string{"/token", "/pins/" + device} {
+		for _, status := range []int{503, 403, 200} { // 200 is a page of a proxy, which has no token
+			if status == 200 && failing != "/token" {
+				continue
+			}
+			p.host.before = func(_, path string) *vaultmobile.Answer {
+				if strings.HasSuffix(path, failing) {
+					return &vaultmobile.Answer{Status: status}
+				}
+				return nil
+			}
+			if err := c.Report(); err == nil || p.record.pins[device] != [2]int64{3, 5} {
+				t.Errorf("%s answered %d: %v, %v", failing, status, p.record.pins, err)
+			}
+		}
+	}
+	p.host.before = nil
+	if err := c.Report(); err != nil || p.record.pins[device][0] <= 3 {
+		t.Errorf("the next report: %v, %v", p.record.pins, err)
+	}
 }
 
 // An older copy of the feed, as a server put back would serve it, is not shown.

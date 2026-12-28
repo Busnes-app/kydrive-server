@@ -127,11 +127,8 @@ func (c *client) send(method, path string, headers map[string]string, body []byt
 	if c.begun.IsZero() {
 		c.begun = c.now()
 	}
-	if c.spent == nil && c.now().Sub(c.begun) > maxCheckTime {
-		c.spent = errCheckTime
-	}
-	if c.spent != nil {
-		return nil, c.spent
+	if err := c.late(); err != nil {
+		return nil, err
 	}
 	all := map[string]string{formatHeader: format}
 	if body != nil {
@@ -158,10 +155,18 @@ func (c *client) send(method, path string, headers map[string]string, body []byt
 	case c.bytes > maxCheckBytes:
 		c.spent = errCheckSize
 	}
-	if c.spent != nil {
-		return nil, c.spent
+	if err := c.late(); err != nil { // the answer itself may have taken too long
+		return nil, err
 	}
 	return a, nil
+}
+
+// late is the bound the check ran into, its time included.
+func (c *client) late() error {
+	if c.spent == nil && !c.begun.IsZero() && c.now().Sub(c.begun) > maxCheckTime {
+		c.spent = errCheckTime
+	}
+	return c.spent
 }
 
 // get reads JSON into out. Any other answer than a success is an *answerError.
