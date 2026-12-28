@@ -191,6 +191,13 @@ const (
 	orgRecheckBudget = time.Minute
 )
 
+// datedOrg is a purged org and its storage date. A new date, whichever replica set it, is looked at
+// anew.
+type datedOrg struct {
+	id  string
+	due int64
+}
+
 // recheckDatedOrgs looks again at the prefix of each purged org that was confirmed empty, every
 // orgRecheck until one look after its storage date finds it empty. That date came from a hide after the
 // org's write fence, so only what nobody expects is found here: a write the provider committed
@@ -207,27 +214,25 @@ AND storage_erasure_due IS NOT NULL AND home_region<>'' AND (`+cellServing("driv
 		return err
 	}
 	defer rows.Close()
-	var orgs []string
-	due := map[string]int64{}
+	var orgs []datedOrg
 	for rows.Next() {
-		var org string
-		var at int64
-		if err := rows.Scan(&org, &at); err != nil {
+		var org datedOrg
+		if err := rows.Scan(&org.id, &org.due); err != nil {
 			return err
 		}
-		orgs, due[org] = append(orgs, org), at
+		orgs = append(orgs, org)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
-	next := make(map[string]time.Time, len(orgs)) // drops the orgs no longer rechecked
+	next := make(map[datedOrg]time.Time, len(orgs)) // drops the orgs and dates no longer there
 	for _, org := range orgs {
 		if at, ok := s.recheckAt[org]; ok {
 			next[org] = at
 		}
 	}
 	s.recheckAt = next
-	slices.SortStableFunc(orgs, func(a, b string) int { return next[a].Compare(next[b]) })
+	slices.SortStableFunc(orgs, func(a, b datedOrg) int { return next[a].Compare(next[b]) })
 	until := s.now().Add(orgRecheckBudget)
 	var errs []error
 	for _, org := range orgs {
@@ -236,16 +241,16 @@ AND storage_erasure_due IS NOT NULL AND home_region<>'' AND (`+cellServing("driv
 			break
 		}
 		lookCtx, cancel := context.WithTimeout(ctx, orgRecheckBudget)
-		empty, err := s.storage.OrgEmpty(lookCtx, org)
+		empty, err := s.storage.OrgEmpty(lookCtx, org.id)
 		cancel()
 		switch {
 		case err != nil:
 			next[org] = s.now()
-			errs = append(errs, fmt.Errorf("org %s object storage: %w", org, err))
+			errs = append(errs, fmt.Errorf("org %s object storage: %w", org.id, err))
 		case !empty:
 			delete(next, org)
-			errs = append(errs, s.reappeared(ctx, org, "purged org prefix", time.Time{}))
-		case now.Unix() > due[org]:
+			errs = append(errs, s.reappeared(ctx, org.id, "purged org prefix", time.Time{}))
+		case now.Unix() > org.due:
 			next[org] = now.AddDate(1000, 0, 0) // done
 		default:
 			next[org] = s.now().Add(orgRecheck)

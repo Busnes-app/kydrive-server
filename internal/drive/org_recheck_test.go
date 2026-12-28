@@ -101,6 +101,10 @@ func TestConfirmedOrgsAreRecheckedNowAndThen(t *testing.T) {
 	pass(1)
 	clock = clock.Add(72 * time.Hour)
 	pass(0)
+	o.exec(t, `UPDATE drive_orgs SET storage_erasure_due=? WHERE id='gone-0000'`, clock.Unix()-1) // another replica dated it anew
+	pass(1)
+	pass(0)
+	o.exec(t, `UPDATE drive_orgs SET storage_erasure_due=? WHERE id='gone-0000'`, due.Unix())
 	restarted, err := drive.OpenMulti(o.ctx, o.db, testdb.Key)
 	noErr(t, "restart", err)
 	o.d = restarted
