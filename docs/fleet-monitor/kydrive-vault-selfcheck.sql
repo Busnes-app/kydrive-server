@@ -12,7 +12,14 @@
 --   local all fleet_kydrive reject
 -- and no host line for it. PostgreSQL has no per-role CONNECT denial: other databases grant
 -- CONNECT to PUBLIC, so the reject line is what keeps the role out of them.
--- Undo: DROP SCHEMA fleet_monitor CASCADE; DROP OWNED BY fleet_kydrive; DROP ROLE fleet_kydrive;
+-- Undo, by name (DROP OWNED BY would also take the role's rights on other databases):
+--   BEGIN;
+--   DROP FUNCTION fleet_monitor.kydrive_vault_selfcheck();
+--   REVOKE USAGE ON SCHEMA fleet_monitor FROM fleet_kydrive;
+--   DROP SCHEMA fleet_monitor;
+--   REVOKE CONNECT ON DATABASE <kydrive database> FROM fleet_kydrive;
+--   DROP ROLE fleet_kydrive;
+--   COMMIT;
 BEGIN;
 
 CREATE ROLE fleet_kydrive LOGIN CONNECTION LIMIT 2;
