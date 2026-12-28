@@ -190,6 +190,11 @@ func SweepOrphansForTest(s *Server, ctx context.Context) { s.sweepOrphans(ctx) }
 // AlertUnreadForTest is what follows each org poll; last is when it last said anything.
 func AlertUnreadForTest(s *Server, ctx context.Context, last *time.Time) { s.alertUnread(ctx, last) }
 
+// RunSuiteOrgsForTest is RunSuiteOrgs with a poll every interval.
+func RunSuiteOrgsForTest(s *Server, ctx context.Context, every time.Duration) {
+	s.runSuiteOrgs(ctx, every)
+}
+
 // PurgeLifecycleForTest runs the org purge and erasures that follow each org poll.
 func PurgeLifecycleForTest(s *Server, ctx context.Context) { s.purgeLifecycle(ctx) }
 
