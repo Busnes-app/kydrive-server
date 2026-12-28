@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/suitedir"
@@ -45,18 +47,44 @@ func (s *Server) multi() bool {
 
 // RunSuiteOrgs mirrors KyIdentity's orgs into the registry every suiteOrgsPoll until ctx ends.
 // cmd/server starts it; a single-tenant install has no orgs to read.
-func (s *Server) RunSuiteOrgs(ctx context.Context) {
+func (s *Server) RunSuiteOrgs(ctx context.Context) { s.runSuiteOrgs(ctx, suiteOrgsPoll) }
+
+// runSuiteOrgs polls at every interval. Each poll wakes the clean-up of what was deleted, which runs
+// beside the polls, one pass at a time: however slow the storage is, no poll waits for it. It returns
+// once the clean-up has stopped too, so the next elected replica never runs beside this one.
+func (s *Server) runSuiteOrgs(ctx context.Context, every time.Duration) {
 	if !s.multi() {
 		return
 	}
-	tick := time.NewTicker(suiteOrgsPoll)
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	started := time.Now()
-	var payments, unread time.Time
+	var payments, unread, late time.Time
+	var cleaned atomic.Int64 // when a clean-up pass last ended without an error, Unix ms
+	cleaned.Store(s.now().UnixMilli())
+	wake := make(chan struct{}, 1)
+	var cleanUp sync.WaitGroup
+	defer cleanUp.Wait()
+	cleanUp.Go(func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			if s.purgeLifecycle(ctx) {
+				cleaned.Store(s.now().UnixMilli())
+			}
+		}
+	})
 	for {
 		s.orgsPass(ctx, started, &payments)
 		s.alertUnread(ctx, &unread)
-		s.purgeLifecycle(ctx)
+		s.alertCleanUp(time.UnixMilli(cleaned.Load()), &late)
+		select {
+		case wake <- struct{}{}:
+		default: // a pass is still running, and another already waits
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -75,6 +103,20 @@ func (s *Server) alertUnread(ctx context.Context, last *time.Time) {
 	}
 	*last = now
 	log.Printf("ALERT restore: KyIdentity has not sent %d accounts since the restore at %s; their devices wait. Resync the directory there (docs/RESTORE.md, step 6)", n, since.UTC().Format(time.RFC3339))
+}
+
+// cleanUpLate is how long the clean-up may go without a pass that ended without an error.
+const cleanUpLate = time.Hour
+
+// alertCleanUp says, once an hour, that no clean-up pass ended without an error since cleaned: it
+// fails or hangs, which a fresh poll would otherwise hide. last is when it said so.
+func (s *Server) alertCleanUp(cleaned time.Time, last *time.Time) {
+	now := s.now()
+	if now.Sub(cleaned) < cleanUpLate || now.Sub(*last) < time.Hour {
+		return
+	}
+	*last = now
+	log.Printf("ALERT clean-up: no pass over deleted organizations and erased members ended without an error for %s; it goes on trying", now.Sub(cleaned).Round(time.Minute))
 }
 
 // orgsPass is one poll by the worker, which runs since started, then the first payments: payments is
@@ -105,17 +147,19 @@ func (s *Server) orgsPass(ctx context.Context, started time.Time, payments *time
 var errNoSuite = errors.New("KySignOn is not configured")
 
 // purgeLifecycle purges the orgs recorded deleted and carries out recorded erasures, then
-// removes the blobs they left. It runs after every org poll, failed ones included: PurgeOrgs
+// removes the blobs they left. An org poll wakes it, a failed one too: PurgeOrgs
 // retries a purged org's object cleanup. Neither deletes anything more once the last successful
-// poll is older than drive.OrgsPurgeAge.
-func (s *Server) purgeLifecycle(ctx context.Context) {
+// poll is older than drive.OrgsPurgeAge. It reports whether the whole pass went without an error.
+func (s *Server) purgeLifecycle(ctx context.Context) (ok bool) {
 	d := s.store.Drive()
+	ok = true
 	for _, p := range []struct {
 		what  string
 		purge func(context.Context) ([]drive.OrgBlob, error)
 	}{{"org purge", d.PurgeOrgs}, {"member erasure", d.EraseMembers}} {
 		what := p.what
 		blobs, err := p.purge(ctx)
+		ok = ok && err == nil
 		if err != nil && ctx.Err() == nil {
 			log.Printf("%s: %s", what, qmark.LogText(err))
 		}
@@ -123,19 +167,27 @@ func (s *Server) purgeLifecycle(ctx context.Context) {
 			continue // recorded; HideErasureBlobs removes them below
 		}
 		if err := drive.RemoveOrgBlobs(s.blobRoot(), blobs); err != nil {
+			ok = false
 			log.Printf("%s blob cleanup: %s", what, qmark.LogText(err))
 		}
 	}
 	// Every pass, so a failed removal is retried; each erasure is dated once all its blobs are
 	// confirmed gone.
-	if err := d.HideErasureBlobs(ctx, s.blobRoot(), s.stagingRoot()); err != nil && ctx.Err() == nil {
-		log.Printf("member erasure blob cleanup: %s", qmark.LogText(err))
+	if err := d.HideErasureBlobs(ctx, s.blobRoot(), s.stagingRoot()); err != nil {
+		ok = false
+		if ctx.Err() == nil {
+			log.Printf("member erasure blob cleanup: %s", qmark.LogText(err))
+		}
 	}
 	// Publishes whose outcome is unknown: hidden once settled, rechecked, and an alert raised
 	// if one turns current. Dates in their org wait for them.
-	if err := d.ReconcileWrites(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("unresolved publish reconcile: %s", qmark.LogText(err))
+	if err := d.ReconcileWrites(ctx); err != nil {
+		ok = false
+		if ctx.Err() == nil {
+			log.Printf("unresolved publish reconcile: %s", qmark.LogText(err))
+		}
 	}
+	return ok && ctx.Err() == nil
 }
 
 // pollOrgs applies KyIdentity's erasures, then the orgs changed since the last poll. A failed

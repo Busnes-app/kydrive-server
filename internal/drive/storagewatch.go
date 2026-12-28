@@ -7,6 +7,7 @@ import (
 	"expvar"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 )
@@ -182,25 +183,56 @@ func (s *Store) ReconcileWrites(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// recheckDatedOrgs lists the prefix of each purged org dated less than the bucket lifecycle
-// ago. One that is not empty raises an alert and is reopened: the next pass hides it again and
-// dates it anew.
+const (
+	// orgRecheck is how often the prefix of a purged org already confirmed empty is looked at again.
+	orgRecheck = 6 * time.Hour
+	// orgRecheckAfter is how long after its storage date it still is: the last look is after the date.
+	orgRecheckAfter = 24 * time.Hour
+	// orgRecheckBudget ends a pass's rechecks, so slow storage holds up nothing else for long; the
+	// next pass goes on with the rest.
+	orgRecheckBudget = time.Minute
+)
+
+// recheckDatedOrgs looks again at the prefix of each purged org that was confirmed empty, every
+// orgRecheck until orgRecheckAfter past its storage date. That date came from a hide after the
+// org's write fence, so only what nobody expects is found here: a write the provider committed
+// late, or an object put back. One that is not empty raises an alert and is reopened: the next pass
+// hides it again and dates it anew. A failed look is repeated on the next pass, behind those that
+// wait longer. The schedule is only in memory: a restart, or another elected replica, looks at
+// every org anew.
 func (s *Store) recheckDatedOrgs(ctx context.Context) error {
+	s.recheckMu.Lock()
+	defer s.recheckMu.Unlock()
 	orgs, err := column(ctx, s.db, `SELECT id FROM drive_orgs WHERE status='deleted' AND purged=1 AND seeded=0
-AND storage_erasure_due IS NOT NULL AND storage_erasure_due>? AND home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`, s.now().Unix())
+AND storage_erasure_due IS NOT NULL AND storage_erasure_due>? AND home_region<>'' AND (`+cellServing("drive_orgs")+`) ORDER BY id`, s.now().Add(-orgRecheckAfter).Unix())
 	if err != nil {
 		return err
 	}
+	next := make(map[string]time.Time, len(orgs)) // drops the orgs no longer rechecked
+	for _, org := range orgs {
+		if at, ok := s.recheckAt[org]; ok {
+			next[org] = at
+		}
+	}
+	s.recheckAt = next
+	slices.SortStableFunc(orgs, func(a, b string) int { return next[a].Compare(next[b]) })
+	until := s.now().Add(orgRecheckBudget)
 	var errs []error
 	for _, org := range orgs {
-		if ctx.Err() != nil {
+		now := s.now()
+		if ctx.Err() != nil || next[org].After(now) || now.After(until) {
 			break
 		}
 		empty, err := s.storage.OrgEmpty(ctx, org)
-		if err != nil {
+		switch {
+		case err != nil:
+			next[org] = s.now()
 			errs = append(errs, fmt.Errorf("org %s object storage: %w", org, err))
-		} else if !empty {
+		case !empty:
+			delete(next, org)
 			errs = append(errs, s.reappeared(ctx, org, "purged org prefix", time.Time{}))
+		default:
+			next[org] = s.now().Add(orgRecheck)
 		}
 	}
 	return errors.Join(errs...)

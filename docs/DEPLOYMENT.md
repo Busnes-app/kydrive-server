@@ -277,6 +277,10 @@ The date then waits for the first successful orphan sweep that covers the window
 runs hourly and leaves everything younger than the window alone, so the date appears about six
 hours after the erasure.
 
+The clean-up runs beside the reading of KyIdentity's organizations, so slow storage never makes
+`/readyz` report `"tenancy_sync":"failing"`. When no clean-up pass ended without an error for an hour,
+the server logs `ALERT clean-up:` once an hour and goes on trying.
+
 A storage failure does not hold back the purge. The org's rows and key go, and the org is
 marked purged without a storage estimate. Later passes hide the objects again. Platform staff read
 `GET /api/drive/erasure-status?org=<id>` or `?subject=<KyIdentity subject>`. The response is
@@ -288,7 +292,7 @@ does not commit a write after KyDrive gave up on it. KyDrive cannot prove the se
 records every S3 publish in its database before sending it and clears the record only once
 the service confirms it. If the database cannot take the record, the upload is refused and
 sent again by the client. A failed, timed-out or interrupted publish stays recorded, is
-hidden before any date in its org, and is rechecked for 32 days; dated purged orgs' prefixes are rechecked too. An object found current again is
+hidden before any date in its org, and is rechecked for 32 days; a dated purged org's prefix is looked at again every six hours until a day after its date. An object found current again is
 hidden, its dates are withdrawn and given again later, and the server logs
 `ALERT storage:`, raises the `kydrive_storage_reappeared` counter and writes a
 `platform.storage_reappeared` platform event. Clocks of replicas, the worker and the
