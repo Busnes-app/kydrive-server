@@ -27,6 +27,8 @@ opened files.
   link, and the app deletes nothing for it. What a check found is `Outcome.Code`.
 - `device_revoked` is reported only when `GET /api/drive/device` and `GET /api/vault/account` both say it, and
   `Outcome.Wipe` only when both ask for it. Every other code, `device_wipe_pending` too, deletes nothing.
+- `sign_in_again` is the outcome also when KyDrive itself refuses a request because the sign-in is over. Like
+  `device_clock` it never hides a refusal of the workspace or an answer about the link.
 - One check is bounded: `Host.Do`'s `limit` per answer, and the total bytes, time and feed entries in
   `host.go` and `feed.go`. Past a bound the check is an error, also where a missing answer is allowed. The app
   stops reading a body at `limit`; the library checks it again.

@@ -197,3 +197,43 @@ func TestRevokedNeedsBothAnswers(t *testing.T) {
 		}
 	}
 }
+
+// What ends every request is kept: the first answer about the clock or the sign-in, unless one is about the link.
+func TestEndedAnswers(t *testing.T) {
+	t.Parallel()
+	for want, codes := range map[string][]string{
+		codeSignInAgain:   {codeSignInAgain, codeDeviceClock},
+		codeDeviceClock:   {codeDeviceClock, codeSignInAgain},
+		codeDeviceRevoked: {codeSignInAgain, codeDeviceRevoked, codeSignInAgain},
+		codeWipePending:   {codeWipePending, codeSignInAgain},
+	} {
+		h := &scripted{}
+		cl := &client{host: h, sleep: func(time.Duration) {}, closed: open, now: time.Now}
+		for _, code := range codes {
+			h.answers = append(h.answers, Answer{Status: http.StatusUnauthorized, Body: []byte(`{"error":"` + code + `"}`)})
+			if _, err := cl.do("GET", "/x", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cl.ended == nil || cl.ended.Code != want {
+			t.Errorf("%q: %+v", codes, cl.ended)
+		}
+	}
+}
+
+func TestEndedAnswersHideNoRefusal(t *testing.T) {
+	t.Parallel()
+	for ended, hides := range map[string]bool{codeSignInAgain: false, codeDeviceClock: false, codeDeviceRevoked: true, codeWipePending: true} {
+		e := &answerError{Code: ended}
+		for _, refusal := range []string{vaulttest.RolledBack, vaulttest.Refused, codeNotListed, codeFounderChanged, codeKeyChanged} {
+			if e.outranks(refusal) != hides {
+				t.Errorf("%s over %s", ended, refusal)
+			}
+		}
+		for _, found := range []string{vaulttest.OK, vaulttest.Unrecorded, codeBusy} {
+			if !e.outranks(found) {
+				t.Errorf("%s under %s", ended, found)
+			}
+		}
+	}
+}
