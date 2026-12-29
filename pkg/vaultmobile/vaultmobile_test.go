@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -376,6 +377,37 @@ func TestCloseReleasesWhatTheAppHolds(t *testing.T) {
 	}
 	f.Close()
 	a.Close()
+}
+
+// Once the account closed, nothing the app can still hold keeps the keys in memory.
+func TestCloseLetsKeysGo(t *testing.T) {
+	t.Parallel()
+	w := newWorkspace(t, []byte("text"))
+	a := must(OpenAccount(sealedIdentity(w.cfg), &memory{}))
+	out, v, err := a.check(w.cfg, w.server, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := &Checked{out, v}
+	f := must(v.OpenFile(w.file, 1, w.manifest, w.stored(t, w.body)))
+	session, tree := weak.Make(v.opened.Load().session), weak.Make(v.opened.Load().tree)
+	runtime.GC()
+	if session.Value() == nil || tree.Value() == nil {
+		t.Fatal("an open workspace lost its keys")
+	}
+	a.Close()
+	for range 100 {
+		if runtime.GC(); session.Value() == nil && tree.Value() == nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if session.Value() != nil || tree.Value() != nil {
+		t.Error("the keys are still in memory")
+	}
+	runtime.KeepAlive(a)
+	runtime.KeepAlive(checked)
+	runtime.KeepAlive(f)
 }
 
 // A workspace the app let go of isn't kept by the account's note of it.

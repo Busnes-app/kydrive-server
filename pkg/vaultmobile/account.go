@@ -181,7 +181,7 @@ func (a *Account) secrets() vaulttest.Secrets {
 	return vaulttest.Secrets{Recipient: a.id.Recipient, ML: a.id.ML, Ed: a.id.Ed}
 }
 
-// Outcome is what one check of a workspace found.
+// Outcome is what one check of a workspace found. Its Session and Tree are always nil.
 type Outcome struct {
 	vaulttest.Result
 	// Acknowledge is the restart the person is asked about when Code is AckRequired.
@@ -219,16 +219,19 @@ func (a *Account) check(c vaulttest.Config, t vaulttest.Transport, acks []string
 	if a.closed.Load() {
 		return Outcome{}, nil, errClosed
 	}
+	// The app may hold the outcome for longer than the account: the keys go into the Vault only.
+	o := &opened{res.Session, res.Tree}
+	res.Session, res.Tree = nil, nil
 	out := Outcome{Result: res}
-	if res.Code == vaulttest.AckRequired && res.Tree != nil {
-		if restart, ok := vaulttest.RestartByLink(res.Session, res.Tree, res.Ack); ok {
+	if res.Code == vaulttest.AckRequired && o.tree != nil {
+		if restart, ok := vaulttest.RestartByLink(o.session, o.tree, res.Ack); ok {
 			out.Acknowledge = &restart
 		}
 	}
-	if res.Shown == nil || res.Tree == nil || !res.Tree.Confirmed() {
+	if res.Shown == nil || o.tree == nil || !o.tree.Confirmed() {
 		return out, nil, nil
 	}
-	v, err := a.issue(&opened{res.Session, res.Tree})
+	v, err := a.issue(o)
 	if err != nil {
 		return Outcome{}, nil, err
 	}

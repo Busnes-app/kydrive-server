@@ -110,6 +110,9 @@ func (p *phone) Open(t vaulttest.Transport, ack bool) (vaulttest.Result, error) 
 	if err != nil {
 		return out.Result, err
 	}
+	if out.Session != nil || out.Tree != nil {
+		return out.Result, fmt.Errorf("%s: the outcome holds the keys", out.Code)
+	}
 	if (v != nil) != (out.Shown != nil) {
 		return out.Result, fmt.Errorf("%s: a workspace %v, a head shown %v", out.Code, v != nil, out.Shown != nil)
 	}

@@ -46,7 +46,7 @@ opened files.
   the next try is a new `SignIn`.
 - Whatever uses the account's identity runs between `Account.begin` and `end`. `Account.Close` clears it once
   the last of them is done, closes every open `File` and takes the keys from every `Vault`, whoever holds them. A
-  new kind of object with keys is noted with its `Account` in the same way.
+  new kind of object with keys is noted with its `Account` in the same way; an `Outcome` carries none.
 - A phone is a full device in the account's record: it writes its own entry on its first check. The app
   keeps its device ID across sign-outs.
 
