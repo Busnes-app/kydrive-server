@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -99,21 +100,21 @@ func OpenAccount(sealed []byte, store Floors) (_ *Account, err error) {
 
 // Close ends the account with every Vault and File of it, whoever still holds them. Its identity is cleared
 // and each Vault lets go of its keys at once, or when what is running ends. Each File is closed: Close waits for a
-// Read that is running, and for nothing else. The keys of a Vault or File can't be overwritten, only released.
+// Read that is running, also when another Close came first, and for nothing else. The keys of a Vault or File can't be overwritten, only released.
 func (a *Account) Close() {
 	a.use.Lock()
 	a.closed.Store(true)
 	a.forget()
-	vaults, files := a.vaults, a.files
-	a.vaults, a.files = nil, nil
-	a.use.Unlock()
-	for _, p := range vaults {
+	for _, p := range a.vaults {
 		if v := p.Value(); v != nil {
 			v.opened.Store(nil)
 		}
 	}
-	for f := range files {
-		f.release()
+	a.vaults = nil
+	files := slices.Collect(maps.Keys(a.files))
+	a.use.Unlock()
+	for _, f := range files {
+		f.Close()
 	}
 }
 

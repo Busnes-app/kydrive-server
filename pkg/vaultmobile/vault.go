@@ -160,10 +160,11 @@ func (f *File) Read(off, n int64) (_ []byte, err error) {
 	return buf, nil
 }
 
-// Close ends the file. A Read that is running finishes first.
+// Close ends the file. A Read that is running finishes first. The account's note goes last, so that
+// Account.Close waits for a file that is still closing.
 func (f *File) Close() {
-	f.account.drop(f)
 	f.release()
+	f.account.drop(f)
 }
 
 func (f *File) release() {

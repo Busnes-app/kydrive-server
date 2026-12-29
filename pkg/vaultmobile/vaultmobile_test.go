@@ -436,6 +436,45 @@ func TestCloseDuringReads(t *testing.T) {
 	wg.Wait()
 }
 
+// Account.Close returns only once every file is closed, also when something else began to close it.
+func TestCloseWaitsForAnotherClose(t *testing.T) {
+	t.Parallel()
+	for name, first := range map[string]func(*Account, *File){
+		"file":    func(_ *Account, f *File) { f.Close() },
+		"account": func(a *Account, _ *File) { a.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorkspace(t, []byte("text"))
+			a, v := w.open(t, &memory{})
+			f := must(v.OpenFile(w.file, 1, w.manifest, w.stored(t, w.body)))
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			f.mu.RLock() // a Read that is running
+			wg.Go(func() { first(a, f) })
+			for f.mu.TryRLock() { // until the first one waits for it
+				f.mu.RUnlock()
+				time.Sleep(time.Millisecond)
+			}
+			closed := make(chan struct{})
+			wg.Go(func() {
+				a.Close()
+				close(closed)
+			})
+			select {
+			case <-closed:
+				t.Error("the account closed with a file still open")
+			case <-time.After(100 * time.Millisecond):
+			}
+			f.mu.RUnlock()
+			<-closed
+			if f.src != nil || len(a.files) != 0 {
+				t.Error("the file is still open")
+			}
+		})
+	}
+}
+
 func TestCloseClearsIdentity(t *testing.T) {
 	t.Parallel()
 	w := newWorkspace(t, []byte("text"))
