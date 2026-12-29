@@ -284,6 +284,7 @@ func (s *Server) handleNativeExchange(w http.ResponseWriter, r *http.Request) {
 		s.writeUnavailable(w, err)
 		return
 	}
+	s.keepSeenTokens(r.Context(), drive.PhoneSignInKey(token), claims.Tokens)
 	out, err := s.deviceIdentity(r.Context(), user)
 	if err != nil {
 		s.writeUnavailable(w, err)

@@ -14,7 +14,7 @@ import (
 // LoginTokensReauth is the identity_tokens value of a sign-in whose KyIdentity refresh family
 // ended (KyIdentity answered invalid_grant), or whose refresh may have spent the refresh token
 // without its result being known: it holds no token, and nothing refreshes it again. Only a new
-// sign-in, with a new sessions row, gets tokens again.
+// sign-in, with a new sessions row or a new token of its phone link, gets tokens again.
 const LoginTokensReauth = "reauth"
 
 // sessions.identity_refresh_state: a sign-in's write-ahead refresh claim (RefreshLoginTokens).
@@ -60,19 +60,57 @@ var (
 	ErrRefreshUnknown = fmt.Errorf("%w: refresh outcome unknown", ErrSignInEnded)
 )
 
-// BrowserLoginTokens returns the sign-in a vault browser device was linked from, by session
-// token hash, that sign-in's sealed KyIdentity tokens ("" when it kept none), and whether the row
-// carries a refresh claim (a refresh in flight, or one that never completed). It refuses
-// (ErrDenied) a device of another user, one bound to no sign-in (only a vault browser is), or one
-// whose sign-in has expired: the seen-heads relay acts only for a live browser sign-in. A sign-in
-// that ended or was fenced already refuses its vault browsers (vaultBrowserFencedSQL).
-func (s *Store) BrowserLoginTokens(ctx context.Context, user, device string) (session, sealed string, claimed bool, err error) {
+// phoneSignInTokensSchema is drive schema 68: a phone's sign-in (native_sign_in.go) keeps its KyIdentity
+// tokens in the row of its link, in columns that mean what those of sessions do.
+//
+// The trigger drops them when the link is revoked, or its sign-in ends or is replaced, whatever
+// statement or release does it. It raises the attempt, so that a refresh under way then stores nothing.
+func phoneSignInTokensSchema(d dialect) string {
+	return phoneSignInTokensColumns +
+		d.afterTrigger("drive_phone_tokens_ended", "UPDATE OF hash,revoked_at,sign_in_until", "drive_devices",
+			"NEW.identity_tokens<>'' AND (NEW.revoked_at<>0 OR NEW.sign_in_until=0 OR NEW.hash<>OLD.hash)",
+			`UPDATE drive_devices SET `+dropPhoneTokens+` WHERE id=NEW.id;`)
+}
+
+const phoneSignInTokensColumns = `
+ALTER TABLE drive_devices ADD COLUMN identity_tokens TEXT NOT NULL DEFAULT '';
+ALTER TABLE drive_devices ADD COLUMN identity_refresh_state TEXT NOT NULL DEFAULT 'idle';
+ALTER TABLE drive_devices ADD COLUMN identity_refresh_attempt BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE drive_devices ADD COLUMN identity_refresh_at BIGINT NOT NULL DEFAULT 0;
+`
+
+const dropPhoneTokens = `identity_tokens='',identity_refresh_state='idle',identity_refresh_attempt=identity_refresh_attempt+1`
+
+// PhoneSignInKey names the sign-in behind a read-only link's token, as a session token hash names a
+// browser's: LoginTokens returns it, and SetLoginTokens and RefreshLoginTokens take it.
+func PhoneSignInKey(token string) string { return deviceHash(token) }
+
+// loginRow is the table that holds the sign-in, and its key column. Only the hash of a read-only link
+// has the mark (deviceHash); a session token hash is bare hex.
+func loginRow(login string) (table, key string) {
+	if strings.HasPrefix(login, readOnlyMark) {
+		return "drive_devices", "hash"
+	}
+	return "sessions", "token_hash"
+}
+
+// LoginTokens returns the sign-in behind a device: for a vault browser the one it was linked from,
+// by session token hash, for a phone its own, by PhoneSignInKey. With it come that sign-in's sealed
+// KyIdentity tokens ("" when it kept none), and whether the row carries a refresh claim (a refresh in
+// flight, or one that never completed). It refuses (ErrDenied) a device of another user, one bound
+// to no sign-in, or one whose sign-in has expired: the seen-heads relay acts only for a live
+// sign-in. A sign-in that ended or was fenced already refuses its vault browsers
+// (vaultBrowserFencedSQL).
+func (s *Store) LoginTokens(ctx context.Context, user, device string) (session, sealed string, claimed bool, err error) {
 	now := s.nowTime().UTC()
 	var state string
 	err = s.db.QueryRowContext(ctx, `SELECT sessions.token_hash, sessions.identity_tokens, sessions.identity_refresh_state FROM drive_devices d
 JOIN sessions ON sessions.token_hash=d.session_hash AND sessions.user_id=d.user_id
 WHERE d.id=? AND d.user_id=? AND d.revoked_at=0
-AND sessions.expires_at>? AND (sessions.hard_expires_at IS NULL OR sessions.hard_expires_at>?)`, device, user, now, now).Scan(&session, &sealed, &state)
+AND sessions.expires_at>? AND (sessions.hard_expires_at IS NULL OR sessions.hard_expires_at>?)
+UNION ALL SELECT p.hash, p.identity_tokens, p.identity_refresh_state FROM drive_devices p
+WHERE p.id=? AND p.user_id=? AND p.read_only=1 AND p.revoked_at=0 AND p.sign_in_until>? AND NOT `+s.ssoFencedSQL("p"),
+		device, user, now, now, device, user, now.Unix()).Scan(&session, &sealed, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, ErrDenied
 	}
@@ -80,9 +118,15 @@ AND sessions.expires_at>? AND (sessions.hard_expires_at IS NULL OR sessions.hard
 }
 
 // SetLoginTokens keeps sealed as the KyIdentity tokens of a new sign-in, whose session token hash
-// is session. A refresh stores its result through RefreshLoginTokens only.
-func (s *Store) SetLoginTokens(ctx context.Context, session, sealed string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET identity_tokens=? WHERE token_hash=?`, sealed, session)
+// or PhoneSignInKey is login. A phone's that ended meanwhile keeps none. A refresh stores its result
+// through RefreshLoginTokens only.
+func (s *Store) SetLoginTokens(ctx context.Context, login, sealed string) error {
+	table, key := loginRow(login)
+	live, args := ``, []any{sealed, login}
+	if table == "drive_devices" {
+		live, args = ` AND revoked_at=0 AND sign_in_until>?`, append(args, s.nowTime().Unix())
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE `+table+` SET identity_tokens=? WHERE `+key+`=?`+live, args...)
 	return err
 }
 
@@ -123,7 +167,8 @@ var (
 //
 // The lock waits at most wait, then gives ErrRefreshBusy without calling check. ctx bounds the
 // rest up to the completion, refresh's network call included, which runs on its own
-// refreshStoreTimeout, so the lock is held at most wait plus ctx's remainder plus that.
+// refreshStoreTimeout, so the lock is held at most wait plus ctx's remainder plus that. session is a
+// session token hash, or a phone's PhoneSignInKey, whose row is its link's.
 //
 //   - PostgreSQL: a session-level advisory lock keyed by the session token hash, on one pool
 //     connection held for the refresh, taken under SET LOCAL lock_timeout. The claim and the
@@ -149,9 +194,10 @@ func (s *Store) RefreshLoginTokens(ctx context.Context, session string, wait tim
 	}
 	defer unlock()
 
+	table, key := loginRow(session)
 	var sealed, state string
 	var attempt int64
-	err = db.QueryRowContext(ctx, `SELECT identity_tokens, identity_refresh_state, identity_refresh_attempt FROM sessions WHERE token_hash=?`, session).Scan(&sealed, &state, &attempt)
+	err = db.QueryRowContext(ctx, `SELECT identity_tokens, identity_refresh_state, identity_refresh_attempt FROM `+table+` WHERE `+key+`=?`, session).Scan(&sealed, &state, &attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrDenied
 	}
@@ -167,8 +213,8 @@ func (s *Store) RefreshLoginTokens(ctx context.Context, session string, wait tim
 
 	// 1. The claim, committed before refresh can present the token.
 	claim := attempt + 1
-	res, err := db.ExecContext(ctx, `UPDATE sessions SET identity_refresh_state=?, identity_refresh_attempt=?, identity_refresh_at=?
-WHERE token_hash=? AND identity_refresh_state=? AND identity_refresh_attempt=? AND identity_tokens=?`,
+	res, err := db.ExecContext(ctx, `UPDATE `+table+` SET identity_refresh_state=?, identity_refresh_attempt=?, identity_refresh_at=?
+WHERE `+key+`=? AND identity_refresh_state=? AND identity_refresh_attempt=? AND identity_tokens=?`,
 		refreshInFlight, claim, s.nowTime().UnixMilli(), session, refreshIdle, attempt, sealed)
 	var claimed int64
 	if err == nil {
@@ -214,9 +260,10 @@ var errRefreshRowChanged = errors.New("sign-in row changed during its refresh")
 // with backoff. A write that changes nothing is checked: a row already holding value with the
 // claim cleared is an earlier attempt's commit whose answer was lost.
 func completeRefresh(ctx context.Context, db refreshDB, session string, claim int64, value string) error {
+	table, key := loginRow(session)
 	return retryRefreshStore(ctx, func() error {
-		res, err := db.ExecContext(ctx, `UPDATE sessions SET identity_tokens=?, identity_refresh_state=?
-WHERE token_hash=? AND identity_refresh_state=? AND identity_refresh_attempt=?`, value, refreshIdle, session, refreshInFlight, claim)
+		res, err := db.ExecContext(ctx, `UPDATE `+table+` SET identity_tokens=?, identity_refresh_state=?
+WHERE `+key+`=? AND identity_refresh_state=? AND identity_refresh_attempt=?`, value, refreshIdle, session, refreshInFlight, claim)
 		var n int64
 		if err == nil {
 			n, err = res.RowsAffected()
@@ -226,7 +273,7 @@ WHERE token_hash=? AND identity_refresh_state=? AND identity_refresh_attempt=?`,
 		}
 		var now, state string
 		var attempt int64
-		err = db.QueryRowContext(ctx, `SELECT identity_tokens, identity_refresh_state, identity_refresh_attempt FROM sessions WHERE token_hash=?`, session).Scan(&now, &state, &attempt)
+		err = db.QueryRowContext(ctx, `SELECT identity_tokens, identity_refresh_state, identity_refresh_attempt FROM `+table+` WHERE `+key+`=?`, session).Scan(&now, &state, &attempt)
 		switch {
 		case err == nil && now == value && state == refreshIdle && attempt == claim:
 			return nil

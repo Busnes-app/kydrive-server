@@ -920,6 +920,10 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET sign_in_binding='' WHERE sign_in_binding<>'' AND sign_in_binding_until<=?`, at.Unix()); err != nil {
 			return err
 		}
+		// The trigger of schema 68 drops the tokens of a sign-in that was ended; this one ran out.
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET `+dropPhoneTokens+` WHERE identity_tokens<>'' AND sign_in_until<=?`, at.Unix()); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE expires<?`, at.Unix())
 		return err
 	})

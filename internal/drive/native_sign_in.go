@@ -56,12 +56,14 @@ CREATE UNIQUE INDEX drive_devices_old_hash ON drive_devices(old_hash) WHERE old_
 // readOnlyPrefix starts the token of a read-only link. The dot is in no other device token.
 const readOnlyPrefix = DevicePrefix + "ro."
 
+const readOnlyMark = "ro:"
+
 // deviceHash is how a device token is stored. That of a read-only link is marked, so that a release
 // before schema 67, which looks for the bare hash and would take the link for an ordinary one, never
 // finds it and refuses the token.
 func deviceHash(token string) string {
 	if strings.HasPrefix(token, readOnlyPrefix) {
-		return "ro:" + tokenHash(token)
+		return readOnlyMark + tokenHash(token)
 	}
 	return tokenHash(token)
 }

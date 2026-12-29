@@ -53,11 +53,16 @@ Own drive schema and domain operations over the application's database and blob 
   eligible org and retain only unresolved member subjects after apply. Keep org exclusion,
   erasure, purge and restore cleanup in sync when changing these tables. See `docs/SUITE.md`.
 - Sign-in KyIdentity tokens (`identity_tokens.go`, `sessions.identity_tokens`, sealed by
-  `internal/api`): `BrowserLoginTokens` (the live sign-in a vault browser was linked from, and
-  whether its row carries a refresh claim), `SetLoginTokens` (a new sign-in only), and
+  `internal/api`): `LoginTokens` (the live sign-in a vault browser was linked from, or a phone's
+  own, and whether its row carries a refresh claim), `SetLoginTokens` (a new sign-in only), and
   `RefreshLoginTokens`, the only path a token refresh may take. `LoginTokensReauth` (`'reauth'`)
   marks a sign-in whose refresh family KyIdentity ended, or whose refresh may have spent the
   token: no token, never refreshed again. Only a new sign-in (a new row) gets tokens again.
+  A phone's sign-in has no session: its tokens are in its link's row (`drive_devices`, drive schema
+  68, the same columns), named by `PhoneSignInKey` where a browser's are by session token hash
+  (`loginRow`). A renewal is a new sign-in there. The trigger `drive_phone_tokens_ended` drops them,
+  and any refresh claim, whenever the link is revoked or its sign-in ends or is replaced, so no
+  statement has to; `PruneDevices` drops those of one that ran out (`TestPhoneTokensEndWithTheSignIn`).
 - `RefreshLoginTokens` is a write-ahead claim under the sign-in's refresh lock (migration 22:
   `identity_refresh_state` `idle`/`in_flight`, `identity_refresh_attempt`, `identity_refresh_at`
   in Unix ms). Under the lock it reads the row; a row `in_flight` is `ErrRefreshClaimed`, however

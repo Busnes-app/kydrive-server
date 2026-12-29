@@ -200,11 +200,11 @@ func TestConcurrentFirstStartsOpen(t *testing.T) {
 	}
 }
 
-// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 67 so older-schema upgrade tests
+// dropSchema57Postgres reverts the objects of PostgreSQL schemas 57 to 68 so older-schema upgrade tests
 // can reopen and replay through schema 57 cleanly.
 var dropSchema57Postgres = []string{
-	`DROP FUNCTION IF EXISTS drive_phone_sid_logout, drive_phone_subject_logout, drive_phone_replaced_ended CASCADE`,
-	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS read_only, DROP COLUMN IF EXISTS sign_in_until, DROP COLUMN IF EXISTS sign_in_binding, DROP COLUMN IF EXISTS sign_in_binding_until, DROP COLUMN IF EXISTS old_hash, DROP COLUMN IF EXISTS old_pubkey`, // schema 67
+	`DROP FUNCTION IF EXISTS drive_phone_sid_logout, drive_phone_subject_logout, drive_phone_replaced_ended, drive_phone_tokens_ended CASCADE`,
+	`ALTER TABLE drive_devices DROP COLUMN IF EXISTS read_only, DROP COLUMN IF EXISTS sign_in_until, DROP COLUMN IF EXISTS sign_in_binding, DROP COLUMN IF EXISTS sign_in_binding_until, DROP COLUMN IF EXISTS old_hash, DROP COLUMN IF EXISTS old_pubkey, DROP COLUMN IF EXISTS identity_tokens, DROP COLUMN IF EXISTS identity_refresh_state, DROP COLUMN IF EXISTS identity_refresh_attempt, DROP COLUMN IF EXISTS identity_refresh_at`, // schemas 67, 68
 	// schema 66
 	`DROP FUNCTION IF EXISTS drive_vaults_kind_fixed, drive_vault_records_kind, drive_workspace_vaults_kind CASCADE`,
 	`DROP TABLE IF EXISTS drive_people_members, drive_people_folders`,
@@ -333,9 +333,10 @@ func TestPostgresUpgradeFromVersion30Persists(t *testing.T) {
 		`DROP INDEX drive_shares_workspace`,
 		`DROP INDEX drive_devices_sids`,
 		`DROP INDEX drive_devices_session`,
-		`DROP FUNCTION IF EXISTS drive_phone_sid_logout, drive_phone_subject_logout, drive_phone_replaced_ended CASCADE`,
+		`DROP FUNCTION IF EXISTS drive_phone_sid_logout, drive_phone_subject_logout, drive_phone_replaced_ended, drive_phone_tokens_ended CASCADE`,
 		`ALTER TABLE drive_devices DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at, DROP COLUMN export_only,
-			DROP COLUMN read_only, DROP COLUMN sign_in_until, DROP COLUMN sign_in_binding, DROP COLUMN sign_in_binding_until, DROP COLUMN old_hash, DROP COLUMN old_pubkey`,
+			DROP COLUMN read_only, DROP COLUMN sign_in_until, DROP COLUMN sign_in_binding, DROP COLUMN sign_in_binding_until, DROP COLUMN old_hash, DROP COLUMN old_pubkey,
+			DROP COLUMN identity_tokens, DROP COLUMN identity_refresh_state, DROP COLUMN identity_refresh_attempt, DROP COLUMN identity_refresh_at`,
 		`ALTER TABLE drive_device_codes DROP COLUMN sso_sid, DROP COLUMN login_at, DROP COLUMN session_hash, DROP COLUMN hard_expires_at`,
 		`ALTER TABLE drive_orgs DROP COLUMN storage_erasure_due, DROP COLUMN purged_at`,
 		`ALTER TABLE drive_erasures DROP COLUMN storage_erasure_due, DROP COLUMN erased_at`,
