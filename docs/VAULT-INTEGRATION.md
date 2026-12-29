@@ -247,6 +247,8 @@ up the marker with the database.
 The routes in `internal/api/vault.go` require a signed linked-device request. The authenticated
 account establishes the caller's organization. Native clients read this scope from
 `GET /api/vault/account`, then enroll or read public keys through the key routes.
+The answer also names the server's trust values. An app built with its own compares them and
+refuses a server that names others; it never takes them from there.
 Enrollment is immutable, and the signed log pins each member's fingerprint. The client
 checks the pins independently and creates and opens each age wrap locally.
 

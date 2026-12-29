@@ -257,14 +257,17 @@ func (s *Server) vaultOrg(r *http.Request, user string) (string, error) {
 }
 
 // vaultAccount lets native clients learn the vault scope of their signed device,
-// including single-tenant servers whose ordinary sync account omits the org.
+// including single-tenant servers whose ordinary sync account omits the org, and this
+// server's trust values (vaultTrust).
 func (s *Server) vaultAccount(w http.ResponseWriter, r *http.Request, user string) {
 	org, err := s.vaultOrg(r, user)
 	if err != nil {
 		s.vaultError(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]string{"user_id": user, "org_id": org})
+	out := s.vaultTrust()
+	out["user_id"], out["org_id"] = user, org
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) enrollVaultKey(w http.ResponseWriter, r *http.Request, user string) {
