@@ -397,7 +397,7 @@ This is for a multi-tenant PostgreSQL server. The release that lets a phone sign
 67 and 68. A server of the release before it (schema 66) that is already running goes on working after
 the upgrade. It does not start on the upgraded database: it stops with `PostgreSQL schema half recorded`.
 So during a rollout an older server that restarts does not come back, and the older image alone is not
-the way back. Nothing has to be restored either: both schemas only add columns, tables and triggers,
+the way back. Nothing has to be restored either: both schemas only add columns, an index and triggers,
 and the older release works with them.
 
 1. Stop every KyDrive server.
