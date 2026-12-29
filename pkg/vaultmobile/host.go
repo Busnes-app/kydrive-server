@@ -32,7 +32,7 @@ type Host interface {
 	PublicKey() []byte
 }
 
-// Codes of an answer that ends every request of the link, whatever was asked.
+// Codes of an answer that ends every request of the link, whatever was asked. codeSignInAgain is one too.
 const (
 	codeDeviceRevoked = "device_revoked"
 	codeWipePending   = "device_wipe_pending"
@@ -67,8 +67,11 @@ func failed(a *Answer) *answerError {
 		Wipe  bool   `json:"wipe"`
 	}
 	_ = json.Unmarshal(a.Body, &v) // a proxy's page has neither
-	if v.Code == "" && (v.Error == codeDeviceRevoked || v.Error == codeWipePending || v.Error == codeDeviceClock) {
-		v.Code = v.Error
+	if v.Code == "" {
+		switch v.Error {
+		case codeDeviceRevoked, codeWipePending, codeDeviceClock, codeSignInAgain:
+			v.Code = v.Error
+		}
 	}
 	return &answerError{a.Status, v.Code, v.Error, v.Wipe}
 }
@@ -89,7 +92,7 @@ var (
 	errCheckTime  = errors.New("The check took too long")
 )
 
-// client sends a check's requests. It keeps an answer that ends the link or names a wrong clock, which
+// client sends a check's requests. It keeps an answer that ends the link or the sign-in or names a wrong clock, which
 // the check then reports (Client.Check), and the bound the check ran into, after which it sends nothing.
 type client struct {
 	host   Host
@@ -102,7 +105,7 @@ type client struct {
 	ended  *answerError
 }
 
-// do sends one request and notes an answer that ends the link.
+// do sends one request and notes an answer that ends every request. One about the link counts most.
 func (c *client) do(method, path string, headers map[string]string, body []byte) (*Answer, error) {
 	a, err := c.send(method, path, headers, body)
 	if err != nil || a.Status != http.StatusUnauthorized {
@@ -111,7 +114,7 @@ func (c *client) do(method, path string, headers map[string]string, body []byte)
 	switch e := failed(a); e.Code {
 	case codeDeviceRevoked, codeWipePending:
 		c.ended = e
-	case codeDeviceClock:
+	case codeDeviceClock, codeSignInAgain:
 		if c.ended == nil {
 			c.ended = e
 		}

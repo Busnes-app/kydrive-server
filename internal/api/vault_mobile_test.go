@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -643,6 +644,34 @@ func TestPhoneRevokedByOneAnswer(t *testing.T) {
 	}
 	p.host.before = nil
 	p.check(p.client(), vaulttest.OK)
+}
+
+// A sign-in that KyDrive calls over, at whichever request, is the outcome, and nothing is shown or forgotten.
+func TestPhoneSignInOver(t *testing.T) {
+	p := newPhoneFixture(t)
+	p.file("One.txt", []byte("one"))
+	p.check(p.client(), vaulttest.OK)
+	stored, routes := slices.Clone(p.floors.data), map[string]bool{}
+	answers := func(status int, body string, at func(path string) bool) func(string, string) *vaultmobile.Answer {
+		return func(_, path string) *vaultmobile.Answer {
+			path, _, _ = strings.Cut(path, "?")
+			routes[path] = true
+			if at(path) {
+				return &vaultmobile.Answer{Status: status, Body: []byte(body)}
+			}
+			return nil
+		}
+	}
+	const over = `{"error":"sign_in_again"}`
+	p.host.before = answers(401, over, func(string) bool { return false })
+	p.check(p.client(), vaulttest.OK)
+	for route := range maps.Clone(routes) {
+		p.host.before = answers(401, over, func(path string) bool { return path == route })
+		p.check(p.client(), "sign_in_again")
+	}
+	if len(routes) < 5 || !bytes.Equal(stored, p.floors.data) {
+		t.Fatalf("%d routes, or the floors changed", len(routes))
+	}
 }
 
 // Two clients over one floors file, as when the app opens the account anew: the first one keeps to what the

@@ -21,7 +21,7 @@ const (
 	codeMembersChanged = "members_changed" // the members kept changing during the check
 	codeFounderChanged = "founder_changed" // not the workspace this phone first opened
 	codeKeyChanged     = "key_changed"     // a member has another key than this phone knows (Outcome.Change)
-	codeSignInAgain    = "sign_in_again"   // the record needs a new sign-in
+	codeSignInAgain    = "sign_in_again"   // KyDrive or the record needs a new sign-in
 	codeBusy           = "busy"            // the workspace kept moving; try again
 )
 
@@ -29,7 +29,7 @@ const (
 var shownCodes = []string{vaulttest.OK, vaulttest.TooManyCancelled, vaulttest.AccountTooManyCancelled, vaulttest.RecordFull, vaulttest.VaultHeld}
 
 // openCodes say that a check could not finish. Every other code but the shown ones is a refusal, which
-// a wrong clock does not hide.
+// a wrong clock or a sign-in that is over does not hide.
 var openCodes = []string{vaulttest.Unrecorded, vaulttest.Behind, vaulttest.SeenBehind, vaulttest.Clock, vaulttest.AckRequired, codeSignInAgain, codeMembersChanged, codeBusy}
 
 var refusals = []struct {
@@ -152,28 +152,31 @@ func (c *Client) Check(id, kind string, acks []byte) (_ *Checked, err error) {
 			}
 		}
 	}
-	if e := requests.ended; e != nil {
-		clock := e.Code == codeDeviceClock
-		refused := err == nil && !slices.Contains(shownCodes, out.Code) && !slices.Contains(openCodes, out.Code)
-		if !clock || !refused {
-			ended := Outcome{Result: vaulttest.Result{Code: e.Code}}
-			if e.Code == codeDeviceRevoked {
-				ok, wipe, err := requests.revoked()
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					return nil, errors.New("KyDrive's answers about this phone's link differ")
-				}
-				ended.Wipe = wipe
+	if e := requests.ended; e != nil && (err != nil || e.outranks(out.Code)) {
+		ended := Outcome{Result: vaulttest.Result{Code: e.Code}}
+		if e.Code == codeDeviceRevoked {
+			ok, wipe, err := requests.revoked()
+			if err != nil {
+				return nil, err
 			}
-			return &Checked{outcome: ended}, nil
+			if !ok {
+				return nil, errors.New("KyDrive's answers about this phone's link differ")
+			}
+			ended.Wipe = wipe
 		}
+		return &Checked{outcome: ended}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	return requests.checked(out, v)
+}
+
+// outranks tells whether an answer that ends every request is the outcome instead of what the check found. A
+// wrong clock and a sign-in that is over pass, so they don't hide that the workspace is refused.
+func (e *answerError) outranks(found string) bool {
+	passes := e.Code == codeDeviceClock || e.Code == codeSignInAgain
+	return !passes || slices.Contains(shownCodes, found) || slices.Contains(openCodes, found)
 }
 
 // checked is the check's result, if it came in time. The account's record takes a missing answer for a server

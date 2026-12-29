@@ -48,7 +48,7 @@ type record struct {
 	pages      int
 	compared   *compared
 
-	signInAgain bool   // KyIdentity ended the sign-in: nothing more is asked
+	signInAgain bool   // the sign-in is over: nothing more is asked
 	full        string // whose space is used up: account, org or instance
 }
 
@@ -103,9 +103,10 @@ func (r *record) identify() bool {
 	return false
 }
 
-// over notes that KyIdentity ended the sign-in. What was read with it no longer counts.
+// over notes that the sign-in is over: KyIdentity says so with 403, KyDrive with 401. What was read with it no
+// longer counts.
 func (r *record) over(a *Answer) bool {
-	if a.Status == http.StatusForbidden && failed(a).Code == "sign_in_again" {
+	if (a.Status == http.StatusForbidden || a.Status == http.StatusUnauthorized) && failed(a).Code == codeSignInAgain {
 		r.signInAgain = true
 		r.receipts, r.at, r.generation, r.pinned, *r.token = nil, nil, 0, false, seenToken{}
 	}
