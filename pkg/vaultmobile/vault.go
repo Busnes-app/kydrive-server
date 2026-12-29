@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
@@ -19,8 +20,25 @@ const maxRead = 1 << 20
 // Vault is a workspace as one check confirmed it. It never changes: a newer state is a new Vault.
 type Vault struct {
 	account *Account
+	opened  atomic.Pointer[opened] // nil once the account closed
+}
+
+type opened struct {
 	session *vaultclient.Session
 	tree    *vaultclient.Tree
+}
+
+// begin is what the check opened, for one operation, which calls the account's end.
+func (v *Vault) begin() (*opened, error) {
+	if err := v.account.begin(); err != nil {
+		return nil, err
+	}
+	o := v.opened.Load()
+	if o == nil {
+		v.account.end()
+		return nil, errClosed
+	}
+	return o, nil
 }
 
 // Item is a file or folder in a list.
@@ -44,15 +62,16 @@ type Version struct {
 // List is the JSON list of Item in a folder, "" for the top, by name.
 func (v *Vault) List(parent string) (_ []byte, err error) {
 	defer caught(&err)
-	if err := v.account.begin(); err != nil {
+	o, err := v.begin()
+	if err != nil {
 		return nil, err
 	}
 	defer v.account.end()
 	items := []Item{}
-	for _, it := range v.tree.Children(parent) {
-		name, err := v.session.OpenName(it)
+	for _, it := range o.tree.Children(parent) {
+		name, err := o.session.OpenName(it)
 		e := Item{ID: it.ID, Kind: it.Kind, Parent: it.Parent, State: it.State, Latest: it.Latest, Name: name, NameError: err != nil}
-		if r, ok := v.tree.Version(it.ID, it.Latest); ok {
+		if r, ok := o.tree.Version(it.ID, it.Latest); ok {
 			e.Size = new(vaultclient.PlainSize(r.Size))
 		}
 		items = append(items, e)
@@ -64,12 +83,13 @@ func (v *Vault) List(parent string) (_ []byte, err error) {
 // Versions is the JSON list of Version of a file, newest first.
 func (v *Vault) Versions(file string) (_ []byte, err error) {
 	defer caught(&err)
-	if err := v.account.begin(); err != nil {
+	o, err := v.begin()
+	if err != nil {
 		return nil, err
 	}
 	defer v.account.end()
 	versions := []Version{}
-	for _, r := range slices.Backward(v.tree.Versions(file)) {
+	for _, r := range slices.Backward(o.tree.Versions(file)) {
 		versions = append(versions, Version{r.Number, vaultclient.PlainSize(r.Size)})
 	}
 	return json.Marshal(versions)
@@ -89,7 +109,8 @@ type File struct {
 // to check it (vaultclient.OpenRandom).
 func (v *Vault) OpenFile(file string, number int64, manifest []byte, path string) (_ *File, err error) {
 	defer caught(&err)
-	if err := v.account.begin(); err != nil {
+	o, err := v.begin()
+	if err != nil {
 		return nil, err
 	}
 	defer v.account.end()
@@ -101,12 +122,17 @@ func (v *Vault) OpenFile(file string, number int64, manifest []byte, path string
 	if err != nil {
 		return nil, err
 	}
-	plain, size, err := v.session.OpenRandom(v.tree, vaultclient.RevisionRead{File: file, Number: number, Manifest: m}, src)
+	plain, size, err := o.session.OpenRandom(o.tree, vaultclient.RevisionRead{File: file, Number: number, Manifest: m}, src)
 	if err != nil {
 		_ = src.Close()
 		return nil, err
 	}
-	return &File{account: v.account, src: src, plain: plain, size: size}, nil
+	f := &File{account: v.account, src: src, plain: plain, size: size}
+	if err := v.account.keep(f); err != nil {
+		f.release()
+		return nil, err
+	}
+	return f, nil
 }
 
 // Size is the file's plaintext size.
@@ -136,6 +162,11 @@ func (f *File) Read(off, n int64) (_ []byte, err error) {
 
 // Close ends the file. A Read that is running finishes first.
 func (f *File) Close() {
+	f.account.drop(f)
+	f.release()
+}
+
+func (f *File) release() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.src != nil {

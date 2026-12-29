@@ -45,7 +45,8 @@ opened files.
   sign-in's `state`: any app can send one. `Identity`, a landing without a code and `Close` end it for good:
   the next try is a new `SignIn`.
 - Whatever uses the account's identity runs between `Account.begin` and `end`. `Account.Close` clears it once
-  the last of them is done. A `Vault` or `File` the app still holds has keys of its own: the app lets go of both.
+  the last of them is done, closes every open `File` and takes the keys from every `Vault`, whoever holds them. A
+  new kind of object with keys is noted with its `Account` in the same way.
 - A phone is a full device in the account's record: it writes its own entry on its first check. The app
   keeps its device ID across sign-outs.
 

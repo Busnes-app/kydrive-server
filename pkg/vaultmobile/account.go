@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
@@ -68,8 +70,10 @@ type Account struct {
 	floors *floors
 	closed atomic.Bool
 
-	use     sync.Mutex // guards running, and id's secrets against Close
-	running int        // operations that may still read them
+	use     sync.Mutex            // guards the fields below, and id's secrets against Close
+	running int                   // operations that may still read them
+	vaults  []weak.Pointer[Vault] // those the app may still hold
+	files   map[*File]struct{}    // open ones
 
 	ops       sync.Mutex // one Client.Check or change of the floors at a time, whatever the Client
 	reporting sync.Mutex // one Client.Report at a time
@@ -93,13 +97,57 @@ func OpenAccount(sealed []byte, store Floors) (_ *Account, err error) {
 	return a, nil
 }
 
-// Close ends the account: every Vault and File of it refuses from then on. Its identity is cleared at once,
-// or when what is running ends. A Vault the app still holds has keys of its own until the app lets go of it.
+// Close ends the account with every Vault and File of it, whoever still holds them. Its identity is cleared
+// and each Vault lets go of its keys at once, or when what is running ends. Each File is closed: Close waits for a
+// Read that is running, and for nothing else. The keys of a Vault or File can't be overwritten, only released.
 func (a *Account) Close() {
 	a.use.Lock()
-	defer a.use.Unlock()
 	a.closed.Store(true)
 	a.forget()
+	vaults, files := a.vaults, a.files
+	a.vaults, a.files = nil, nil
+	a.use.Unlock()
+	for _, p := range vaults {
+		if v := p.Value(); v != nil {
+			v.opened.Store(nil)
+		}
+	}
+	for f := range files {
+		f.release()
+	}
+}
+
+// issue is the Vault of what a check opened, unless the account closed meanwhile.
+func (a *Account) issue(o *opened) (*Vault, error) {
+	v := &Vault{account: a}
+	a.use.Lock()
+	defer a.use.Unlock()
+	if a.closed.Load() {
+		return nil, errClosed
+	}
+	v.opened.Store(o)
+	a.vaults = append(slices.DeleteFunc(a.vaults, func(p weak.Pointer[Vault]) bool { return p.Value() == nil }), weak.Make(v))
+	return v, nil
+}
+
+// keep notes an open file for Close, unless the account closed meanwhile.
+func (a *Account) keep(f *File) error {
+	a.use.Lock()
+	defer a.use.Unlock()
+	if a.closed.Load() {
+		return errClosed
+	}
+	if a.files == nil {
+		a.files = map[*File]struct{}{}
+	}
+	a.files[f] = struct{}{}
+	return nil
+}
+
+func (a *Account) drop(f *File) {
+	a.use.Lock()
+	defer a.use.Unlock()
+	delete(a.files, f)
 }
 
 // begin holds the identity for one operation, which calls end.
@@ -179,5 +227,9 @@ func (a *Account) check(c vaulttest.Config, t vaulttest.Transport, acks []string
 	if res.Shown == nil || res.Tree == nil || !res.Tree.Confirmed() {
 		return out, nil, nil
 	}
-	return out, &Vault{account: a, session: res.Session, tree: res.Tree}, nil
+	v, err := a.issue(&opened{res.Session, res.Tree})
+	if err != nil {
+		return Outcome{}, nil, err
+	}
+	return out, v, nil
 }

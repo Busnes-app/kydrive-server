@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -336,6 +338,102 @@ func TestFloorsOfTwoAccounts(t *testing.T) {
 	if err := put(b, "c"); !errors.Is(err, errFloorsMoved) || store.data != nil {
 		t.Errorf("a record that went away was begun anew: %v", err)
 	}
+}
+
+// What the app still holds keeps no key and no open file once the account closed.
+func TestCloseReleasesWhatTheAppHolds(t *testing.T) {
+	t.Parallel()
+	w := newWorkspace(t, []byte("text"))
+	a, v := w.open(t, &memory{})
+	_, other, err := a.check(w.cfg, w.server, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() *File { return must(v.OpenFile(w.file, 1, w.manifest, w.stored(t, w.body))) }
+	f, early := open(), open()
+	src := f.src
+	early.Close()
+	if len(a.files) != 1 || len(a.vaults) != 2 {
+		t.Fatalf("%d files, %d vaults", len(a.files), len(a.vaults))
+	}
+	o := v.opened.Load()
+	a.Close()
+	if v.opened.Load() != nil || other.opened.Load() != nil {
+		t.Error("a workspace kept its keys")
+	}
+	if f.src != nil || f.plain != nil {
+		t.Error("a file kept its key")
+	}
+	if _, err := src.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the stored file is still open: %v", err)
+	}
+	// What was running while the account closed hands out nothing.
+	if v, err := a.issue(o); v != nil || !errors.Is(err, errClosed) {
+		t.Errorf("a workspace after Close: %v", err)
+	}
+	if err := a.keep(f); !errors.Is(err, errClosed) || len(a.files) != 0 {
+		t.Errorf("a file after Close: %v", err)
+	}
+	f.Close()
+	a.Close()
+}
+
+// A workspace the app let go of isn't kept by the account's note of it.
+func TestAccountKeepsNoVault(t *testing.T) {
+	t.Parallel()
+	a := &Account{}
+	for range 50 {
+		if _, err := a.issue(&opened{}); err != nil {
+			t.Fatal(err)
+		}
+		runtime.GC()
+	}
+	if len(a.vaults) > 10 {
+		t.Errorf("%d vaults noted", len(a.vaults))
+	}
+}
+
+// Reads in other goroutines end when the account closes, and none of them meets a closed descriptor.
+func TestCloseDuringReads(t *testing.T) {
+	t.Parallel()
+	w := newWorkspace(t, bytes.Repeat([]byte("text"), 1<<17))
+	a, v := w.open(t, &memory{})
+	var wg sync.WaitGroup
+	begun := make(chan struct{}, 8)
+	for range 4 {
+		f := must(v.OpenFile(w.file, 1, w.manifest, w.stored(t, w.body)))
+		wg.Go(func() {
+			for n := 0; ; n++ {
+				if _, err := f.Read(0, maxRead); err != nil {
+					if !errors.Is(err, errClosed) {
+						t.Errorf("read: %v", err)
+					}
+					return
+				}
+				if n == 0 {
+					begun <- struct{}{}
+				}
+			}
+		})
+		wg.Go(func() {
+			for n := 0; ; n++ {
+				if _, err := v.List(""); err != nil {
+					if !errors.Is(err, errClosed) {
+						t.Errorf("list: %v", err)
+					}
+					return
+				}
+				if n == 0 {
+					begun <- struct{}{}
+				}
+			}
+		})
+	}
+	for range 8 {
+		<-begun
+	}
+	a.Close()
+	wg.Wait()
 }
 
 func TestCloseClearsIdentity(t *testing.T) {
