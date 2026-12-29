@@ -454,6 +454,47 @@ func TestOlderReleaseAndPhoneLinks(t *testing.T) {
 	p.revoked(t, "deleted", renewed, next, true)
 }
 
+// That release records a deleted device under its token only. The phone may hold just the one before it,
+// if the answer to its renewal was lost.
+func TestOlderReleaseDeletesARenewedPhone(t *testing.T) {
+	t.Parallel()
+	for what, c := range map[string]struct {
+		record string
+		said   bool
+		wipe   bool
+	}{
+		"wiped":      {`INSERT INTO drive_ended_devices(hash,ended,wipe) SELECT hash,CAST(? AS BIGINT),1 FROM drive_devices WHERE id=?`, true, true},
+		"kept":       {`INSERT INTO drive_ended_devices(hash,ended,wipe) SELECT hash,CAST(? AS BIGINT),0 FROM drive_devices WHERE id=?`, true, false},
+		"unrecorded": {``, false, false},
+	} {
+		t.Run(what, func(t *testing.T) {
+			t.Parallel()
+			p := newPhones(t)
+			_, key := deviceKey(t, elliptic.P256())
+			_, next := deviceKey(t, elliptic.P256())
+			token, id := p.signIn(t, p.in(key, "first"))
+			in := p.in(next, "second")
+			in.Renew, in.RenewKey = id, parsed(t, key)
+			renewed, _ := p.signIn(t, in)
+			in = p.in(devKey, "other")
+			in.User = "a2"
+			others, _ := p.signIn(t, in)
+			if c.record != "" {
+				p.exec(t, c.record, p.now.Unix(), id)
+			}
+			p.exec(t, `DELETE FROM drive_devices WHERE id=?`, id)
+			if c.said {
+				p.revoked(t, "the pair before", token, key, c.wipe)
+				p.revoked(t, "the new pair", renewed, next, c.wipe)
+			} else {
+				p.wants(t, "the pair before", token, key, drive.ErrDenied, drive.ErrDenied, drive.ErrDenied)
+				p.wants(t, "the new pair", renewed, next, drive.ErrDenied, drive.ErrDenied, drive.ErrDenied)
+			}
+			p.signedIn(t, "somebody else", others, devKey)
+		})
+	}
+}
+
 // Whatever ends an account's access reaches a phone whose sign-in is long over.
 func TestPhoneIsToldWhenTheAccountEnds(t *testing.T) {
 	t.Parallel()

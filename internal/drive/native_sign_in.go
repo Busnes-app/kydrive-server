@@ -25,7 +25,9 @@ import (
 //
 // The triggers end the sign-ins that a logout covers when its record is deleted. A release before 67
 // that shares the database during a rollout deletes those records too and knows nothing of these
-// links, so without them a sign-in would open again. They must stay in step with ssoFencedSQL.
+// links, so without them a sign-in would open again. They must stay in step with ssoFencedSQL. The last
+// one is for the same release: it records what a deleted device is told under its token only, so the
+// token that a renewal replaced, which may be all the phone holds, gets the same record.
 func nativeSignInSchema(d dialect) string {
 	before := `julianday(login_at,'unixepoch')<julianday(REPLACE(OLD.cutoff,' +0000 UTC','Z'))`
 	if d.pg {
@@ -36,7 +38,9 @@ func nativeSignInSchema(d dialect) string {
 		d.afterTrigger("drive_phone_sid_logout", "DELETE", "sso_logouts", "OLD.sid<>''",
 			end+`sso_sid<>'' AND sso_sid=OLD.sid AND (OLD.org_id='' OR org_id=OLD.org_id);`) +
 		d.afterTrigger("drive_phone_subject_logout", "DELETE", "sso_subject_logouts", "OLD.subject<>''",
-			end+`user_id IN (SELECT u.id FROM users u WHERE u.sso_subject=OLD.subject AND (u.sso_provider=OLD.provider OR (OLD.provider='kysignon' AND u.sso_provider='scim'))) AND `+before+`;`)
+			end+`user_id IN (SELECT u.id FROM users u WHERE u.sso_subject=OLD.subject AND (u.sso_provider=OLD.provider OR (OLD.provider='kysignon' AND u.sso_provider='scim'))) AND `+before+`;`) +
+		d.afterTrigger("drive_phone_replaced_ended", "DELETE", "drive_devices", "OLD.old_hash<>''",
+			`INSERT INTO drive_ended_devices(hash,ended,wipe) SELECT OLD.old_hash,e.ended,e.wipe FROM drive_ended_devices e WHERE e.hash=OLD.hash ON CONFLICT(hash) DO UPDATE SET ended=excluded.ended,wipe=excluded.wipe;`)
 }
 
 const nativeSignInColumns = `
