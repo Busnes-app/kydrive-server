@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -36,6 +37,8 @@ type Store struct {
 	deviceKeys lruCache[deviceKeyCacheKey, *DeviceKey]
 	storage    ObjectStorage // org purge and member erasure object storage (SetObjectStorage)
 	retention  time.Duration // how long hidden objects stay in storage (SetObjectStorage)
+	recheckMu  sync.Mutex
+	recheckAt  map[datedOrg]time.Time // when recheckDatedOrgs next looks at each org
 	admission  Admission
 	meter      VaultMeter
 	now        func() time.Time

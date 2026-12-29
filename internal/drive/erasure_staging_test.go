@@ -316,7 +316,7 @@ func TestUnresolvedWritesHoldAndReopenDates(t *testing.T) {
 		t.Fatal("org not dated")
 	}
 	empty = false
-	clock = clock.Add(time.Hour)
+	clock = clock.Add(6 * time.Hour)
 	_, err = o.d.PurgeOrgs(o.ctx)
 	noErr(t, "recheck", err)
 	if orgDue() != nil || drive.StorageReappeared() != alerts+2 {
