@@ -271,6 +271,12 @@ func (s *Server) seenTokens(ctx context.Context, user, device string, refresh bo
 	if err != nil {
 		return sso.Tokens{}, err
 	}
+	// The wait can outlast the sign-in or the link: only a live one gets what came of it.
+	if live, _, _, err := s.store.Drive().LoginTokens(ctx, user, device); err != nil {
+		return sso.Tokens{}, err
+	} else if live != session {
+		return sso.Tokens{}, errSeenReauth
+	}
 	return v.(sso.Tokens), nil
 }
 

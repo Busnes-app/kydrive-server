@@ -3,10 +3,14 @@ package api_test
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -146,5 +150,27 @@ func TestPhoneTokensRefreshOnceDuringRequests(t *testing.T) {
 	}
 	if w := serve(h.srv, last.request("GET", seenHeadsToken, nil)); w.Code != 200 || !strings.Contains(w.Body.String(), tokenHash("access-4")) {
 		t.Errorf("the new sign-in: %d %s", w.Code, w.Body)
+	}
+}
+
+// A sign-in that runs out while its tokens are refreshed gets none of them.
+func TestPhoneSignInRunsOutDuringARefresh(t *testing.T) {
+	h := newPhoneSignIn(t)
+	h.f.tokens = []map[string]any{phoneTokens("access-1", "refresh-1", 30)}
+	d, _ := h.link("upmgr")
+	p := newRotatingRefresh("refresh-1")
+	p.gate = make(chan struct{})
+	h.f.refresh = p.serve
+	var late atomic.Int64
+	start := h.now
+	api.SetClockForTest(h.srv, func() time.Time { return start.Add(time.Duration(late.Load())) })
+	answer := make(chan *httptest.ResponseRecorder, 1)
+	r := d.request("GET", seenHeadsToken, nil)
+	go func() { answer <- serve(h.srv, r) }()
+	<-p.arrived
+	late.Store(int64(drive.NativeSignInLife))
+	close(p.gate)
+	if w := <-answer; w.Code != 403 || strings.Contains(w.Body.String(), "token_sha256") {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }

@@ -161,7 +161,8 @@ Owns HTTP routing, request parsing, session cookie validation, CORS headers, and
   comes back, so one refresh per sign-in runs at a time across all replicas: this replica's
   requests share one call (`Server.seen.refreshes`, `singleflight` by session token hash), which
   runs under `drive.Store.RefreshLoginTokens` (the per-sign-in store lock), rereads the tokens
-  there and uses a pair another request or replica already stored instead of refreshing. The
+  there and uses a pair another request or replica already stored instead of refreshing. After
+  that wait the sign-in is read again, so one that ended meanwhile gets nothing (`TestPhoneSignInRunsOutDuringARefresh`). The
   call is detached from the request (counted in `detached`, so shutdown waits) and bounded:
   `seenRefreshWait` (15 s) for the lock, then 503 `Retry-After: 1` with nothing refreshed;
   `seenRefreshTimeout` (10 s) for KyIdentity; `seenStoreTimeout` (5 s) more for the store. The
