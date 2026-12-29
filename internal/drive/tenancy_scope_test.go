@@ -43,8 +43,13 @@ var multiConfig = migrated.New(drive.Tenancy{Mode: drive.TenancyMulti, StaffOrg:
 
 func multiTenant(t *testing.T) *orgs {
 	t.Helper()
+	return multiTenantOn(t, multiConfig(t))
+}
+
+// multiTenantOn is multiTenant on a database that exists already.
+func multiTenantOn(t *testing.T, cfg config.DatabaseConfig) *orgs {
+	t.Helper()
 	ctx := context.Background()
-	cfg := multiConfig(t)
 	db := testdb.Open(t, cfg)
 	if err := migrations.Run(ctx, db, cfg.Driver); err != nil {
 		t.Fatal(err)

@@ -21,7 +21,12 @@ type phones struct {
 
 func newPhones(t *testing.T) *phones {
 	t.Helper()
-	o := poolOrgs(t)
+	return phonesOn(t, poolOrgs(t))
+}
+
+func phonesOn(t *testing.T, o *orgs) *phones {
+	t.Helper()
+	o.t = t
 	o.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-'||id WHERE org_id<>?`, drive.TestStaffOrg)
 	st, err := store.Open(o.ctx, o.cfg, testdb.Key)
 	if err != nil {
