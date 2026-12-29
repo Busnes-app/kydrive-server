@@ -64,7 +64,7 @@ var (
 // tokens in the row of its link, in columns that mean what those of sessions do.
 //
 // The trigger drops them when the link is revoked, or its sign-in ends or is replaced, whatever
-// statement or release does it. It raises the attempt, so that a refresh under way then stores nothing.
+// statement or release does it. A refresh under way loses its claim with them, so it stores nothing.
 func phoneSignInTokensSchema(d dialect) string {
 	return phoneSignInTokensColumns +
 		d.afterTrigger("drive_phone_tokens_ended", "UPDATE OF hash,revoked_at,sign_in_until", "drive_devices",
@@ -79,7 +79,7 @@ ALTER TABLE drive_devices ADD COLUMN identity_refresh_attempt BIGINT NOT NULL DE
 ALTER TABLE drive_devices ADD COLUMN identity_refresh_at BIGINT NOT NULL DEFAULT 0;
 `
 
-const dropPhoneTokens = `identity_tokens='',identity_refresh_state='idle',identity_refresh_attempt=identity_refresh_attempt+1`
+const dropPhoneTokens = `identity_tokens='',identity_refresh_state='idle'`
 
 // PhoneSignInKey names the sign-in behind a read-only link's token, as a session token hash names a
 // browser's: LoginTokens returns it, and SetLoginTokens and RefreshLoginTokens take it.

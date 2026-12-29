@@ -67,7 +67,8 @@ func TestPhoneTokensEndWithTheSignIn(t *testing.T) {
 			if n := p.count(t, `SELECT COUNT(*) FROM drive_devices WHERE identity_tokens<>'' OR identity_refresh_state<>'idle'`); n != 0 {
 				t.Error("tokens or a claim are left")
 			}
-			if _, sealed, _, err := p.d.LoginTokens(p.ctx, "a1", id); sealed != "" || err != nil && !errors.Is(err, drive.ErrDenied) {
+			_, sealed, _, err := p.d.LoginTokens(p.ctx, "a1", id)
+			if renewed := what == "signed in again"; sealed != "" || renewed && err != nil || !renewed && !errors.Is(err, drive.ErrDenied) {
 				t.Errorf("afterwards: %q %v", sealed, err)
 			}
 		})
