@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
@@ -68,8 +71,10 @@ type Account struct {
 	floors *floors
 	closed atomic.Bool
 
-	use     sync.Mutex // guards running, and id's secrets against Close
-	running int        // operations that may still read them
+	use     sync.Mutex            // guards the fields below, and id's secrets against Close
+	running int                   // operations that may still read them
+	vaults  []weak.Pointer[Vault] // those the app may still hold
+	files   map[*File]struct{}    // open ones
 
 	ops       sync.Mutex // one Client.Check or change of the floors at a time, whatever the Client
 	reporting sync.Mutex // one Client.Report at a time
@@ -93,13 +98,57 @@ func OpenAccount(sealed []byte, store Floors) (_ *Account, err error) {
 	return a, nil
 }
 
-// Close ends the account: every Vault and File of it refuses from then on. Its identity is cleared at once,
-// or when what is running ends. A Vault the app still holds has keys of its own until the app lets go of it.
+// Close ends the account with every Vault and File of it, whoever still holds them. Its identity is cleared
+// and each Vault lets go of its keys at once, or when what is running ends. Each File is closed: Close waits for a
+// Read that is running, also when another Close came first, and for nothing else. The keys of a Vault or File can't be overwritten, only released.
 func (a *Account) Close() {
 	a.use.Lock()
-	defer a.use.Unlock()
 	a.closed.Store(true)
 	a.forget()
+	for _, p := range a.vaults {
+		if v := p.Value(); v != nil {
+			v.opened.Store(nil)
+		}
+	}
+	a.vaults = nil
+	files := slices.Collect(maps.Keys(a.files))
+	a.use.Unlock()
+	for _, f := range files {
+		f.Close()
+	}
+}
+
+// issue is the Vault of what a check opened, unless the account closed meanwhile.
+func (a *Account) issue(o *opened) (*Vault, error) {
+	v := &Vault{account: a}
+	a.use.Lock()
+	defer a.use.Unlock()
+	if a.closed.Load() {
+		return nil, errClosed
+	}
+	v.opened.Store(o)
+	a.vaults = append(slices.DeleteFunc(a.vaults, func(p weak.Pointer[Vault]) bool { return p.Value() == nil }), weak.Make(v))
+	return v, nil
+}
+
+// keep notes an open file for Close, unless the account closed meanwhile.
+func (a *Account) keep(f *File) error {
+	a.use.Lock()
+	defer a.use.Unlock()
+	if a.closed.Load() {
+		return errClosed
+	}
+	if a.files == nil {
+		a.files = map[*File]struct{}{}
+	}
+	a.files[f] = struct{}{}
+	return nil
+}
+
+func (a *Account) drop(f *File) {
+	a.use.Lock()
+	defer a.use.Unlock()
+	delete(a.files, f)
 }
 
 // begin holds the identity for one operation, which calls end.
@@ -132,7 +181,7 @@ func (a *Account) secrets() vaulttest.Secrets {
 	return vaulttest.Secrets{Recipient: a.id.Recipient, ML: a.id.ML, Ed: a.id.Ed}
 }
 
-// Outcome is what one check of a workspace found.
+// Outcome is what one check of a workspace found. Its Session and Tree are always nil.
 type Outcome struct {
 	vaulttest.Result
 	// Acknowledge is the restart the person is asked about when Code is AckRequired.
@@ -170,14 +219,21 @@ func (a *Account) check(c vaulttest.Config, t vaulttest.Transport, acks []string
 	if a.closed.Load() {
 		return Outcome{}, nil, errClosed
 	}
+	// The app may hold the outcome for longer than the account: the keys go into the Vault only.
+	o := &opened{res.Session, res.Tree}
+	res.Session, res.Tree = nil, nil
 	out := Outcome{Result: res}
-	if res.Code == vaulttest.AckRequired && res.Tree != nil {
-		if restart, ok := vaulttest.RestartByLink(res.Session, res.Tree, res.Ack); ok {
+	if res.Code == vaulttest.AckRequired && o.tree != nil {
+		if restart, ok := vaulttest.RestartByLink(o.session, o.tree, res.Ack); ok {
 			out.Acknowledge = &restart
 		}
 	}
-	if res.Shown == nil || res.Tree == nil || !res.Tree.Confirmed() {
+	if res.Shown == nil || o.tree == nil || !o.tree.Confirmed() {
 		return out, nil, nil
 	}
-	return out, &Vault{account: a, session: res.Session, tree: res.Tree}, nil
+	v, err := a.issue(o)
+	if err != nil {
+		return Outcome{}, nil, err
+	}
+	return out, v, nil
 }

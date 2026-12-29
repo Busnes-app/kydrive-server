@@ -359,7 +359,11 @@ func (t *transport) unmoved(v *Vault, shown vault.Head) (bool, error) {
 	if !sameCheckpoint(members, t.members) || !t.record.unmoved() {
 		return false, nil
 	}
-	logs, err := v.session.FeedLogs(v.tree)
+	o := v.opened.Load()
+	if o == nil {
+		return false, errClosed
+	}
+	logs, err := o.session.FeedLogs(o.tree)
 	if err != nil {
 		return false, err
 	}
@@ -378,7 +382,7 @@ func (t *transport) unmoved(v *Vault, shown vault.Head) (bool, error) {
 			in.Checkpoints = append(in.Checkpoints, *cp)
 		}
 	}
-	_, err = v.session.CheckFeed(v.tree, in)
+	_, err = o.session.CheckFeed(o.tree, in)
 	return err == nil, err
 }
 
