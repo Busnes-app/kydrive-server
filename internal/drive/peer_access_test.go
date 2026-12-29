@@ -32,7 +32,7 @@ var (
 	peerUnreachable = []string{
 		"ConfigureCells", "SetAdmission", "SetClock", "SetAfterRedeemHook", "SetPauseHook", "SetVaultMeter",
 		// Vault routes require a signed device, which a KyPost peer never holds.
-		"BrowserLoginTokens", "SetLoginTokens", "RefreshLoginTokens",
+		"LoginTokens", "SetLoginTokens", "RefreshLoginTokens",
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault", "GiveVaultKeys",
 		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",

@@ -548,6 +548,7 @@ func TestReadOnlyLinkReachesNothingElse(t *testing.T) {
 		"GET /api/vault-recovery 404",
 		"GET /api/vault-recovery/{user}/records 404",
 		"GET /api/vault-seen-heads 400",
+		"GET /api/vault-seen-heads/token 200",
 		"GET /api/vault-witness/{log} 200",
 		"GET /api/vault/account 200",
 		"GET /api/vaults/{id}/deletions 200",

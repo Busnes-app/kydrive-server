@@ -32,7 +32,7 @@ var (
 		"ApplyVaultOp", "VaultDeletions", "VaultFeed", "VaultTree", "VaultFeedLinks", "RestartVaultFeed", "ConfirmVaultFeed",
 		"CancelVaultIntent", "VaultNotices",
 		// The seen-heads relay: the linked sign-in's KyIdentity tokens, which never reach the device.
-		"BrowserLoginTokens", "SetLoginTokens", "RefreshLoginTokens",
+		"LoginTokens", "SetLoginTokens", "RefreshLoginTokens",
 	}
 	// Creates or changes access, or mints a session or credential: ErrDenied for a device.
 	deviceRefused = []string{

@@ -391,6 +391,44 @@ If it is really lost, a manager starts a new one there by typing the workspace's
 then clear this site's data in their browsers and sign in again; on a self-hosted server they need
 their recovery key for that.
 
+## Going back to the release before phone sign-ins
+
+This is for a multi-tenant PostgreSQL server. The release that lets a phone sign in brings drive schemas
+67 and 68. A server of the release before it (schema 66) that is already running goes on working after
+the upgrade. It does not start on the upgraded database: it stops with `PostgreSQL schema half recorded`.
+So during a rollout an older server that restarts does not come back, and the older image alone is not
+the way back. Nothing has to be restored either: both schemas only add columns, an index and triggers,
+and the older release works with them.
+
+1. Stop every KyDrive server.
+2. Set the two schema numbers aside:
+
+   ```sql
+   BEGIN;
+   CREATE TABLE drive_schema_later AS SELECT version FROM drive_schema WHERE version > 66;
+   DELETE FROM drive_schema WHERE version > 66;
+   COMMIT;
+   ```
+
+3. Start the older release. Browsers and linked computers work as before. A phone that signed in is refused
+   until step 5, and deletes nothing for that. Its link, and every sign-out or deletion meanwhile, is kept.
+
+Before you go forward again:
+
+4. Stop every KyDrive server.
+5. Put the numbers back, then start the newer release. Without this it refuses to start, because it would
+   make the same changes a second time.
+
+   ```sql
+   BEGIN;
+   INSERT INTO drive_schema SELECT version FROM drive_schema_later;
+   DROP TABLE drive_schema_later;
+   COMMIT;
+   ```
+
+Don't use these steps for any other pair of releases. `scripts/test-older-release.sh` runs them with the
+real older release.
+
 ## Finding and bringing back missing file content
 
 `kydrive-server missing-files` looks up the content of everything the database names: file

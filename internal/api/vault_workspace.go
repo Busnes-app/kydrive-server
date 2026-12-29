@@ -9,37 +9,42 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Busnes-app/ky-primitives/hybridsig"
 	"github.com/Busnes-app/kydrive-server/internal/vault"
 	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
 )
 
 // Workspace vaults in the web app (spec 2026-12-04-workspace-vaults.md, "Server interface").
 
+// vaultTrust is the trust values of this server: the witness and seen-heads witness keys, the restore
+// notice trust, and KyIdentity's origin when the seen-heads relay is deployed. A value it lacks is empty.
+// A web client takes them from its page's own server (spec §7: the hosted page is trusted as KyDrive
+// serves it). A phone app is built with its own and only compares.
+func (s *Server) vaultTrust() map[string]any {
+	key := func(k *hybridsig.PublicKey) string {
+		if k == nil {
+			return ""
+		}
+		return base64.StdEncoding.EncodeToString(k.Bytes())
+	}
+	v, notices := s.config.Vault, []string{}
+	for _, k := range v.RestoreKeys {
+		notices = append(notices, key(k))
+	}
+	return map[string]any{"witness_key": key(v.Witness), "seen_witness_key": key(v.SeenWitness), "deployment": v.Deployment,
+		"notice_keys": notices, "identity_origin": s.seenHeadsOrigin()}
+}
+
 // vaultWebConfig tells the signed-in web app whether its workspaces open as vaults. The web
 // vault needs both vault keys, the witness relay and the app's own origin as the vault origin.
 func (s *Server) vaultWebConfig(w http.ResponseWriter, r *http.Request) {
-	v, origin := s.config.Vault, s.appOrigin()
-	key := ""
-	if v.Witness != nil {
-		key = base64.StdEncoding.EncodeToString(v.Witness.Bytes())
-	}
-	enabled := v.WitnessURL != "" && origin != "" && s.vaultOrigin() == origin
+	origin := s.appOrigin()
+	out := s.vaultTrust()
+	out["enabled"] = s.config.Vault.WitnessURL != "" && origin != "" && s.vaultOrigin() == origin
+	out["origin"], out["steward"] = origin, false
+	out["people_folders"] = s.config.Database.PeopleFolders && s.store.Drive().Multi()
 	w.Header().Set("Cache-Control", "no-store")
-	// The rollback-protection trust the web client takes from this page's own server (spec §7:
-	// the hosted page is trusted as KyDrive serves it): the restore notice trust, KyIdentity's origin
-	// when the seen-heads relay is deployed, and the seen-heads witness key when one is set.
-	notices := []string{}
-	for _, k := range v.RestoreKeys {
-		notices = append(notices, base64.StdEncoding.EncodeToString(k.Bytes()))
-	}
-	seen := ""
-	if v.SeenWitness != nil {
-		seen = base64.StdEncoding.EncodeToString(v.SeenWitness.Bytes())
-	}
-	identity := s.seenHeadsOrigin()
-	s.writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "witness_key": key, "origin": origin, "steward": false,
-		"deployment": v.Deployment, "notice_keys": notices, "seen_witness_key": seen, "identity_origin": identity,
-		"people_folders": s.config.Database.PeopleFolders && s.store.Drive().Multi()})
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) bindVaultWorkspace(w http.ResponseWriter, r *http.Request, user string) {

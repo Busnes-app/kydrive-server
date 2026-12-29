@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -747,6 +748,47 @@ func TestVaultWebConfig(t *testing.T) {
 	if got := get(srv, user); got["enabled"] != false {
 		t.Fatalf("staging origin: the app origin is not the vault origin, yet %v", got)
 	}
+}
+
+// A linked device reads the trust values that a browser gets.
+func TestVaultAccountNamesTheTrustValues(t *testing.T) {
+	t.Parallel()
+	_, st, cfg := setupTestServer(t)
+	cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public()}
+	srv := api.NewServer(cfg, st)
+	user := loginAs(t, srv, st, "trust", "user")
+	d := linkSigned(t, srv, user, api.DeviceOriginForTest(srv))
+	names := []string{"witness_key", "seen_witness_key", "deployment", "notice_keys", "identity_origin"}
+	same := func(srv *api.Server, set bool) {
+		t.Helper()
+		var browser, device map[string]any
+		for out, w := range map[*map[string]any]*httptest.ResponseRecorder{
+			&browser: send(t, srv, "GET", "/api/vault/config", "", user, ""),
+			&device:  serve(srv, d.request("GET", "/api/vault/account", nil)),
+		} {
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), out) != nil {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+		}
+		if len(device) != len(names)+2 || device["user_id"] == "" || device["org_id"] != drive.DefaultOrg {
+			t.Errorf("account: %v", device)
+		}
+		for _, name := range names {
+			got, ok := device[name]
+			if !ok || !reflect.DeepEqual(got, browser[name]) {
+				t.Errorf("%s: %v, a browser gets %v", name, got, browser[name])
+			}
+			if full := got != "" && fmt.Sprint(got) != "[]"; name != "witness_key" && full != set {
+				t.Errorf("%s: %v", name, got)
+			}
+		}
+	}
+	same(srv, false)
+	cfg.Vault.SeenWitness, cfg.Vault.SeenWitnessURL = vaultSigningKey(t).Public(), "https://seen.example.test"
+	cfg.Vault.WitnessURL, cfg.Vault.Deployment = "https://witness.example.test", "deployment-1"
+	cfg.Vault.RestoreKeys = []*hybridsig.PublicKey{vaultSigningKey(t).Public(), vaultSigningKey(t).Public()}
+	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer = true, "https://id.example.test"
+	same(api.NewServer(cfg, st), true)
 }
 
 // TestVaultSeenWitnessRelay: the seen-heads witness has its own relay, to its own host, only

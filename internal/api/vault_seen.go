@@ -90,8 +90,9 @@ func (s *Server) seenKey() ([]byte, error) {
 	return crypto.DeriveKey(s.config.Security.EncryptionKey, seenTokensLabel)
 }
 
-// keepSeenTokens seals a new SSO sign-in's KyIdentity tokens into its sessions row, bound to its
-// session token hash. A failure only leaves the record unavailable to that sign-in's browsers.
+// keepSeenTokens seals a new SSO sign-in's KyIdentity tokens into its row, bound to session: its
+// session token hash, or a phone's drive.PhoneSignInKey. A failure only leaves the record
+// unavailable to that sign-in's browsers or phone.
 func (s *Server) keepSeenTokens(ctx context.Context, session string, t sso.Tokens) {
 	if s.seenHeadsOrigin() == "" || t.Access == "" {
 		return
@@ -233,7 +234,7 @@ var (
 // client or limited its rate (seenState.pausedUntil). A variable for tests (SetSeenRefreshPauseForTest).
 var seenRefreshPause = 30 * time.Second
 
-// seenTokens returns the tokens of the live sign-in device was linked from; with refresh, it
+// seenTokens returns the tokens of the live sign-in device was linked from, or a phone's own; with refresh, it
 // first refreshes an access token near its expiry. A sign-in whose refresh family ended, or whose
 // refresh may have spent its refresh token, is errSeenReauth.
 //
@@ -247,7 +248,7 @@ var seenRefreshPause = 30 * time.Second
 // A row read with a refresh claim goes through the lock too, refresh or not: under the lock the
 // claim is either completed (its tokens are used) or was never completed (errSeenReauth).
 func (s *Server) seenTokens(ctx context.Context, user, device string, refresh bool) (sso.Tokens, error) {
-	session, sealed, claimed, err := s.store.Drive().BrowserLoginTokens(ctx, user, device)
+	session, sealed, claimed, err := s.store.Drive().LoginTokens(ctx, user, device)
 	if err != nil {
 		return sso.Tokens{}, err
 	}
@@ -269,6 +270,12 @@ func (s *Server) seenTokens(ctx context.Context, user, device string, refresh bo
 	})
 	if err != nil {
 		return sso.Tokens{}, err
+	}
+	// The wait can outlast the sign-in or the link: only a live one gets what came of it.
+	if live, _, _, err := s.store.Drive().LoginTokens(ctx, user, device); err != nil {
+		return sso.Tokens{}, err
+	} else if live != session {
+		return sso.Tokens{}, errSeenReauth
 	}
 	return v.(sso.Tokens), nil
 }
@@ -362,7 +369,7 @@ func seenStale(t sso.Tokens) bool {
 	return !t.Expiry.IsZero() && t.Refresh != "" && time.Until(t.Expiry) <= seenRefreshMargin
 }
 
-// seenToken gives a vault browser the hex SHA-256 of the access token the relay attaches, which
+// seenToken gives a vault browser or a phone the hex SHA-256 of the access token the relay attaches, which
 // its KyIdentity request signature covers, and the account's KyIdentity subject, which its record
 // operations name. The token itself never leaves the server.
 func (s *Server) seenToken(w http.ResponseWriter, r *http.Request, user string) {

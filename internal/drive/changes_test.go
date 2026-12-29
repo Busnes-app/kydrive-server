@@ -222,7 +222,7 @@ var mutators = []mutatorCase{
 // noChange lists every exported Store method that writes no change row, and why. A new method
 // fails TestEveryMutatorWritesAChange until it is classified here or added to mutators.
 var noChange = map[string]string{
-	"BrowserLoginTokens":         "read",
+	"LoginTokens":                "read",
 	"SetLoginTokens":             "a sign-in's KyIdentity tokens are not items",
 	"RefreshLoginTokens":         "a sign-in's KyIdentity tokens are not items",
 	"FirstPaymentsRead":          "read",

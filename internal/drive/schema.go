@@ -186,6 +186,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	peopleFoldersSchema(sqlite),
 	// The sign-in of a hosted phone (native_sign_in.go); drive schema 67.
 	nativeSignInSchema(sqlite),
+	// The KyIdentity tokens of that sign-in (identity_tokens.go); drive schema 68.
+	phoneSignInTokensSchema(sqlite),
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser
