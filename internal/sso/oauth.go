@@ -133,11 +133,17 @@ func (f *oauthFlow) config(ctx context.Context, redirectURI string) (*oauth2.Con
 }
 
 func (f *oauthFlow) authCodeURL(ctx context.Context, redirectURI, state, verifier, nonce string, extra ...oauth2.AuthCodeOption) (string, error) {
+	return f.challengeURL(ctx, redirectURI, state, oauth2.S256ChallengeFromVerifier(verifier), nonce, extra...)
+}
+
+// challengeURL is authCodeURL for an S256 PKCE challenge whose verifier is elsewhere.
+func (f *oauthFlow) challengeURL(ctx context.Context, redirectURI, state, challenge, nonce string, extra ...oauth2.AuthCodeOption) (string, error) {
 	config, _, err := f.config(ctx, redirectURI)
 	if err != nil {
 		return "", err
 	}
-	return config.AuthCodeURL(state, append([]oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("nonce", nonce)}, extra...)...), nil
+	return config.AuthCodeURL(state, append([]oauth2.AuthCodeOption{
+		oauth2.SetAuthURLParam("code_challenge", challenge), oauth2.SetAuthURLParam("code_challenge_method", "S256"), oauth2.SetAuthURLParam("nonce", nonce)}, extra...)...), nil
 }
 
 func (f *oauthFlow) exchange(ctx context.Context, code, verifier, redirectURI, expectedNonce string) (*IdentityClaims, error) {
@@ -214,6 +220,10 @@ func RefreshRevoked(err error) bool {
 	var re *oauth2.RetrieveError
 	return errors.As(err, &re) && re.ErrorCode == "invalid_grant"
 }
+
+// CodeRefused is RefreshRevoked for the exchange of an authorization code: it is spent, expired or
+// not this sign-in's, and only a new sign-in gets another.
+func CodeRefused(err error) bool { return RefreshRevoked(err) }
 
 // RefreshClientRefused reports whether err is the provider's 401 invalid_client answer to a
 // refresh (RFC 6749 §5.2): it refused KyDrive's own credentials. KyIdentity checks the client

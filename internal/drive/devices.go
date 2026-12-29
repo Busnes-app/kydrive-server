@@ -419,9 +419,7 @@ func (s *Store) vaultBrowserFencedSQL(dev string) (string, []any) {
 	return `(` + dev + `.platform=? AND (` +
 			dev + `.session_hash='' OR ` +
 			`EXISTS(SELECT 1 FROM session_logouts f WHERE f.token_hash=` + dev + `.session_hash) OR ` +
-			`(` + dev + `.sso_sid<>'' AND EXISTS(SELECT 1 FROM sso_logouts f WHERE f.sid=` + dev + `.sso_sid AND (f.org_id='' OR f.org_id=` + dev + `.org_id))) OR ` +
-			`EXISTS(SELECT 1 FROM sso_subject_logouts f JOIN users u ON ` + ssoSubjectUserMatch + ` WHERE u.id=` + dev + `.user_id AND u.org_id=` + dev + `.org_id AND ` + s.deviceBeforeSubjectCutoff(dev, "f") + `)` +
-			`))`,
+			s.ssoFencedSQL(dev) + `))`,
 		[]any{VaultBrowserPlatform}
 }
 
@@ -508,6 +506,9 @@ type DevicePrincipal struct {
 	OrgID    string
 	// ExportOnly: it was linked from an export-only sign-in and may only read (WithExportReads).
 	ExportOnly bool
+	// ReadOnly: it was linked by a sign-in on a phone (SignInPhone), which lasts until SignInUntil.
+	ReadOnly    bool
+	SignInUntil time.Time
 }
 
 func (s *Store) cachedDeviceKey(id, pubkey string) (*DeviceKey, error) {
@@ -539,22 +540,46 @@ func (s *Store) DeviceUser(ctx context.Context, token string, verify func(id str
 
 // DeviceAuth authenticates a live linked device token and returns its user, device and org IDs.
 // It shares the exact verification order and revocation semantics of DeviceUser while avoiding
-// follow-up UserOrg lookups on every authenticated request.
+// follow-up UserOrg lookups on every authenticated request. A read-only link is ErrReadOnly or
+// ErrSignInAgain unless ctx and its sign-in admit it (WithReadOnly), once it is known not to be revoked.
 func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id string, key *DeviceKey) error) (DevicePrincipal, error) {
 	if !strings.HasPrefix(token, DevicePrefix) {
 		return DevicePrincipal{}, ErrDenied
 	}
+	hash := deviceHash(token)
+	p, err := s.authDevice(ctx, byToken, hash, verify)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return p, err
+	}
+	if p, err = s.authDevice(ctx, byOldToken, hash, verify); !errors.Is(err, sql.ErrNoRows) {
+		return p, err
+	}
+	return DevicePrincipal{}, s.endedDevice(ctx, hash, s.nowTime().UTC())
+}
+
+// How authDevice finds a device row: by its token, by the token its last renewal replaced
+// (SignInPhone), or by its ID, which proves nothing by itself, so only for a read-only link that is
+// about to be renewed (RenewablePhone).
+const (
+	byToken    = `d.hash=?`
+	byOldToken = `d.old_hash<>'' AND d.old_hash=?`
+	byID       = `d.read_only=1 AND d.id=?`
+)
+
+// authDevice is DeviceAuth for the one row that by finds with value; sql.ErrNoRows if there is none.
+func (s *Store) authDevice(ctx context.Context, by, value string, verify func(id string, key *DeviceKey) error) (DevicePrincipal, error) {
 	t := s.nowTime().UTC()
 	var id, user, org, pubkey, platform, created string
-	var lastUsed, revokedAt, hardExpiresAt, wipe int64
-	var active, fenced, ended, accountUnread, exportOnly, signedIn bool
+	var lastUsed, revokedAt, hardExpiresAt, wipe, signInUntil int64
+	var active, fenced, ended, accountUnread, exportOnly, signedIn, readOnly, renewed, signInFenced bool
 	var bar Bar
-	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
-	qArgs := append(fencedArgs, tokenHash(token))
-	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,d.pubkey,d.platform,d.hard_expires_at,d.export_only,CASE WHEN d.export_only=1 THEN `+liveExportSQL("d.session_hash")+` AND `+exportPrincipal("d.user_id")+` ELSE `+activePrincipal("d.user_id")+` END,d.export_only=0 OR `+liveExportSQL("d.session_hash")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+` FROM drive_devices d WHERE d.hash=?`, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &exportOnly, &active, &signedIn, &fenced, &bar, &ended, &accountUnread)
-	if errors.Is(err, sql.ErrNoRows) {
-		return DevicePrincipal{}, s.endedDevice(ctx, tokenHash(token), t)
+	keyColumn := `d.pubkey`
+	if by == byOldToken {
+		keyColumn = `d.old_pubkey`
 	}
+	fencedSQL, fencedArgs := s.vaultBrowserFencedSQL("d")
+	qArgs := append(fencedArgs, value)
+	err := s.db.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.org_id,d.created,d.last_used,d.revoked_at,d.wipe,`+keyColumn+`,d.platform,d.hard_expires_at,d.export_only,CASE WHEN d.export_only=1 THEN `+liveExportSQL("d.session_hash")+` AND `+exportPrincipal("d.user_id")+` ELSE `+activePrincipal("d.user_id")+` END,d.export_only=0 OR `+liveExportSQL("d.session_hash")+`,`+fencedSQL+`,`+userBar("d.user_id")+`,`+accessEnded("d.user_id")+`,`+unread("d.user_id")+`,d.read_only=1,d.sign_in_until,d.old_hash<>'',d.read_only=1 AND `+s.ssoFencedSQL("d")+` FROM drive_devices d WHERE `+by, qArgs...).Scan(&id, &user, &org, &created, &lastUsed, &revokedAt, &wipe, &pubkey, &platform, &hardExpiresAt, &exportOnly, &active, &signedIn, &fenced, &bar, &ended, &accountUnread, &readOnly, &signInUntil, &renewed, &signInFenced)
 	if err != nil {
 		return DevicePrincipal{}, err
 	}
@@ -604,7 +629,8 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 		}
 		absDeadline := createdAt.Add(hardLimit)
 		if hardExpiresAt > 0 {
-			if rowHard := time.Unix(hardExpiresAt, 0).UTC(); rowHard.Before(absDeadline) {
+			// A read-only link starts anew with each sign-in, and keeps the date it was linked.
+			if rowHard := time.Unix(hardExpiresAt, 0).UTC(); readOnly || rowHard.Before(absDeadline) {
 				absDeadline = rowHard
 			}
 		}
@@ -614,6 +640,23 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	}
 	if key == nil {
 		if err := verify(id, nil); err != nil {
+			return DevicePrincipal{}, err
+		}
+	}
+	p := DevicePrincipal{UserID: user, DeviceID: id, OrgID: org, ExportOnly: exportOnly, ReadOnly: readOnly}
+	if by != byToken {
+		// This is no use of the link: neither its clock nor the replaced token is touched.
+		if !active {
+			return DevicePrincipal{}, bar.Or(ErrDenied)
+		}
+		if by == byOldToken {
+			return DevicePrincipal{}, ErrSignInAgain
+		}
+		return p, nil
+	}
+	if renewed {
+		// The phone has its new token and key, so the ones before them are over.
+		if _, err = s.db.ExecContext(ctx, `UPDATE drive_devices SET old_hash='',old_pubkey='' WHERE id=? AND hash=?`, id, value); err != nil {
 			return DevicePrincipal{}, err
 		}
 	}
@@ -630,7 +673,17 @@ func (s *Store) DeviceAuth(ctx context.Context, token string, verify func(id str
 	if exportOnly && ctx.Value(exportReadsKey{}) == nil {
 		return DevicePrincipal{}, ErrExportOnly
 	}
-	return DevicePrincipal{UserID: user, DeviceID: id, OrgID: org, ExportOnly: exportOnly}, nil
+	if readOnly {
+		if ctx.Value(readOnlyKey{}) == nil {
+			return DevicePrincipal{}, ErrReadOnly
+		}
+		if !signInFenced && t.Unix() < signInUntil {
+			p.SignInUntil = time.Unix(signInUntil, 0).UTC()
+		} else if ctx.Value(signedOutKey{}) == nil {
+			return DevicePrincipal{}, ErrSignInAgain
+		}
+	}
+	return p, nil
 }
 
 // Devices lists the user's live (unrevoked and unexpired) devices.
@@ -792,7 +845,7 @@ func (s *Store) WipeRevokedDevice(ctx context.Context, user, id string) error {
 func (s *Store) UnlinkDevice(ctx context.Context, user, token string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var id string
-		err := tx.QueryRowContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE hash=? AND user_id=? AND revoked_at=0 RETURNING id`, s.nowTime().Unix(), tokenHash(token), user).Scan(&id)
+		err := tx.QueryRowContext(ctx, `UPDATE drive_devices SET revoked_at=?,wipe=0 WHERE hash=? AND user_id=? AND revoked_at=0 RETURNING id`, s.nowTime().Unix(), deviceHash(token), user).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrDenied
 		}
@@ -862,6 +915,9 @@ func (s *Store) PruneDevices(ctx context.Context, at time.Time) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drive_removals WHERE until<?`, at.UnixMilli()); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE drive_devices SET sign_in_binding='' WHERE sign_in_binding<>'' AND sign_in_binding_until<=?`, at.Unix()); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM drive_device_codes WHERE expires<?`, at.Unix())

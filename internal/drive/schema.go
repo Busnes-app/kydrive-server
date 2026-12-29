@@ -184,6 +184,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	vaultTurnsSchema,
 	// People folders (people_folders.go); drive schema 66.
 	peopleFoldersSchema(sqlite),
+	// The sign-in of a hosted phone (native_sign_in.go); drive schema 67.
+	nativeSignInSchema(sqlite),
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser

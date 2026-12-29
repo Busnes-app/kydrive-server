@@ -80,10 +80,10 @@ func (s *Server) seenRoutes() {
 	if s.seenHeadsOrigin() == "" {
 		return
 	}
-	s.mux.HandleFunc("GET /api/vault-seen-heads/token", s.vaultRead(s.seenToken))
-	s.mux.HandleFunc("GET /api/vault-seen-heads", s.vaultRead(s.relaySeen))
-	s.mux.HandleFunc("PUT /api/vault-seen-heads", s.vaultDevice(s.relaySeen))
-	s.mux.HandleFunc("PUT /api/vault-seen-heads/pins/{device}", s.vaultDevice(s.relaySeen))
+	s.mux.HandleFunc("GET /api/vault-seen-heads/token", readOnly(s.vaultRead(s.seenToken)))
+	s.mux.HandleFunc("GET /api/vault-seen-heads", readOnly(s.vaultRead(s.relaySeen)))
+	s.mux.HandleFunc("PUT /api/vault-seen-heads", readOnly(s.vaultDevice(s.relaySeen)))
+	s.mux.HandleFunc("PUT /api/vault-seen-heads/pins/{device}", readOnly(s.vaultDevice(s.relaySeen)))
 }
 
 func (s *Server) seenKey() ([]byte, error) {

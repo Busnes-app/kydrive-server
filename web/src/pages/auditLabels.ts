@@ -45,6 +45,7 @@ const labels: Record<string, string> = {
   'share.removed': 'Share removed',
   'share.saved': 'Shared',
   'sso.mfa_reset': `Second factor reset in ${names.account}; signed out`,
+  'sso.native_login': `${names.account} signed in on a phone`,
   'upload.cancelled': 'Upload cancelled',
   'upload.started': 'Upload started',
   'user.created': 'Account created',

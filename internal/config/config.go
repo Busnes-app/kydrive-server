@@ -122,6 +122,9 @@ type ServerConfig struct {
 	// OperatedByBusnes (KY_OPERATED_BY_BUSNES, default off) shows ky-ui's operator line on
 	// sign-in and About; a self-hosted install shows only "Built on Ky Technologies.".
 	OperatedByBusnes bool `json:"operated_by_busnes"`
+	// AndroidAssetLinks (KY_ANDROID_ASSETLINKS_JSON) is served at /.well-known/assetlinks.json and
+	// names the apps a phone may sign in from; "" keeps that sign-in off.
+	AndroidAssetLinks string `json:"-"`
 }
 
 // DatabaseConfig holds connection settings for pluggable storage (SQLite, PostgreSQL, MySQL).
@@ -499,6 +502,15 @@ func load(existing bool) (*Config, error) {
 	if peopleFolders && !multi {
 		return nil, fmt.Errorf("KYDRIVE_PEOPLE_FOLDERS needs KYDRIVE_TENANCY=multi")
 	}
+	assetLinks := strings.TrimSpace(getEnv("KY_ANDROID_ASSETLINKS_JSON", ""))
+	if assetLinks != "" {
+		if !multi {
+			return nil, fmt.Errorf("KY_ANDROID_ASSETLINKS_JSON needs KYDRIVE_TENANCY=multi")
+		}
+		if err := validAssetLinks(assetLinks); err != nil {
+			return nil, err
+		}
+	}
 	cells, storage, err := hostedStorage(multi)
 	if err != nil {
 		return nil, err
@@ -520,6 +532,8 @@ func load(existing bool) (*Config, error) {
 			WriteTimeout:     writeTimeout,
 			Environment:      env,
 			OperatedByBusnes: envBool("KY_OPERATED_BY_BUSNES", false),
+
+			AndroidAssetLinks: assetLinks,
 		},
 		Database: DatabaseConfig{
 			Driver:          driver,

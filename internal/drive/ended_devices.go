@@ -195,11 +195,16 @@ func (s *Store) EndDeletedUser(ctx context.Context, tx *sql.Tx, user string) err
 // can come months later. A browser follows its own sign-in and is told nothing. A device that a purge
 // recorded when it began is recorded anew: what holds when its row goes counts.
 func (s *Store) recordEndedDevices(ctx context.Context, tx *sql.Tx, where string, args ...any) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
-SELECT d.hash,CASE WHEN d.revoked_at>0 THEN d.revoked_at ELSE CAST(? AS BIGINT) END,CASE WHEN d.wipe=1 OR (d.wipe IN (3,4) AND `+accessEnded("d.user_id")+`) THEN 1 ELSE 0 END
-FROM drive_devices d WHERE d.platform<>? AND (`+where+`) ON CONFLICT(hash) DO UPDATE SET ended=excluded.ended,wipe=excluded.wipe`,
-		append([]any{s.nowTime().Unix(), VaultBrowserPlatform}, args...)...)
-	return err
+	// A phone may still hold only the token its last renewal replaced (SignInPhone).
+	for _, hash := range []string{`d.hash`, `d.old_hash`} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_ended_devices(hash,ended,wipe)
+SELECT `+hash+`,CASE WHEN d.revoked_at>0 THEN d.revoked_at ELSE CAST(? AS BIGINT) END,CASE WHEN d.wipe=1 OR (d.wipe IN (3,4) AND `+accessEnded("d.user_id")+`) THEN 1 ELSE 0 END
+FROM drive_devices d WHERE `+hash+`<>'' AND d.platform<>? AND (`+where+`) ON CONFLICT(hash) DO UPDATE SET ended=excluded.ended,wipe=excluded.wipe`,
+			append([]any{s.nowTime().Unix(), VaultBrowserPlatform}, args...)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // recordGoneDevices is recordEndedDevices for those of the devices matching where whose org is deleted

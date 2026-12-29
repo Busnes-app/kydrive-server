@@ -210,7 +210,8 @@ func (s *Store) RevokeSessionGrants(ctx context.Context, tx *sql.Tx, sessionHash
 }
 
 // RevokeSSOSIDGrants is RevokeSessionGrants for the logins of one SSO sid (scoped to org when
-// non-empty), inside the caller's back-channel logout transaction.
+// non-empty), inside the caller's back-channel logout transaction. A phone's sign-in ends too, not its
+// link (SignInPhone).
 func (s *Store) RevokeSSOSIDGrants(ctx context.Context, tx *sql.Tx, sid, org string) error {
 	if s == nil || sid == "" {
 		return nil
@@ -218,12 +219,15 @@ func (s *Store) RevokeSSOSIDGrants(ctx context.Context, tx *sql.Tx, sid, org str
 	if _, err := tx.ExecContext(ctx, codesOfSIDSQL, sid, org, org); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, browsersOfSIDSQL, s.nowTime().Unix(), VaultBrowserPlatform, sid, org, org)
+	if _, err := tx.ExecContext(ctx, browsersOfSIDSQL, s.nowTime().Unix(), VaultBrowserPlatform, sid, org, org); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, signInsOfSIDSQL, sid, org, org)
 	return err
 }
 
 // RevokeSSOSubjectGrants is RevokeSessionGrants for the logins of provider's subject that
-// predate cutoff, inside the caller's back-channel logout transaction.
+// predate cutoff, inside the caller's back-channel logout transaction. A phone's sign-in ends too.
 func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider, subject string, cutoff time.Time) error {
 	if s == nil || subject == "" {
 		return nil
@@ -232,7 +236,11 @@ func (s *Store) RevokeSSOSubjectGrants(ctx context.Context, tx *sql.Tx, provider
 	if _, err := tx.ExecContext(ctx, codesOfSubjectSQL, subject, provider, provider, cutoff.Unix()); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, browsersOfSubjectSQL, s.nowTime().Unix(), VaultBrowserPlatform, subject, provider, provider, cutoff.Unix(), cutoff.Format(time.RFC3339Nano))
+	if _, err := tx.ExecContext(ctx, browsersOfSubjectSQL, s.nowTime().Unix(), VaultBrowserPlatform, subject, provider, provider, cutoff.Unix(), cutoff.Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	// login_at keeps whole seconds: rounded up, this covers just what ssoFencedSQL does.
+	_, err := tx.ExecContext(ctx, signInsOfSubjectSQL, subject, provider, provider, cutoff.Add(time.Second-1).Unix())
 	return err
 }
 

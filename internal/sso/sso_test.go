@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,21 @@ func TestOAuthAuthorizationURLUsesDiscoveryAndPKCE(t *testing.T) {
 	query := parsed.Query()
 	if parsed.Path != "/authorize" || query.Get("state") != "state" || query.Get("nonce") != "nonce" || query.Get("code_challenge_method") != "S256" || query.Get("code_challenge") == "" {
 		t.Fatalf("unexpected authorization URL: %s", authURL)
+	}
+
+	// A phone brings its own challenge.
+	challenge := strings.Repeat("c", 43)
+	native, err := client.NativeAuthURL(oidc.ClientContext(context.Background(), idp.Client()), "https://app.example/phone", "state", challenge, "nonce")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed, err = url.Parse(native); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"client_id": "client", "redirect_uri": "https://app.example/phone", "state": "state", "nonce": "nonce", "code_challenge": challenge, "code_challenge_method": "S256"} {
+		if got := parsed.Query()[name]; len(got) != 1 || got[0] != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
 	}
 }
 

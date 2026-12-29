@@ -466,6 +466,8 @@ var LogoutStatements = map[string]string{
 	"browsers of session":    browsersOfSessionSQL,
 	"browsers of sid":        browsersOfSIDSQL,
 	"browsers of subject":    browsersOfSubjectSQL,
+	"sign-ins of sid":        signInsOfSIDSQL,
+	"sign-ins of subject":    signInsOfSubjectSQL,
 	"link codes of subject":  linkCodesOfSubjectSQL,
 	"devices of subject":     endLinkedDevicesSQL,
 	"devices elsewhere":      otherOrgDevicesSQL,

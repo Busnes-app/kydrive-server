@@ -49,6 +49,11 @@ func (k *KySignOnClient) BuildAuthURL(ctx context.Context, redirectURI, state, v
 	return k.flow.authCodeURL(ctx, redirectURI, state, verifier, nonce, opts...)
 }
 
+// NativeAuthURL is BuildAuthURL for an app that keeps its PKCE verifier and sends only the challenge.
+func (k *KySignOnClient) NativeAuthURL(ctx context.Context, redirectURI, state, challenge, nonce string) (string, error) {
+	return k.flow.challengeURL(ctx, redirectURI, state, challenge, nonce)
+}
+
 // ExchangeCode exchanges the authorization code and verifier for identity claims.
 func (k *KySignOnClient) ExchangeCode(ctx context.Context, code, verifier, redirectURI, expectedNonce string) (*IdentityClaims, error) {
 	claims, err := k.flow.exchange(ctx, code, verifier, redirectURI, expectedNonce)
