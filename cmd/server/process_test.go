@@ -414,7 +414,8 @@ const replicaProcess = "KYDRIVE_TEST_REPLICA"
 // second is killed while it completes an upload, and the first finishes that one. Every upload a
 // client was told is saved is there, once.
 //
-// The lease and the claim of a completion last minutes: the test ages them in the database.
+// The lease and the claim of a completion last minutes, and so does the deadline of a write to
+// storage: the test ages them in the database.
 func TestReplicaProcessesSurviveFreezeAndKill(t *testing.T) {
 	if raw := os.Getenv(replicaProcess); raw != "" {
 		serveReplica(t, raw)
@@ -557,6 +558,9 @@ func TestReplicaProcessesSurviveFreezeAndKill(t *testing.T) {
 	cutDone := make(chan answer, 1)
 	go func() { cutDone <- r.complete(b, cut) }()
 	r.wait(sealed.held, "the second replica stores the sealed upload")
+	// Every write still unclear is as old as if its deadline (30 minutes) had passed long ago: the
+	// next clean-up settles it. That is this one, and the woken replica's if it could not clear it.
+	r.exec(`UPDATE drive_unresolved_writes SET at=? WHERE hidden=0`, time.Now().Add(-time.Hour).UnixMilli())
 	b.signal(t, syscall.SIGKILL)
 	close(sealed.release)
 	if got := <-cutDone; got.err == nil {
@@ -571,9 +575,44 @@ func TestReplicaProcessesSurviveFreezeAndKill(t *testing.T) {
 }
 
 // once checks that the surviving replica serves every confirmed upload whole, and that each has
-// one row, one event and one blob. A blob nothing names may be left only where the journal of
-// unfinished writes still has it, for the storage sweep to remove.
+// one row, one event and one blob. A write that a replica could not finish leaves a blob nothing
+// names, and its entry in the journal of unfinished writes: the surviving replica's background jobs
+// remove it (drive.ReconcileWrites). The sweep of files without an entry waits for hours, so a blob
+// that is missing in the journal stays, and fails the test.
 func (r *replicaPair) once(admin *s3.Client, bucket string) {
+	r.t.Helper()
+	var stored map[string]int
+	// The jobs look when they start, then every minute.
+	eventually(r.t, 90*time.Second, "every blob that no link names is removed", func() bool {
+		stored = r.stored(admin, bucket)
+		for blob := range stored {
+			if r.text(`SELECT COUNT(*) FROM drive_public_links WHERE blob=?`, blob) == "0" {
+				return false
+			}
+		}
+		return true
+	})
+	if r.text(`SELECT COUNT(*) FROM drive_unresolved_writes WHERE key LIKE '%/blobs/%' AND hidden>0`) == "0" {
+		r.t.Error("the killed replica's blob was not removed through the journal")
+	}
+	for id := range r.saved {
+		r.serves(r.a, id)
+		blob := r.blob(upload{id: id})
+		if stored[blob] != 1 {
+			r.t.Errorf("link %s: %d stored blobs", id, stored[blob])
+		}
+		delete(stored, blob) // a second link with it finds none
+		if n := r.text(`SELECT COUNT(*) FROM drive_events WHERE action='public_link.uploaded' AND resource=?`, id); n != "1" {
+			r.t.Errorf("link %s: saved %s times", id, n)
+		}
+	}
+	if n := r.text(`SELECT COUNT(*) FROM drive_public_links WHERE blob<>''`); n != strconv.Itoa(len(r.saved)) {
+		r.t.Errorf("%s saved links, %d were confirmed", n, len(r.saved))
+	}
+}
+
+// stored counts the current blobs in the bucket by name.
+func (r *replicaPair) stored(admin *s3.Client, bucket string) map[string]int {
 	r.t.Helper()
 	stored := map[string]int{}
 	pages := s3.NewListObjectVersionsPaginator(admin, &s3.ListObjectVersionsInput{Bucket: &bucket})
@@ -588,28 +627,7 @@ func (r *replicaPair) once(admin *s3.Client, bucket string) {
 			}
 		}
 	}
-	for id := range r.saved {
-		r.serves(r.a, id)
-		blob := r.text(`SELECT blob FROM drive_public_links WHERE id=?`, id)
-		if stored[blob] != 1 {
-			r.t.Errorf("link %s: %d stored blobs", id, stored[blob])
-		}
-		delete(stored, blob) // a second link with it finds none
-		if n := r.text(`SELECT COUNT(*) FROM drive_events WHERE action='public_link.uploaded' AND resource=?`, id); n != "1" {
-			r.t.Errorf("link %s: saved %s times", id, n)
-		}
-	}
-	if n := r.text(`SELECT COUNT(*) FROM drive_public_links WHERE blob<>''`); n != strconv.Itoa(len(r.saved)) {
-		r.t.Errorf("%s saved links, %d were confirmed", n, len(r.saved))
-	}
-	for blob := range stored {
-		if r.text(`SELECT COUNT(*) FROM drive_unresolved_writes WHERE key LIKE ?`, "%/blobs/"+blob) != "1" {
-			r.t.Errorf("blob %s is stored, unnamed and not journalled", blob)
-		}
-	}
-	if len(stored) > 1 { // the killed replica's
-		r.t.Errorf("%d unnamed blobs", len(stored))
-	}
+	return stored
 }
 
 // signIn makes a person whose organization has paid long enough ago for public links.
