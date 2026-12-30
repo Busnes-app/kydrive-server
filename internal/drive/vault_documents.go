@@ -37,8 +37,8 @@ func (s *Store) vaultContentScope(ctx context.Context, q queryer, user, id strin
 
 // vaultAccess is where every ciphertext, tree and editor route resolves vault access: user is
 // an active member whose role, capped by their workspace role while the vault is bound
-// (vaultCeiling), ranks at least need. A member without workspace access is refused here, so
-// only the membership records stay readable to them. Editing needs a writable vault, and in a people
+// (vaultCeiling), ranks at least need. A member without workspace access is refused here, for
+// the membership records too (VaultRecords). Editing needs a writable vault, and in a people
 // folder no key change due (peopleMember).
 func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vault.Record, vault.Head, error) {
 	principal := vaultViewer

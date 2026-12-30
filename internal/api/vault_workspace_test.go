@@ -278,7 +278,7 @@ func TestBoundVaultMembershipCeiling(t *testing.T) {
 }
 
 // TestBoundVaultRefusesMembersWithoutAccess: a member who loses the workspace is refused every
-// ciphertext, tree and editor route at once while the records stay readable; a member whose
+// ciphertext, tree and editor route and the records at once; a member whose
 // workspace role drops below editor reads but no longer writes.
 func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 	t.Parallel()
