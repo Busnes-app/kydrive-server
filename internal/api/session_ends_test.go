@@ -321,6 +321,43 @@ func TestALogoutBesideAnotherEndLeavesNoNote(t *testing.T) { // not parallel: ne
 	}
 }
 
+// A sign-in that runs out while a logout has fenced it and not yet deleted it is that logout's to note.
+func TestRunningOutDuringALogoutLeavesItsNote(t *testing.T) { // not parallel: newFakeKySignOn
+	m, f := multiSSO(t)
+	f.org = "org-a"
+	ctx, st := context.Background(), m.st.Sessions()
+	now := time.Now()
+	defer api.SetAfterSSOLogoutFenceForTest(m.srv, nil)
+	for i, restored := range []bool{true, false} {
+		for _, account := range []bool{false, true} {
+			sid := fmt.Sprint("late-", i, account)
+			hash := crypto.SHA256Hex([]byte(sessionCookie(ssoLogin(t, m.srv, f, "alice", sid)).Value))
+			var late error
+			api.SetAfterSSOLogoutFenceForTest(m.srv, func() { late = st.ExpireSession(ctx, hash, now) })
+			token := store.LogoutToken{JTI: "j-" + sid, Expires: now.Add(time.Hour), Restored: restored}
+			var err error
+			if account {
+				err = st.EndSSOSubject(ctx, "kysignon", "alice", time.Now().Add(time.Second), now.Add(time.Hour), token)
+			} else {
+				_, err = st.EndSSOSession(ctx, sid, "org-a", now.Add(time.Hour), token)
+			}
+			if err = errors.Join(err, late); err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if restored {
+				want = 1
+			}
+			if n, left := m.count(t, `SELECT COUNT(*) FROM session_ends WHERE sso_sid='`+sid+`' AND reason='restored'`), m.count(t, `SELECT COUNT(*) FROM sessions WHERE sso_sid='`+sid+`'`); n != want || left != 0 {
+				t.Fatalf("restored %v, account %v: %d notes, want %d; %d sessions", restored, account, n, want, left)
+			}
+			if _, err := m.db.Exec(`DELETE FROM sso_subject_logouts`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 // An export-only sign-in never had a key, and a self-hosted server neither notes nor tells an end.
 func TestNoNoteForAnExportOrASelfHostedServer(t *testing.T) { // not parallel: newFakeKySignOn
 	m, f := multiSSO(t)

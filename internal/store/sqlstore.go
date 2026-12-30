@@ -1937,10 +1937,12 @@ func (s *sessionStore) ExpireSession(ctx context.Context, tokenHash string, end 
 
 // expire deletes the sessions matching where, all past their time. On a multi-tenant store it notes
 // that this is why each ended, and when it did (at, or when its own time was up if that was before),
-// not when that was seen. One that a logout already ended leaves no note.
+// not when that was seen. One that a logout has fenced is left to that logout, which knows whether to
+// note its end, or to the prune (drive.ReconcileLogoutFences).
 func (s *sessionStore) expire(ctx context.Context, at time.Time, where string, args ...any) error {
+	where = `(` + where + `) AND NOT ` + drive.SessionFencedSQL
 	return s.store.inTx(ctx, func(tx *sql.Tx) error {
-		if err := s.noteEnds(ctx, tx, EndExpired, at, `(`+where+`) AND NOT `+drive.SessionFencedSQL, args...); err != nil {
+		if err := s.noteEnds(ctx, tx, EndExpired, at, where, args...); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...)

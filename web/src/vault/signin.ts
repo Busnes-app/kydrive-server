@@ -11,7 +11,12 @@ export async function signInAfresh(go: (url: string) => void = u => location.ass
     // A sign-in that already ran out is no sign-out: the server says so, as at a page load.
     const me: unknown = await fetch('/api/auth/me').then(r => r.ok ? r.json() as Promise<unknown> : null).catch(() => null);
     const over = typeof me === 'object' && me !== null && (me as { authenticated?: unknown }).authenticated === false ? me as { ended?: unknown; key_until?: unknown } : null;
-    await (over ? endKeyring(over.ended, over.key_until) : clearKeyring());
+    if (over) {
+      // Nothing is left to sign out of, and a sign-out would make the server forget why it ended.
+      await endKeyring(over.ended, over.key_until);
+      return go('/');
+    }
+    await clearKeyring();
   }
   const r = await secureFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
   if (!r?.ok) throw new Error('Sign out failed. Try again.');

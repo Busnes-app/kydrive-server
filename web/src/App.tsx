@@ -114,8 +114,9 @@ export const App: React.FC = () => {
         // A session that ended elsewhere (back-channel logout) takes the cached key with it, and what
         // this browser noted of unfinished uploads. Of one that ran out, or ended with a KyIdentity restore, the key stays a week (endKeyring).
         dropUploads();
-        const open = await loadSettings(true);
-        if (typeof open?.keyring_issuer === 'string') { await endKeyring(a.ended, a.key_until); await purgeEarlierKey(); }
+        // Without the settings nobody knows whether this server has a keyring, so the keys go by the same rule.
+        const open = await loadSettings(true).catch(() => null);
+        if (!open || typeof open.keyring_issuer === 'string') { await endKeyring(a.ended, a.key_until); await purgeEarlierKey(); }
       }
     } catch (err) {
       console.error('Initialization error:', err);

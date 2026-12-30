@@ -1242,10 +1242,33 @@ describe('the key of a sign-in that ran out', () => {
 
   it('stays when the page offers to sign in again after the sign-in ran out', async () => {
     mem.kek = await hostedKek(); keyring.setKeyringScope(SCOPE);
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => Response.json(String(input) === '/api/auth/me' ? { ...signedOut, ended: 'expired', key_until: in7() } : {}));
-    await signInAfresh(() => {});
+    const asked: string[] = [], go = vi.fn();
+    let ended = 'expired';
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => { asked.push(String(input)); return Response.json(String(input) === '/api/auth/me' ? { ...signedOut, ended, key_until: in7() } : {}); });
+    await signInAfresh(go);
     expect(mem.kek).toBeUndefined();
     expect(mem.old).toBeTruthy();
+    // A sign-out now would delete the server's note, and the next page load the key.
+    expect(asked).toEqual(['/api/auth/me']);
+    expect(go).toHaveBeenCalledWith('/');
+    ended = 'sign_in_again';
+    await signInAfresh(go);
+    expect(mem.old).toBeUndefined();
+  });
+
+  it.each<[string, () => Promise<Response>]>([
+    ['are refused', async () => Response.json({ error: 'unavailable' }, { status: 503 })],
+    ['do not come', async () => { throw new TypeError('network'); }],
+  ])('goes by the same rule when the settings %s', async (_, settings) => {
+    const { App } = await import('../App');
+    for (const [answer, stays] of [[{}, false], [{ ended: 'expired', key_until: in7() }, true]] as const) {
+      mem.kek = await hostedKek(); mem.old = undefined;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL) => String(input) === '/api/auth/me' ? Response.json({ ...signedOut, ...answer }) : settings());
+      render(<App />);
+      await waitFor(() => expect(mem.kek).toBeUndefined());
+      expect(!!mem.old).toBe(stays);
+      cleanup();
+    }
   });
 
   it('goes when the server orders this browser wiped', async () => {
