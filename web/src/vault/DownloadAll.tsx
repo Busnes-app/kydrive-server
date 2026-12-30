@@ -8,7 +8,7 @@ import { knownVault } from './known';
 import type { VaultSession } from './client';
 import { signInAfresh } from './signin';
 import { COMPUTER, KEY, PHONE, Stopped, doneStore, intoFolder, intoZips, listText, missing, plan, save, saved, stillThere, unlisted, vaultOf } from './export';
-import type { Done, Plan, Problem, Progress, Report } from './export';
+import type { Done, DoneStore, Plan, Problem, Progress, Report, Source } from './export';
 
 type Picker = (options: { mode: 'readwrite'; id: string }) => Promise<FileSystemDirectoryHandle>;
 const picker = () => (window as unknown as { showDirectoryPicker?: Picker }).showDirectoryPicker?.bind(window);
@@ -38,8 +38,10 @@ export type FolderList = 'loading' | 'failed' | 'listed';
 // DownloadAll saves the newest version of every file in the ticked workspaces (export.ts). It is a
 // modal, since the page's one encryption session is busy with it. busy runs work after what the
 // page is doing; saveAs starts a browser download; onClose says whether the page must open its own workspace again.
-export function DownloadAll({ session, user, workspaces, folders = 'listed', busy, saveAs, onClose: closed }: {
-  session: VaultSession; user: string; workspaces: Workspace[]; folders?: FolderList; busy: <T>(work: () => Promise<T>) => Promise<T>; saveAs: (blob: Blob, name: string) => void; onClose: (moved: boolean) => void;
+// release is the record of what is saved of one released workspace (ReleasedFiles.tsx), whose reader session is
+// then: nothing of it is opened before the person has read what that means and said yes.
+export function DownloadAll({ session, release, user, workspaces, folders = 'listed', busy, saveAs, onClose: closed }: ({ session: VaultSession; release?: undefined } | { session: Source; release: DoneStore }) & {
+  user: string; workspaces: Workspace[]; folders?: FolderList; busy: <T>(work: () => Promise<T>) => Promise<T>; saveAs: (blob: Blob, name: string) => void; onClose: (moved: boolean) => void;
 }) {
   const places = workspaces.filter(w => w.role && w.vault), others = workspaces.filter(w => w.role && !w.vault);
   // lost: this browser knows an encrypted folder there that the server no longer shows.
@@ -80,7 +82,8 @@ export function DownloadAll({ session, user, workspaces, folders = 'listed', bus
     return () => window.removeEventListener('beforeunload', warn);
   }, [running]);
 
-  const store = doneStore(session, pick ? 'folder' : 'zip');
+  const [read, setRead] = useState(false);
+  const store = release ?? doneStore(session, pick ? 'folder' : 'zip');
   const look = async (yes = accepted) => {
     stop.current.now = false; setEnding(false); setProgress({ files: 0, bytes: 0, name: '', waiting: false }); moved.current = true; setStep('looking'); setMessage(''); setAgain(false);
     try {
@@ -131,7 +134,7 @@ export function DownloadAll({ session, user, workspaces, folders = 'listed', bus
     // The zip files saved before hold the folders of their workspaces; one chosen since brings its own.
     const had = new Set(Object.keys(before).map(vaultOf));
     const r = await busy(() => save(session, root ? found : { ...found, folders: found.folders.filter(d => !had.has(found.roots[d[0]])) }, root ? intoFolder(root) : intoZips(limits.zip, give),
-      { done: { ...before }, keep: done => store.put({ ...rest, ...done }), stopped: () => stop.current.now, on: setProgress }));
+      { each: !!release, done: { ...before }, keep: done => store.put({ ...rest, ...done }), stopped: () => stop.current.now, on: setProgress }));
     // A complete set of zip files: the next download of these workspaces starts afresh.
     if (!root && !r.stopped && !missing(r) && !r.closed.length) await store.put(rest);
     if (root) await list(root, r).catch(() => {});
@@ -144,7 +147,20 @@ export function DownloadAll({ session, user, workspaces, folders = 'listed', bus
     await out.write(listBlob(r)); await out.close();
   };
 
-  const title = 'Download all my files';
+  const title = release ? 'Save the files of this workspace' : 'Download all my files';
+  if (step === 'choose' && release) return <Dialog title={title} description="This opens the workspace as it was at the backup, to read only. Changes made after the backup are not in it." onClose={onClose}
+    onSubmit={() => void look()} footer={<><button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>{signIn}<button disabled={!read}>Open the older copy</button></>}>
+    <ul style={{ margin: 0, paddingLeft: '1.2em' }}>
+      <li><strong>The files are saved without encryption.</strong> Anyone who can use this computer or phone can read them. Upload them to a new workspace, then delete them here.</li>
+      <li>Only the newest version of each file comes along. Older versions and the trash don’t.</li>
+      <li>Old links to these files won’t work.</li>
+      <li>The next step shows how much space the files need, and what can’t be saved.</li>
+      <li>This workspace is not deleted. It stays stored and closed until your organization is deleted or {names.drive} offers to delete it.</li>
+    </ul>
+    <label className="check"><input type="checkbox" checked={read} onChange={e => setRead(e.target.checked)} /><span>I have read this and want to open the older copy</span></label>
+    {!pick && <p>This browser saves zip files of about {bytes(limits.zip)}, one after the other, and single files up to {bytes(limits.file)}. For a large workspace, use Chrome or Edge on a computer: they save straight into a folder.</p>}
+    {message && <Alert>{message}</Alert>}
+  </Dialog>;
   if (step === 'choose') return <Dialog title={title} description="The newest version of every file, with its real name and folders. Files in the trash and older versions are not included." onClose={onClose}
     onSubmit={() => void look()} footer={<><button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>{signIn}<button disabled={!ticked.size || folders === 'loading'}>Continue</button></>}>
     {places.map(w => <label key={w.id} className="check"><input type="checkbox" checked={ticked.has(w.id)} onChange={e => { const next = new Set(left); if (e.target.checked) next.delete(w.id); else next.add(w.id); setLeft(next); }} /><span>{w.name}</span></label>)}
@@ -161,6 +177,7 @@ export function DownloadAll({ session, user, workspaces, folders = 'listed', bus
     <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
     <button disabled={!found.files.length && !found.folders.length}>{pick ? 'Choose a folder and download' : 'Start download'}</button></>}>
     <p><strong>{count(found.files.length, 'file')}, {bytes(found.size)}</strong></p>
+    {release && found.files.length > 0 && <p>You need at least {bytes(found.size)} of free space on this computer or phone. The files will lie there without encryption.</p>}
     <List title="Can't be saved" rows={lines(found.problems)} />
     {!pick && found.problems.length > 0 && <p>Chrome or Edge on a computer can save larger files.</p>}
     <List title="Workspaces that did not open" rows={lines(found.closed.filter(c => !c.ask))} />
@@ -170,7 +187,7 @@ export function DownloadAll({ session, user, workspaces, folders = 'listed', bus
     <List title="Get another name" rows={found.renamed.map(r => `${r.from} → ${r.to}`)} />
     {pick ? <p>{earlier > 0 ? `This browser saved ${count(earlier, 'of these file')} before. Choose the same folder to go on: files that are still there are not saved again.` : 'Files that are already in the folder you choose are not changed.'}</p>
       : earlier > 0 && <label className="check"><input type="checkbox" checked={resume} onChange={e => setResume(e.target.checked)} /><span>Go on where the last download stopped: {count(earlier, 'file')} are in the zip files you saved.</span></label>}
-    <p>Keep this page open until it finishes. You can stop and go on later.</p>
+    <p>{release ? 'Keep this page open until it finishes. While it is open you can stop and go on. After you close or reload it, a download starts from the beginning: choose a new, empty folder then.' : 'Keep this page open until it finishes. You can stop and go on later.'}</p>
     {message && <Alert>{message}</Alert>}
   </Dialog>;
   if (step === 'saving' && found) return <Dialog title={title} onClose={part ? () => {} : halt} closeButton={false} footer={part
@@ -195,5 +212,6 @@ export function DownloadAll({ session, user, workspaces, folders = 'listed', bus
     <List title="Workspaces that did not open" rows={lines(report.closed)} />
     <List title="Saved under another name" rows={report.renamed.map(r => `${r.from} → ${r.to}`)} />
     {pick && <p>The list is in the folder too.</p>}
+    {release && <p>Before you tell anyone that the new workspace is complete, compare it with this list. The old workspace stays stored and closed.</p>}
   </Dialog>;
 }

@@ -111,6 +111,12 @@ export class FakeVault {
   given = new Map<string, number[]>();
   // feedFenced: vaults whose feed the restore reset fenced; confirms are the checkpoints posted.
   feedFenced = new Set<string>();
+  // releases: the workspaces that staff released, and to whom (rollback spec §5.4); cut ends the answer
+  // for that file halfway, as the server does when a release ends.
+  releases = new Map<string, { until_ms: number; user: string }>();
+  cut = '';
+  // released: the older state the adapter holds apart from the open vault.
+  private released: { vault: string; tree: Map<string, Node> } | null = null;
   // hosted: a restored vault is closed for reading too; only a manager gets its feed.
   hosted = false;
   confirms: unknown[] = [];
@@ -119,7 +125,7 @@ export class FakeVault {
   replayStaged = false;
   // receiptPage is how many receipts a page of GET .../feed/receipts holds (the server's is 32).
   receiptPage = 32;
-  private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string }>();
+  private handles = new Map<number, { file: string; number: number; size: number; held?: number; key?: string; want?: number }>();
   // Public links: the fake keeps each link's name by key (the real one seals it inside).
   linkNames = new Map<string, string>();
   linkFailEnd = false;
@@ -215,6 +221,7 @@ export class FakeVault {
         h.held = all.length ? all[all.length - 1] : h.held;
         return xor(all.slice(0, Math.max(0, all.length - 1)));
       }
+      h.size += data.length;
       return xor(data);
     },
     // As the adapter: it seals the feed its last check left, and opens one of this vault, browser
@@ -329,6 +336,7 @@ export class FakeVault {
       const code = this.usageCode ?? (this.recordedVaults >= LIMITS.max_vaults ? 'too_many_vaults' : 'ok');
       return { code, vaults: this.recordedVaults, evidence: 0, limits: LIMITS };
     }
+    if (action === 'releasedOpen') return this.releasedRun(v, input.Held as Rec[], t);
     const seenLog = JSON.stringify('seen-0');
     if (this.record) { await t.seenHeads('{"pin":null,"floor":0}'); await t.seenCheckpoint(seenLog); }
     if (this.recordCode) return { code: this.recordCode };
@@ -352,6 +360,36 @@ export class FakeVault {
     const entries = answer.entries, r = await this.compare(action, input, t, v, seenLog, entries);
     if (action === 'rollbackOpen' && (r.shown || r.code === 'behind')) this.kept = { vault: v, sequence: this.active?.sequence, entries, confirmed: !!r.shown };
     return r;
+  }
+
+  // releasedRun stands in for vaulttest.Reference.Released, in its order: the record and its witness, the
+  // members, the feed, and the feed's witness for every epoch it holds. What the witness or this browser
+  // knows may be later than what is served, never something else.
+  private async releasedRun(v: string, held: Rec[], t: Transport): Promise<unknown> {
+    this.released = null;
+    const sealed = await (t.knownFeed as unknown as () => Promise<Uint8Array | null>)();
+    await t.seenHeads('{"pin":null,"floor":0}'); await t.seenCheckpoint(JSON.stringify('seen-0'));
+    const m = JSON.parse(await t.membership('')) as { records: Rec[]; checkpoint: { head: Head } };
+    const same = (a: unknown[], b: unknown[]) => a.slice(0, b.length).every((x, i) => JSON.stringify(x) === JSON.stringify(b[i]));
+    if (!same(m.records, held) || m.checkpoint.head.sequence < m.records.length) throw new Error('The list of members is not an earlier one');
+    const entries: FeedEntry[] = [];
+    for (let part = (JSON.parse(await t.feed('null')) as { entries: FeedEntry[] }).entries; part.length; part = (JSON.parse(await t.moreFeed('null')) as { entries: FeedEntry[] }).entries) entries.push(...part);
+    const known = sealed && (JSON.parse(dec.decode(xor(sealed))) as { entries: FeedEntry[] }).entries;
+    if (known && !same(entries, known)) throw new Error('The files are not an earlier state of this workspace');
+    // The tree is worked out by treeVerify, and the open vault's is put back.
+    const open = [this.tree, this.said, this.cursor, this.confirmed, this.epoch, this.epochStart, this.epochs] as const;
+    [this.tree, this.said] = [new Map(), new Set()];
+    let tree: Map<string, Node>, at: number, epoch: number;
+    try {
+      this.call('treeReset', {}); this.call('treeVerify', { Entries: entries });
+      [tree, at, epoch] = [this.tree, this.cursor - this.epochStart + 1, this.epoch];
+    } finally { [this.tree, this.said, this.cursor, this.confirmed, this.epoch, this.epochStart, this.epochs] = open; }
+    for (let e = 0; e <= epoch; e++) {
+      const cp = (JSON.parse(await t.checkpoint(JSON.stringify(feedLog(v, e)))) as { checkpoint?: { head: Head } }).checkpoint;
+      if (!cp || e === epoch && cp.head.sequence < at) throw new Error('The witness does not know this state of the workspace');
+    }
+    this.released = { vault: v, tree };
+    return {};
   }
 
   // confirmed: the feed's check passed. As in the adapter it stays with the feed, whatever happens to the tree.
@@ -456,7 +494,7 @@ export class FakeVault {
 
   private call(action: string, input: Record<string, unknown>): unknown {
     switch (action) {
-      case 'lock': this.locked = true; this.active = undefined; this.kept = null; this.handles.clear(); return null;
+      case 'lock': this.locked = true; this.released = null; this.active = undefined; this.kept = null; this.handles.clear(); return null;
       case 'sign': if (this.locked) throw new Error('Link this browser first'); return { Authorization: 'Bearer kyd_token', 'KyDrive-Date': '1', 'KyDrive-Nonce': 'n', 'KyDrive-Content-SHA256': 'd', 'KyDrive-Signature': 'sig' };
       case 'seenSign': return {};
       case 'seenOp': return { signature: 'op', record_key: 'rk' };
@@ -496,7 +534,7 @@ export class FakeVault {
         if (this.restoreAs) this.foreign.set(sealed, this.restoreAs);
         return sealed;
       }
-      case 'closeVault': this.active = undefined; if (!input?.Keep || this.kept?.vault !== input.Keep) this.kept = null; return null;
+      case 'closeVault': this.released = null; this.active = undefined; if (!input?.Keep || this.kept?.vault !== input.Keep) this.kept = null; return null;
       case 'treeKept': return this.from(this.keptOf(this.active?.vault));
       case 'seenLimits': return LIMITS;
       case 'vaultKind': return this.active ? this.kinds.get(this.active.vault) ?? 'workspace' : '';
@@ -575,6 +613,13 @@ export class FakeVault {
       case 'treeHoldsOp': if (!this.confirmed) throw new Error('unconfirmed tree'); return this.said.has(JSON.stringify(input));
       case 'treeName': { if (!this.confirmed) throw new Error('unconfirmed tree'); const sealed = this.named.get(String(input.Item)); return sealed ? open(sealed) : ''; }
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
+      case 'releasedClose': this.released = null; return null;
+      case 'releasedList': return this.opens().filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
+      case 'releasedOpenBegin': {
+        const n = this.opens().find(x => x.id === input.File), manifest = input.Manifest as { number: number; size: number };
+        if (!n || n.latest !== input.Number || manifest.number !== n.latest) throw new Error('Not the verified version');
+        const h = this.nextHandle++; this.handles.set(h, { file: n.id, number: n.latest, size: 0, want: manifest.size }); return h;
+      }
       case 'treeVersions': { if (!this.confirmed) throw new Error('unconfirmed tree'); const f = String(input.File), n = this.tree.get(f)?.latest ?? 0; return Array.from({ length: n }, (_, i) => ({ number: n - i, size: 1536 })).filter(v => !this.purgedVersions.has(`${f}:${v.number}`)); }
       case 'treeChange': if (!this.confirmed) throw new Error('unconfirmed tree'); return { vault: this.active!.vault, file: input.Item, action: input.Action, revision: input.Revision, kind: input.Kind, parent: input.Parent, name: input.Name === undefined ? undefined : seal(String(input.Name)), tag: 'tag', nonce: crypto.randomUUID(), after: place(this.cursor) };
       case 'sealBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
@@ -584,7 +629,11 @@ export class FakeVault {
         return { manifest: { vault: this.active!.vault, generation: this.generation(), file: h.file, number: h.number, size: h.size, digest: String(input.Handle).padStart(64, 'c') }, tail: h.held === undefined ? '' : toBase64(xor(Uint8Array.of(h.held))) };
       }
       case 'openBegin': { const h = this.nextHandle++; this.handles.set(h, { file: String(input.File), number: Number(input.Number), size: 0 }); return h; }
-      case 'openEnd': this.handles.delete(Number(input.Handle)); return '';
+      case 'openEnd': {
+        const h = this.handles.get(Number(input.Handle)); this.handles.delete(Number(input.Handle));
+        if (h?.want !== undefined && h.want !== h.size) throw new Error('The file is incomplete');
+        return '';
+      }
       case 'linkSealBegin': { const h = this.nextHandle++, key = LINK_KEY + h; this.linkNames.set(key, String(input.Name)); this.handles.set(h, { file: '', number: 0, size: 0, key }); return { handle: h, key }; }
       case 'linkSealEnd': this.handles.delete(Number(input.Handle)); return { tail: '' };
       case 'linkOpenBegin': { const h = this.nextHandle++; this.handles.set(h, { file: '', number: 0, size: 0, key: String(input.Key) }); return h; }
@@ -598,6 +647,8 @@ export class FakeVault {
       default: throw new Error('unexpected action ' + action);
     }
   }
+
+  private opens(): Node[] { if (!this.released) throw new Error('Open the released workspace first'); return [...this.released.tree.values()]; }
 
   // commit appends a write to the vault's feed. loseReply: the server commits the next write,
   // then the reply is lost (a crash after commit).
@@ -732,6 +783,16 @@ export class FakeVault {
       const [, vault, rest] = m;
       const recs = this.records.get(vault) ?? [];
       if (rest === 'records' && method === 'POST' && this.restored.has(vault)) return json({ error: 'Vault restored from a backup; replay its log' }, 409);
+      if (/^release(\/|$)/.test(rest)) {
+        const release = this.releases.get(vault), yours = release?.user === this.user, v = this.versions.get(rest.split('/')[2]);
+        if (method !== 'GET' || !release || rest !== 'release' && !yours) return json({ error: 'Not found', code: 'release_ended' }, 404);
+        if (rest === 'release') return json({ ...release, yours });
+        const sent = v!.bytes as Uint8Array<ArrayBuffer>, headers = { 'KyDrive-Vault-Revision': toBase64(enc.encode(JSON.stringify(v!.manifest))) };
+        if (rest.split('/')[2] !== this.cut) return new Response(sent, { headers });
+        this.releases.delete(vault);
+        let half = false;
+        return new Response(new ReadableStream({ pull: c => { if (half) c.error(new TypeError('network')); else { half = true; c.enqueue(sent.slice(0, sent.length >> 1)); } } }), { headers });
+      }
       if (this.folders.has(vault)) {
         const members = recs.at(-1)!.state.members;
         if (!members.some(m => m.user === this.user) || this.folders.get(vault)!.left.includes(this.user) || this.folders.get(vault)!.deleted) return json({ error: 'Not found' }, 404);
