@@ -452,7 +452,8 @@ no linked computer or phone, no link, and nobody can write to the folder.
 | 409 `administrator_refused` | KyIdentity doesn't name them as an active administrator of this organisation |
 | 409 `person_refused` | the manager may not open KyDrive now |
 | 503 `directory_unavailable` | KyIdentity gave no complete answer. Nothing was released; try again |
-| other 409 | the workspace isn't closed, the person isn't a manager of it, or a release is open already |
+| 403 without `step_up_required` | KyDrive's data doesn't list the person as a manager of this workspace |
+| other 409 | the workspace isn't closed, or a release is open already |
 
 **The old workspace stays stored**, closed, and nobody can delete it on its own yet. It goes when the
 organisation is deleted. Leave the raised limit as it is until then.
