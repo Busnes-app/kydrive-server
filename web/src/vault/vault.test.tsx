@@ -3353,6 +3353,43 @@ describe('EncryptedDrive', () => {
     expect(await screen.findByText('b.txt')).toBeTruthy();
   });
 
+  // interrupted loses the connection while an upload is completed, before or after the server has it. The
+  // upload waits then, with no verified tree: the check after the completion got no answer either.
+  async function interrupted(arrives: boolean) {
+    const { vault } = await opened();
+    let lost = false, tried = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/complete') && !tried++) { if (arrives) await fake.fetch(input, init); lost = true; }
+      if (lost) throw new TypeError('No connection');
+      return fake.fetch(input, init);
+    });
+    fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: [new File(['new'], 'new.txt')] } });
+    expect(await screen.findByText(CHECKING)).toBeTruthy();
+    return { vault, back: () => { lost = false; } };
+  }
+  const sizeOf = (name: string) => screen.getByRole('row', { name: new RegExp(name) }).querySelector('td.num')!.textContent;
+  const older = () => screen.queryByText(/older than this device/);
+
+  it.each([['before the server had it', false], ['after the server had it', true]])('an upload interrupted %s never says that the files are older, and keeps their sizes', async (_, arrives) => {
+    const { back } = await interrupted(arrives);
+    fireEvent.click(screen.getByRole('button', { name: 'Plans' }));
+    expect(await screen.findByText(/can't be listed right now/)).toBeTruthy();
+    expect([older(), sizeOf('a.txt')]).toEqual([null, '1.5 KiB']);
+    back();
+    await waitFor(() => expect(sizeOf('new.txt')).toBe('1.5 KiB'), { timeout: 4_000 });
+    expect([older(), sizeOf('a.txt')]).toEqual([null, '1.5 KiB']);
+  });
+
+  it('an interrupted upload still says so when the server really shows older files', async () => {
+    const { vault, back } = await interrupted(false);
+    expect(older()).toBeNull();
+    fake.feed.get(vault)!.pop();
+    back();
+    expect(await screen.findByRole('heading', { name: 'These files are older than before' }, { timeout: 4_000 })).toBeTruthy();
+    expect(older()).toBeTruthy();
+    nothingShown();
+  });
+
   it('a refresh the account\'s record gives no answer to keeps the checked list, with why', async () => {
     const { refresh } = await opened();
     fake.outcomes.push({ code: 'unrecorded' });
