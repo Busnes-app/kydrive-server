@@ -97,6 +97,7 @@ func TestHostedGroupsGrantNothing(t *testing.T) {
 var groupMembersElsewhere = map[string]string{
 	"drive.ForgetGroups":                  "deletes them after a restore",
 	"drive.Store.reconcileSuiteFeedGroup": "keeps them as KyIdentity says",
+	"drive.Store.reconcileSuiteGroup":     "leaves the paused in it",
 	"drive.setSuiteMembers":               "keeps them as KyIdentity says",
 	"store.groupStore.ReplaceGroup":       "SCIM, which a hosted server refuses",
 	"store.groupStore.AddGroupMember":     "SCIM",

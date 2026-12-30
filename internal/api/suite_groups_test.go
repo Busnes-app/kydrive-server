@@ -85,3 +85,75 @@ func TestSuiteGroupsWorkerChangesNothingOnFailure(t *testing.T) {
 		t.Fatal("RunSuiteGroups did not stop")
 	}
 }
+
+// The app is turned off and on again around the group pass: a linked computer's person keeps the
+// workspace, unless they were taken out of the group meanwhile.
+func TestSuiteGroupsKeepThePaused(t *testing.T) {
+	t.Parallel()
+	srv, st, cfg := setupTestServer(t)
+	ctx := context.Background()
+	for _, id := range []string{"alice", "bob"} {
+		if err := st.Users().CreateUser(ctx, &store.User{ID: id, Username: id, Email: id + "@local.test", Role: "user", Status: "active", SSOProvider: "kysignon", SSOSubject: "sub-" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revision := int64(0)
+	set := func(active bool) {
+		t.Helper()
+		revision++
+		for _, id := range []string{"alice", "bob"} {
+			if _, err := st.Users().ApplyDirectoryUser(ctx, &store.DirectoryUser{ID: id, Provider: "kysignon", Subject: "sub-" + id, Username: id, Email: id + "@local.test", Active: active, Paused: !active, Revision: revision}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var members string
+	var during func()
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := `{"groups":[{"id":"g1","name":"Sales","slug":"sales","state":"active","members":[` + members + `]}]}`
+		if during != nil {
+			during()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(idp.Close)
+	cfg.SSO.Enabled, cfg.SSO.KySignOnIssuer, cfg.SSO.KySignOnClientID, cfg.SSO.KySignOnSecret = true, idp.URL, "kydrive", "suite-secret"
+	pass := func(listed string) {
+		members = listed
+		api.SyncSuiteGroupsForTest(srv, ctx)
+	}
+	shared := func(id string, want int) {
+		t.Helper()
+		list, err := st.Drive().Workspaces(ctx, id, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, w := range list {
+			if w.Kind == "shared" {
+				n++
+			}
+		}
+		if n != want {
+			t.Fatalf("%s sees %d group workspaces, want %d", id, n, want)
+		}
+	}
+	pass(`"sub-alice","sub-bob"`)
+	shared("alice", 1)
+	set(false)
+	pass("")
+	// On again before the next pass, and once more while a pass waits for its answer.
+	set(true)
+	shared("alice", 1)
+	shared("bob", 1)
+	set(false)
+	during = func() { set(true) }
+	pass("")
+	during = nil
+	shared("alice", 1)
+	shared("bob", 1)
+	pass(`"sub-alice"`)
+	shared("alice", 1)
+	shared("bob", 0)
+}

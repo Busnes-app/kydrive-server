@@ -210,7 +210,7 @@ func (s *Store) reconcileSuiteFeedGroup(ctx context.Context, tx *sql.Tx, org, ky
 		return err
 	}
 	if pending {
-		if err := s.reconcileSuiteGroup(ctx, tx, org, g, &SuiteReport{}); err != nil {
+		if err := s.reconcileSuiteGroup(ctx, tx, org, g, &SuiteReport{}, nil); err != nil {
 			return err
 		}
 	} else if owner == org && deleted == "" {

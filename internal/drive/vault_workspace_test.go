@@ -326,6 +326,33 @@ func TestWorkspaceMembersKeepsThePaused(t *testing.T) {
 	}
 }
 
+// TestRecordsNeedTheWorkspace: the vault still lists someone who left the workspace's group until a
+// manager's browser takes them out, and a key made meanwhile (they were paused, say) is wrapped for
+// them. They get none of its records.
+func TestRecordsNeedTheWorkspace(t *testing.T) {
+	t.Parallel()
+	f := newBoundFixture(t)
+	id := f.bound(t, f.ws, [2]string{"wed", vault.Editor}, [2]string{"wmgr", vault.Manager})
+	reads := func(user string, want error) {
+		t.Helper()
+		if h, err := f.d.VaultRecords(f.ctx, user, id, 0); !errors.Is(err, want) || want != nil && len(h.Records) != 0 {
+			t.Fatalf("%s: %d records, %v, want %v", user, len(h.Records), err, want)
+		}
+	}
+	reads("wed", nil)
+	for _, q := range []string{`UPDATE users SET status='paused' WHERE id='wed'`, `DELETE FROM group_members WHERE user_id='wed'`, `UPDATE users SET status='active' WHERE id='wed'`} {
+		if _, err := f.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads("wed", vault.ErrDenied)
+	reads("wmgr", nil)
+	if _, err := f.db.Exec(`INSERT INTO group_members(group_id,user_id) VALUES('g-ed','wed')`); err != nil {
+		t.Fatal(err)
+	}
+	reads("wed", nil)
+}
+
 // TestWorkspaceMembersNamesTheErased: a member without an account is gone, and one whose
 // erasure is recorded, not a disabled one.
 func TestWorkspaceMembersNamesTheErased(t *testing.T) {

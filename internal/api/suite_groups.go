@@ -82,6 +82,15 @@ func (s *Server) syncMultiSuiteGroups(ctx context.Context, client *suitedir.Clie
 
 // syncOrgGroups reconciles the groups list returns into org.
 func (s *Server) syncOrgGroups(ctx context.Context, org string, list func() ([]suitedir.Group, error)) {
+	d := s.store.Drive()
+	// Before the list: a pause lifted while it is on its way must not read as a removal.
+	keep, err := d.PausedAccounts(ctx, org)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("suite groups: org %s: %s", org, qmark.LogText(err))
+		}
+		return
+	}
 	groups, err := list()
 	if err != nil {
 		// suitedir errors carry neither the secret nor any member subject.
@@ -90,7 +99,7 @@ func (s *Server) syncOrgGroups(ctx context.Context, org string, list func() ([]s
 		}
 		return
 	}
-	r, err := s.store.Drive().ReconcileSuiteGroups(ctx, org, groups)
+	r, err := d.ReconcileSuiteGroups(ctx, org, groups, keep...)
 	if err != nil && ctx.Err() == nil {
 		log.Printf("suite groups: org %s: %s", org, qmark.LogText(err)) // group and resource IDs only
 	}
