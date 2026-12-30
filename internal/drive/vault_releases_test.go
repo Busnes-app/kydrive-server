@@ -14,16 +14,17 @@ func TestVaultReleasesAreRemoved(t *testing.T) {
 	o, _, _, _, _ := eraseFixture(t)
 	team := uuid.NewString()
 	o.exec(t, `INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES(?,'Team',1048576,'org-a')`, team)
-	now, day := time.Now().UnixMilli(), (24 * time.Hour).Milliseconds()
+	now, day, hour := time.Now().UnixMilli(), (24 * time.Hour).Milliseconds(), time.Hour.Milliseconds()
 	ids := map[string]string{}
 	for _, r := range []struct {
 		name, user   string
 		until, ended int64
 	}{
 		{"open", "a2", now + day, 0},
-		{"just ended", "a2", now - 88*day, now - 89*day},
-		{"ended long ago", "a2", now - 90*day, now - 91*day},
-		{"ran out long ago", "a2", now - 91*day, 0},
+		{"ended just under 90 days ago", "a2", now - 89*day, now - 90*day + hour},
+		{"ended just over 90 days ago", "a2", now - 89*day, now - 90*day - hour},
+		{"ran out just under 90 days ago", "a2", now - 90*day + hour, 0},
+		{"ran out just over 90 days ago", "a2", now - 90*day - hour, 0},
 		{"the erased person's", "a1", now + day, 0},
 	} {
 		ids[r.name] = uuid.NewString()
@@ -42,8 +43,8 @@ func TestVaultReleasesAreRemoved(t *testing.T) {
 		}
 	}
 	noErr(t, "sweep", o.d.SweepVaultReleases(o.ctx))
-	expect("swept", "open", "just ended", "the erased person's")
+	expect("swept", "open", "ended just under 90 days ago", "ran out just under 90 days ago", "the erased person's")
 	_, err := o.d.EraseMembers(o.ctx)
 	noErr(t, "erase", err)
-	expect("erased", "open", "just ended")
+	expect("erased", "open", "ended just under 90 days ago", "ran out just under 90 days ago")
 }
