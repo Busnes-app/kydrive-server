@@ -125,3 +125,71 @@ func TestLogoutTokenIsSpentWithItsRevocation(t *testing.T) {
 		t.Fatalf("an expired jti stayed spent: %v", err)
 	}
 }
+
+// PostgreSQL can end a read outside a transaction with a serialization failure too. A logout runs its own
+// again: its fence is stored by then, and an error would leave the rest to KyIdentity's next delivery.
+func TestALogoutReadsAgainAfterAConflict(t *testing.T) {
+	if !testdb.Postgres() {
+		t.Skip("SQLite has no serialization failures")
+	}
+	t.Parallel()
+	ctx := context.Background()
+	for table, tc := range map[string]struct {
+		read func(store.Store) (any, error)
+		want any
+	}{
+		"users": {func(st store.Store) (any, error) {
+			return st.Sessions().EndSSOSession(ctx, "shared-sid", drive.DefaultOrg, time.Now().Add(time.Minute), store.LogoutToken{})
+		}, 1},
+		"sso_logout_tokens": {func(st store.Store) (any, error) {
+			return st.Sessions().LogoutNoted(ctx, "in-a", "shared-sid")
+		}, true},
+	} {
+		t.Run(table, func(t *testing.T) {
+			cfg := testdb.Config(t)
+			st, err := store.Open(ctx, cfg, testdb.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { st.Close() })
+			db := testdb.Open(t, cfg)
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := db.Exec(q, args...); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+			exec(`INSERT INTO drive_orgs(id,status) VALUES('org-b','active')`)
+			for _, u := range []struct{ id, org string }{{"in-a", drive.DefaultOrg}, {"in-b", "org-b"}} {
+				exec(`INSERT INTO users(id,username,sso_provider,sso_subject,created_at,updated_at,org_id) VALUES(?,?,'kysignon',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, u.id, u.id, u.id, u.org)
+				if err := st.Sessions().CreateSession(ctx, &store.Session{TokenHash: u.id, UserID: u.id, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), SSOSID: "shared-sid"}, "", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.Sessions().NoteLogout(ctx, "in-a", "shared-sid", time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			// The next statement that reads the table fails, and only that one: a sequence keeps its count
+			// through the rollback.
+			exec(`CREATE SEQUENCE calls`)
+			exec(`CREATE FUNCTION interrupt() RETURNS boolean LANGUAGE plpgsql AS $$BEGIN IF nextval('calls')=1 THEN RAISE EXCEPTION 'x' USING ERRCODE='40001'; END IF; RETURN true; END$$`)
+			exec(`ALTER TABLE ` + table + ` RENAME TO behind`)
+			exec(`CREATE VIEW ` + table + ` AS SELECT * FROM behind WHERE (SELECT interrupt())`)
+			if got, err := tc.read(st); err != nil || got != tc.want {
+				t.Errorf("got %v (%v), want %v", got, err, tc.want)
+			}
+			var calls int
+			if err := db.QueryRow(`SELECT last_value FROM calls`).Scan(&calls); err != nil || calls < 2 {
+				t.Errorf("%d reads (%v), want the interrupted one and another", calls, err)
+			}
+			if table == "users" {
+				if _, err := st.Sessions().GetSession(ctx, "in-a"); !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("the session the logout names: %v", err)
+				}
+				if _, err := st.Sessions().GetSession(ctx, "in-b"); err != nil {
+					t.Errorf("another org's session: %v", err)
+				}
+			}
+		})
+	}
+}

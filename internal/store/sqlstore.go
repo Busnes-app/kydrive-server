@@ -948,8 +948,12 @@ func (s *sessionStore) NoteLogout(ctx context.Context, subject, notice string, u
 	})
 }
 
-func (s *sessionStore) LogoutNoted(ctx context.Context, subject, notice string) (bool, error) {
-	return s.store.noted(ctx, s.store.db, stopNote(subject, notice))
+func (s *sessionStore) LogoutNoted(ctx context.Context, subject, notice string) (found bool, err error) {
+	err = qmark.Retry(ctx, func() error {
+		found, err = s.store.noted(ctx, s.store.db, stopNote(subject, notice))
+		return err
+	})
+	return found, err
 }
 
 // stopNote is the sso_logout_tokens entry of a stopped org's logout that was carried out.
@@ -1463,7 +1467,9 @@ func (s *sessionStore) EndSSOSession(ctx context.Context, sid, org string, fence
 		}, `sso_sid = ?`, sid)
 	}
 	var other int
-	if err := s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.sso_sid = ? AND u.org_id <> ?`), sid, org).Scan(&other); err != nil {
+	if err := qmark.Retry(ctx, func() error {
+		return s.store.db.QueryRowContext(ctx, s.store.rebind(`SELECT COUNT(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.sso_sid = ? AND u.org_id <> ?`), sid, org).Scan(&other)
+	}); err != nil {
 		return 0, err
 	}
 	return other, s.deleteSessions(ctx, token, func(tx *sql.Tx) error {
