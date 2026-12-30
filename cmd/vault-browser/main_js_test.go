@@ -169,6 +169,11 @@ func TestBrowserVaultActions(t *testing.T) {
 		if e := call(t, "treeCheckFeed", vaultclient.FeedCheck{Pin: feedPin, FirstOpen: feedPin == nil, Checkpoints: []vault.Checkpoint{sign(ahead)}, NextUnknown: true}, nil); e == "" {
 			t.Fatal("a feed behind the witness was confirmed")
 		}
+		seen := feed.Head
+		seen.Sequence++
+		if e := call(t, "treeCheckFeed", vaultclient.FeedCheck{Pin: &seen, Checkpoints: []vault.Checkpoint{sign(feed.Head)}, NextUnknown: true}, nil); e != vaultclient.ErrFeedRolledBack.Error() {
+			t.Fatalf("a feed older than this device saw: %q", e)
+		}
 		var confirmed vault.Head
 		must(t, "treeCheckFeed", vaultclient.FeedCheck{Pin: feedPin, FirstOpen: feedPin == nil, Checkpoints: []vault.Checkpoint{sign(feed.Head)}, NextUnknown: true}, &confirmed)
 		feedPin = &confirmed
@@ -241,8 +246,9 @@ func TestBrowserVaultActions(t *testing.T) {
 	}
 
 	var items []treeEntry
-	if e := call(t, "treeList", map[string]string{"Parent": ""}, &items); e == "" {
-		t.Fatal("listed an unconfirmed tree")
+	// Nothing found the files older: the check is only not done.
+	if e := call(t, "treeList", map[string]string{"Parent": ""}, &items); e != errUnchecked.Error() {
+		t.Fatalf("listed an unconfirmed tree: %q", e)
 	}
 	if e := call(t, "treeHolds", sealed.Manifest, nil); e == "" {
 		t.Fatal("told a version of an unconfirmed tree")

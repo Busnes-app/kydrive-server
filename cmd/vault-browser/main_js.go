@@ -82,6 +82,10 @@ type treeVersion struct {
 	Size   int64 `json:"size"` // plaintext bytes
 }
 
+// errUnchecked: no check has passed since the tree was read, as when the connection was lost during
+// one. That says nothing about the files, so it is not ErrFeedRolledBack, which only a check finds.
+var errUnchecked = errors.New("This workspace is being checked, or its last check did not finish, so its files can't be listed right now. Refresh to try again.")
+
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "vaultKind", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
@@ -336,7 +340,7 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		}
 		// Nothing is shown from, or signed on, a tree whose feed CheckFeed has not accepted.
 		if (action == "treeList" || action == "treeVersions" || action == "treeHolds" || action == "treeHoldsOp" || action == "treeName" || action == "treeChange" || action == "signRevision") && !b.tree.Confirmed() {
-			return nil, vaultclient.ErrFeedRolledBack
+			return nil, errUnchecked
 		}
 		return b.treeAction(action, input)
 	case "localSeal":
