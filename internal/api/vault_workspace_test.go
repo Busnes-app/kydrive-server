@@ -313,6 +313,7 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 		ed("GET", "/workspace-members", want)
 	}
 	reads(200)
+	ed("GET", "/records", 200)
 	body := w.seal([]byte("two"))
 	rev := w.revision("usr_upzed", w.edKey, file, 2, vault.Digest(body), int64(len(body)))
 	u := w.open(w.ed, rev, 201)
@@ -370,7 +371,7 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 	w.open(w.ed, rev, 403)
 	w.post(w.ed, w.op("usr_upzed", w.edKey, vault.Deletion{Action: vault.Create, Kind: vault.FileItem}, uuid.NewString()), 403)
 
-	// No workspace access: everything but the records.
+	// No workspace access: nothing, though the vault still lists them.
 	w.group("team-editors", "usr_upzed", "")
 	reads(403)
 	w.open(w.ed, rev, 403)
@@ -382,7 +383,7 @@ func TestBoundVaultRefusesMembersWithoutAccess(t *testing.T) {
 		t.Errorf("an editor session opened without workspace access: %d", code)
 	}
 	ed("GET", "/files/"+file+"/editor", 403)
-	ed("GET", "/records", 200)
+	ed("GET", "/records", 403)
 	// The manager removes them, rotating the key.
 	w.remove()
 	ed("GET", "/records", 404)
