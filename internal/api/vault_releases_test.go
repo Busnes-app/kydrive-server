@@ -264,8 +264,9 @@ func TestReleaseOpensOnlyWithEveryCondition(t *testing.T) {
 	if err := json.Unmarshal(s.staff("POST", "", alone, 201).Body.Bytes(), &own); err != nil {
 		t.Fatal(err)
 	}
-	if n := s.m.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='vault.release_opened' AND user_id='staff' AND resource LIKE '%confirmed_by=upmgr administrators=only_the_manager'`); n != 1 {
-		t.Fatalf("%d entries that nobody else could be told", n)
+	if n := s.m.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='vault.release_opened' AND user_id='staff' AND resource LIKE ?`,
+		"%confirmed_by=upmgr administrators=only_the_manager until="+time.UnixMilli(own.Until).UTC().Format(time.RFC3339)); n != 1 {
+		t.Fatalf("%d entries that nobody else could be told, with the end", n)
 	}
 	s.staff("POST", "/"+own.ID+"/revoke", `{}`, 204)
 	s.say("upmgr", standingGood)

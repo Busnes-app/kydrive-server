@@ -464,7 +464,7 @@ no linked computer or phone, no link, and nobody can write to the folder.
 organisation is deleted. Leave the raised limit as it is until then.
 
 **What a release can't prevent:** if the administrator confirms the wrong person, that person can read what they
-could read at the time of the backup, and keep a copy of it. The audit log keeps who opened the release, who confirmed
+could read at the time of the backup, and keep a copy of it. The audit log keeps who opened the release, until when, who confirmed
 it and for whom, as IDs, with the time and what staff recorded about the notice.
 
 **KyDrive can't prove that the notice went out.** It sends none itself. It refuses a release without the staff

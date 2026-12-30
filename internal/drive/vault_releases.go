@@ -376,7 +376,7 @@ func (s *Store) OpenVaultRelease(ctx context.Context, staff, subject string, in 
 			}
 			return err
 		}
-		return event(WithOrg(ctx, org), tx, staff, "vault.release_opened", fmt.Sprintf("release=%s vault=%s user=%s confirmed_by=%s administrators=%s", rel.ID, rel.Vault, rel.User, rel.ConfirmedBy, in.Administrators))
+		return event(WithOrg(ctx, org), tx, staff, "vault.release_opened", fmt.Sprintf("release=%s vault=%s user=%s confirmed_by=%s administrators=%s until=%s", rel.ID, rel.Vault, rel.User, rel.ConfirmedBy, in.Administrators, in.Until.UTC().Format(time.RFC3339)))
 	})
 	return rel, err
 }
