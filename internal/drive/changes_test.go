@@ -238,6 +238,7 @@ var noChange = map[string]string{
 	"AcknowledgeStrike":          "strikes are not items",
 	"PublicLinkInfo":             "read",
 	"OpenPublicLink":             "download counters only",
+	"StaffPublicLink":            "read",
 	"StaffPublicLinks":           "read",
 	"Strikes":                    "read",
 	"TakeDown":                   "public links are not items",

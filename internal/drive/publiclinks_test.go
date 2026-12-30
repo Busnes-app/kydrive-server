@@ -518,6 +518,7 @@ func TestPublicLinkStaffOnly(t *testing.T) {
 		func() error { _, err := e.d.RecordStrike(e.ctx, "stranger", "worker", "", "N1"); return err }(),
 		func() error { _, err := e.d.TakeDown(e.ctx, "stranger", "", l.ID, "N1"); return err }(),
 		func() error { _, err := e.d.StaffPublicLinks(e.ctx, "worker", "worker"); return err }(),
+		func() error { _, err := e.d.StaffPublicLink(e.ctx, "worker", l.ID); return err }(),
 		func() error { _, err := e.d.Strikes(e.ctx, "stranger", "worker"); return err }(),
 		func() error { _, err := e.d.RestoreStrike(e.ctx, "stranger", "x", "N1"); return err }(),
 	} {
@@ -562,6 +563,14 @@ func TestPublicLinkStaffOnly(t *testing.T) {
 	}
 	if n, _ := drive.QueryInt(o.ctx, o.d, `SELECT COUNT(*) FROM users WHERE id='b1' AND status='active'`); n != 1 {
 		t.Fatal("a multi-tenant strike 3 changed the KyIdentity account")
+	}
+	// Staff find a link in any org but a deleted one.
+	if got, err := o.d.StaffPublicLink(o.ctx, "staff", lb.ID); err != nil || got.Org != "org-b" || got.Owner != "b1" {
+		t.Fatalf("look-up: %+v %v", got, err)
+	}
+	o.exec(t, `UPDATE drive_orgs SET status='deleted' WHERE id='org-b'`)
+	if got, err := o.d.StaffPublicLink(o.ctx, "staff", lb.ID); !errors.Is(err, drive.ErrNotFound) {
+		t.Fatalf("a deleted org's link: %+v %v", got, err)
 	}
 }
 

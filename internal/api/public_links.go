@@ -32,6 +32,7 @@ func (s *Server) publicLinkRoutes() {
 	s.mux.HandleFunc("GET /api/public/{id}/content", s.publicContent)
 	// Staff: copyright takedown hooks; each write is audited with its notice.
 	s.mux.HandleFunc("GET /api/staff/public-links", s.orgAdmin(s.staffPublicLinks))
+	s.mux.HandleFunc("GET /api/staff/public-links/{id}", s.platformAdmin(s.staffPublicLink)) // finds the org, so names none
 	s.mux.HandleFunc("GET /api/staff/public-strikes", s.orgAdmin(s.staffStrikes))
 	s.mux.HandleFunc("POST /api/staff/public-links/takedown", s.orgAdmin(s.staffTakeDown))
 	s.mux.HandleFunc("POST /api/staff/public-strikes", s.orgAdmin(s.staffStrike))
@@ -234,6 +235,15 @@ func (s *Server) publicContent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) staffPublicLinks(w http.ResponseWriter, r *http.Request) {
 	out, err := s.store.Drive().StaffPublicLinks(r.Context(), s.driveUser(r).ID, r.URL.Query().Get("account"))
+	if err != nil {
+		s.driveError(w, err)
+		return
+	}
+	s.writeJSON(w, 200, out)
+}
+
+func (s *Server) staffPublicLink(w http.ResponseWriter, r *http.Request) {
+	out, err := s.store.Drive().StaffPublicLink(r.Context(), s.driveUser(r).ID, r.PathValue("id"))
 	if err != nil {
 		s.driveError(w, err)
 		return
