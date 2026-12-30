@@ -111,7 +111,8 @@ func (s *releaseScene) questions(sub string) int {
 
 // form is a request staff may send, with changes.
 func (s *releaseScene) form(change ...any) string {
-	in := map[string]any{"vault": s.head.Vault, "user": "usr_upmgr", "confirmed_by": "boss", "reason": "ticket 17: no browser saw the last change", "administrators_told": true}
+	in := map[string]any{"vault": s.head.Vault, "user": "usr_upmgr", "confirmed_by": "boss", "reason": "ticket 17: no browser saw the last change",
+		"until": time.Now().Add(23 * time.Hour), "administrators": "told"}
 	for i := 0; i+1 < len(change); i += 2 {
 		in[change[i].(string)] = change[i+1]
 	}
@@ -177,7 +178,9 @@ func TestReleaseOpensOnlyWithEveryCondition(t *testing.T) {
 		}
 	}
 	for name, body := range map[string]string{
-		"not told":           s.form("administrators_told", false),
+		"not told":           s.form("administrators", ""),
+		"told, by a yes":     s.form("administrators", true),
+		"an unknown word":    s.form("administrators", "none"),
 		"no reason":          s.form("reason", "  "),
 		"a long reason":      s.form("reason", strings.Repeat("a", 501)),
 		"a broken reason":    s.form("reason", "a\nb"),
@@ -189,8 +192,13 @@ func TestReleaseOpensOnlyWithEveryCondition(t *testing.T) {
 		none(name)
 	}
 	s.staff("POST", "", s.form("vault", uuid.NewString()), 404)
-	s.staff("POST", "", s.form("user", "a1"), 404)        // another organisation's
-	s.staff("POST", "", s.form("user", "usr_upzed"), 403) // a member, no manager
+	s.staff("POST", "", s.form("user", "a1"), 404)                         // another organisation's
+	s.staff("POST", "", s.form("user", "usr_upzed"), 403)                  // a member, no manager
+	s.staff("POST", "", s.form("administrators", "only_the_manager"), 409) // boss is another one
+	for name, until := range map[string]any{"no end": time.Time{}, "an end that is over": time.Now().Add(-time.Second), "a longer time": time.Now().Add(24*time.Hour + time.Minute)} {
+		s.staff("POST", "", s.form("until", until), 409)
+		none(name)
+	}
 	if s.questions("boss")+s.questions("upmgr")+s.questions("upzed") != 0 {
 		t.Fatal("KyIdentity was asked about a request KyDrive's data refuses")
 	}
@@ -246,8 +254,27 @@ func TestReleaseOpensOnlyWithEveryCondition(t *testing.T) {
 	}
 	none("the wrong organisation")
 
-	rel := s.release()
-	if d := rel.Until - rel.Opened; d != (24*time.Hour).Milliseconds() || rel.User != "usr_upmgr" || rel.Staff != "staff" || rel.ConfirmedBy != "boss" {
+	// The only administrator is the manager: staff say that nobody else could be told.
+	alone := s.form("confirmed_by", "upmgr", "administrators", "only_the_manager")
+	s.staff("POST", "", alone, 409) // no administrator at KyIdentity
+	none("a manager who is no administrator")
+	s.say("upmgr", standingAdmin)
+	var own drive.VaultRelease
+	if err := json.Unmarshal(s.staff("POST", "", alone, 201).Body.Bytes(), &own); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.m.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='vault.release_opened' AND user_id='staff' AND resource LIKE '%confirmed_by=upmgr administrators=only_the_manager'`); n != 1 {
+		t.Fatalf("%d entries that nobody else could be told", n)
+	}
+	s.staff("POST", "/"+own.ID+"/revoke", `{}`, 204)
+	s.say("upmgr", standingGood)
+
+	until := time.Now().Add(3 * time.Hour)
+	var rel drive.VaultRelease
+	if err := json.Unmarshal(s.staff("POST", "", s.form("until", until), 201).Body.Bytes(), &rel); err != nil {
+		t.Fatal(err)
+	}
+	if rel.Until != until.UnixMilli() || rel.User != "usr_upmgr" || rel.Staff != "staff" || rel.ConfirmedBy != "boss" {
 		t.Fatalf("%+v", rel)
 	}
 	s.staff("POST", "", s.form(), 409) // one per workspace
@@ -388,7 +415,7 @@ func TestReleaseEnds(t *testing.T) {
 	if n := s.m.count(t, `SELECT COUNT(*) FROM drive_events WHERE action LIKE 'vault.release%' AND resource LIKE '%ticket%'`); n != 0 {
 		t.Fatal("the audit log holds the reason")
 	}
-	if n := s.m.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='vault.release_opened' AND resource LIKE '%administrators_told=yes%'`); n != 7 {
+	if n := s.m.count(t, `SELECT COUNT(*) FROM drive_events WHERE action='vault.release_opened' AND resource LIKE '%administrators=told%'`); n != 7 {
 		t.Fatalf("%d opened in the audit log", n)
 	}
 	// Staff see each end and its reason, and one nobody asked about as expired.
@@ -604,7 +631,7 @@ func TestReleaseIsForHostedOnly(t *testing.T) {
 	srv, st, _ := setupTestServer(t)
 	admin := loginAs(t, srv, st, "staffer", "admin")
 	stepUpSession(t, st, admin, "")
-	body := `{"vault":"` + uuid.NewString() + `","user":"usr_staffer","confirmed_by":"boss","reason":"ticket","administrators_told":true}`
+	body := `{"vault":"` + uuid.NewString() + `","user":"usr_staffer","confirmed_by":"boss","reason":"ticket","until":"` + time.Now().Add(time.Hour).Format(time.RFC3339) + `","administrators":"told"}`
 	for _, c := range [][3]string{{"GET", "", ""}, {"POST", "", body}, {"POST", "/" + uuid.NewString() + "/revoke", ""}} {
 		if w := send(t, srv, c[0], "/api/staff/vault-releases"+c[1], c[2], admin, ""); w.Code != 404 {
 			t.Errorf("%s %s: %d %s", c[0], c[1], w.Code, w.Body)

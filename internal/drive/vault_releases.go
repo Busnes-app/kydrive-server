@@ -20,7 +20,7 @@ import (
 // (vaultReadable), to save its files (rollback spec 2026-12-17 §5.4). Staff open it. It opens two routes
 // for that person's browser and nothing else: no other read asks for it.
 const (
-	releaseLasts = 24 * time.Hour
+	releaseLasts = 24 * time.Hour      // at most
 	releaseKept  = 90 * 24 * time.Hour // after its end, with its reason
 )
 
@@ -67,18 +67,26 @@ type VaultRelease struct {
 	Subject     string `json:"-"` // the person's at KyIdentity
 }
 
-// VaultReleaseRequest is what staff send. Told is their word that the organisation's administrators
-// were told; ConfirmedBy is the KyIdentity subject of the administrator who confirmed the person.
+// VaultReleaseRequest is what staff send. ConfirmedBy is the KyIdentity subject of the administrator who
+// confirmed the person. Administrators is the staff member's word on the notice: administratorsTold, or
+// administratorsNone. Until is the end that the notice names, at most releaseLasts from now.
 type VaultReleaseRequest struct {
-	Vault       string `json:"vault"`
-	User        string `json:"user"`
-	ConfirmedBy string `json:"confirmed_by"`
-	Reason      string `json:"reason"`
-	Told        bool   `json:"administrators_told"`
+	Vault          string    `json:"vault"`
+	User           string    `json:"user"`
+	ConfirmedBy    string    `json:"confirmed_by"`
+	Reason         string    `json:"reason"`
+	Until          time.Time `json:"until"`
+	Administrators string    `json:"administrators"`
 }
 
+const (
+	administratorsTold = "told"             // every active one at KyIdentity
+	administratorsNone = "only_the_manager" // there is none but the person of the release
+)
+
 func (in VaultReleaseRequest) valid() bool {
-	return vault.ID(in.Vault) && vault.ValidUserID(in.User) && noticePattern.MatchString(in.ConfirmedBy) && in.Told &&
+	return vault.ID(in.Vault) && vault.ValidUserID(in.User) && noticePattern.MatchString(in.ConfirmedBy) &&
+		(in.Administrators == administratorsTold || in.Administrators == administratorsNone) &&
 		utf8.ValidString(in.Reason) && strings.TrimSpace(in.Reason) != "" && utf8.RuneCountInString(in.Reason) <= 500 &&
 		!strings.ContainsFunc(in.Reason, unicode.IsControl)
 }
@@ -280,6 +288,16 @@ func (s *Store) releasable(ctx context.Context, tx *sql.Tx, org string, in Vault
 	if err != nil {
 		return "", 0, 0, err
 	}
+	if in.Administrators == administratorsNone && in.ConfirmedBy != subject {
+		return "", 0, 0, fmt.Errorf("%w: another administrator confirmed this, so the administrators have to be told", ErrConflict)
+	}
+	now, err := s.clockMS(ctx, tx)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if until := in.Until.UnixMilli(); until <= now || until > now+releaseLasts.Milliseconds() {
+		return "", 0, 0, fmt.Errorf("%w: the end has to be within the next 24 hours", ErrConflict)
+	}
 	restored, feed, closed, err := closedMarks(ctx, tx, org, in.Vault)
 	if err == nil {
 		err = closedManager(ctx, tx, in.User, in.Vault)
@@ -350,7 +368,7 @@ func (s *Store) OpenVaultRelease(ctx context.Context, staff, subject string, in 
 			return err
 		}
 		rel = VaultRelease{ID: uuid.NewString(), Vault: in.Vault, User: in.User, Staff: staff, ConfirmedBy: in.ConfirmedBy, Reason: in.Reason,
-			Opened: now, Until: now + releaseLasts.Milliseconds(), Org: org, Subject: subject}
+			Opened: now, Until: in.Until.UnixMilli(), Org: org, Subject: subject}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO drive_vault_releases(org_id,vault_id,release_id,user_id,staff,confirmed_by,reason,restored,feed_restored,opened,until) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 			org, rel.Vault, rel.ID, rel.User, staff, rel.ConfirmedBy, rel.Reason, restored, feed, rel.Opened, rel.Until); err != nil {
 			if uniqueViolation(err) {
@@ -358,7 +376,7 @@ func (s *Store) OpenVaultRelease(ctx context.Context, staff, subject string, in 
 			}
 			return err
 		}
-		return event(WithOrg(ctx, org), tx, staff, "vault.release_opened", fmt.Sprintf("release=%s vault=%s user=%s confirmed_by=%s administrators_told=yes", rel.ID, rel.Vault, rel.User, rel.ConfirmedBy))
+		return event(WithOrg(ctx, org), tx, staff, "vault.release_opened", fmt.Sprintf("release=%s vault=%s user=%s confirmed_by=%s administrators=%s", rel.ID, rel.Vault, rel.User, rel.ConfirmedBy, in.Administrators))
 	})
 	return rel, err
 }

@@ -801,7 +801,8 @@ workspace with new keys. It opens nothing for anybody else and repairs nothing.
 **Who opens it.** KyDrive's staff, after an administrator of the organisation has confirmed the
 person, and after staff have told the organisation's administrators (fixed text in `docs/RESTORE.md`,
 no names of files or folders). The route takes one workspace, one person, the administrator's KyIdentity
-subject, a reason, and the word that the administrators were told. It needs an administrator of the
+subject, a reason, the end that the notice names, and the word that the administrators were told, or that there is
+none but the person themselves (refused if another administrator confirmed). It needs an administrator of the
 staff organisation and a confirmation at KyIdentity from the last five minutes. All of these must hold:
 
 - KyIdentity says **now**, in a complete answer: the organisation is active and not held after a
@@ -810,7 +811,8 @@ staff organisation and a confirmation at KyIdentity from the last five minutes. 
   list of administrators counts for nothing.
 - In KyDrive's data the workspace is closed, and the person has access to it and is a manager of it.
 
-There is one open release per workspace. It ends after 24 hours by the database's clock, when staff
+There is one open release per workspace. It ends at the time given, at most 24 hours after it
+opened, by the database's clock, when staff
 revoke it, with the next restore, and as soon as the workspace's restore marks change (somebody repaired it).
 The audit entries hold IDs only; the reason stays in the release's row, which goes 90 days after the
 end, or with the person or the organisation.
@@ -868,7 +870,8 @@ afterwards as before.
 - A browser compares the served feed with the one it kept only if it still has that one with its current
   pin. Without it only the pin, the record and the witness's checkpoint stand against a fork.
 - The person needs their own key. Without it nothing can be read.
-- That the administrators were told is the word of the staff member, kept in the audit entry.
+- KyDrive sends no notice and can't prove that one went out. That the administrators were told, or that there is no
+  other, is the word of the staff member, kept in the audit entry with their ID and the time, without addresses.
 
 **Afterwards.** The page says before it starts that the files will lie unencrypted on this computer, how much space they
 need, that only the newest versions come along, and that old links won't work. It lists what couldn't be saved. The
