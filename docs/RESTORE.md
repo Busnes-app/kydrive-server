@@ -430,6 +430,10 @@ account holder at KyIdentity. In the staff organisation, administrators are its 
 2. Both must be in order at KyIdentity now, the administrator as an administrator of this
    organisation and the manager as somebody who may open KyDrive. If KyIdentity was restored too, release its own
    hold on the organisation first. KyDrive asks for itself and refuses without a complete answer.
+   **The manager must first have finished what KyIdentity asks for at sign-in:** a new password they have to
+   choose, a required two-step sign-in whose deadline has passed, and the second factor or passkey that KyDrive
+   itself requires there. Otherwise the release is refused. If one of these becomes due while it is open, the
+   release ends for good; once the manager has done it, you can open a new one.
 3. Look at what is closed: `GET /api/staff/vault-releases` names each closed vault with its workspace and
    its managers' account IDs. The staff routes take the organisation in `X-Ky-Org`.
 4. Compare the account holder with the manager. KyDrive doesn't check this choice for you:
@@ -464,12 +468,13 @@ account holder at KyIdentity. In the staff organisation, administrators are its 
 8. If the time isn't enough, open a new release (all steps from 2). What was already saved is skipped if the
    page stayed open. After a reload the download starts from the beginning.
 9. `POST /api/staff/vault-releases/{id}/revoke` ends a release at once, also a download under way. A release ends by
-   itself at its end time, when the manager loses the role or the access, and with the next restore.
+   itself at its end time, when the manager loses the role or the access (also as in step 2), and with the next
+   restore.
 
 | Answer | Meaning |
 |---|---|
 | 409 `administrator_refused` | KyIdentity doesn't name them as an active administrator of this organisation. For a customer: they aren't its active account holder, or it has none |
-| 409 `person_refused` | the manager may not open KyDrive now |
+| 409 `person_refused` | the manager may not open KyDrive now, or hasn't finished a required new password or two-step set-up (step 2) |
 | 503 `directory_unavailable` | KyIdentity gave no complete answer. Nothing was released; try again |
 | 403 without `step_up_required` | KyDrive's data doesn't list the person as a manager of this workspace |
 | other 409 | the text says which: the workspace isn't closed, a release is open already, the end isn't within the next 24 hours, or `only_the_manager` although another administrator confirmed |
