@@ -308,7 +308,8 @@ Own drive schema and domain operations over the application's database and blob 
   rank (`rankSQL`) for a bound vault, else manager. `vaultAccess` (behind `vaultDocumentScope`,
   `CheckVaultAccess` and manager purges) is the one place vault access is resolved: role capped
   by the ceiling, so a member without workspace access is refused ciphertext, tree, upload,
-  deletion and editor routes while `VaultRecords` stays readable; `checkVaultRelay` refuses
+  deletion and editor routes, and the records (`VaultRecords`): the vault names them until a manager's browser takes
+  them out, so a key made meanwhile is wrapped for them (`TestRecordsNeedTheWorkspace`); `checkVaultRelay` refuses
   them too. `boundMembership` (in `CommitVaultRecord`, not replay) requires a workspace manager
   signer and refuses add/role/rekey above the target's workspace role or without access.
   `plaintextOK` in `fits` and `moveFits` refuses plaintext into a bound workspace
@@ -380,7 +381,7 @@ Own drive schema and domain operations over the application's database and blob 
 - On a multi-tenant store a vault with `restored` or `feed_restored` gives out no content
   (`vaultReadable`): a new read of files, tree, deletions or editor data goes through
   `vaultContentScope`. Records, receipts and notices stay open, as repair needs them, and the feed
-  for managers alone (`VaultFeed`); `VaultRecords` then asks for live workspace access. The relay check refuses either mark in both
+  for managers alone (`VaultFeed`); `VaultRecords` asks for live workspace access as always. The relay check refuses either mark in both
   modes. A self-hosted vault stays readable: one without a manager would never open again.
 - `fence.go` is what `kydrive-server fence-restored-database` reads (report, witness comparison,
   clocks, other sessions, `RestoredFenceSetting`). Only a later head or epoch at the witness is proof

@@ -428,7 +428,7 @@ own origin is the vault browser origin: the browser links with the PKCE approval
   restore the list is that of the backup.
 - In a bound vault a membership record never adds someone without workspace access or gives a
   vault role above the workspace role, and only a workspace manager signs one. A member who
-  loses access keeps only the records. The workspace refuses plaintext with 409 and the code `workspace_encrypted`.
+  loses access gets nothing of the vault, its records included (403). The workspace refuses plaintext with 409 and the code `workspace_encrypted`.
 - Deleting a bound workspace is always recoverable; purging it deletes the vault.
 
 ### People folders

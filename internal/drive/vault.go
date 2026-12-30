@@ -345,11 +345,12 @@ func (s *Store) VaultRecords(ctx context.Context, user, id string, since int64) 
 		} else if err != nil {
 			return err
 		}
-		// A restored list of members may still name someone removed since: only those with access to
-		// the workspace now get what it takes to repair it.
+		// The vault's own list can name someone who lost the workspace, until a manager's browser takes
+		// them out, and a restored one someone removed since; a key made meanwhile is wrapped for them
+		// too. So the records go only to those with access to the workspace now.
 		err = s.vaultReadable(ctx, tx, org, id)
 		// An export-only caller can repair nothing, so it hears at once that the vault is closed.
-		if !Exporting(ctx) && (errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored)) {
+		if err == nil || !Exporting(ctx) && (errors.Is(err, vault.ErrRestored) || errors.Is(err, vault.ErrFeedRestored)) {
 			_, _, err = vaultAccess(ctx, tx, user, id, roleRank[vault.Reader])
 		}
 		if err != nil {
