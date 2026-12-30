@@ -239,7 +239,7 @@ func (s *Server) vaultError(w http.ResponseWriter, err error) {
 		s.writeError(w, http.StatusServiceUnavailable, storageGrantPending(w, err))
 	case errors.Is(err, drive.ErrUnclear): // it may have been kept: never the answer below
 		s.writeError(w, http.StatusServiceUnavailable, "Vault unavailable")
-	case qmark.Interrupted(err) != "", qmark.TimedOut(err), qmark.ClosedIdle(err): // nothing was kept
+	case qmark.Interrupted(err) != "", qmark.TimedOut(err), qmark.ClosedIdle(err): // nothing of this step was kept
 		s.writeUnavailable(w, err)
 	default:
 		s.writeError(w, http.StatusServiceUnavailable, "Vault unavailable")

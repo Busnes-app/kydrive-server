@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -328,6 +329,18 @@ func TestStaffFindAPublicLinkByItsID(t *testing.T) {
 		}
 		if audit := reads(); len(audit) != i+1 || audit[i] != want {
 			t.Fatalf("audit %q, want %q", audit, want)
+		}
+	}
+
+	// A hold keeps the org's people out, never staff, whose way to a reported link must not wait
+	// for the directory: the look-up answers then, as the list by account does.
+	m.exec(t, `UPDATE server_settings SET value='1' WHERE key='`+drive.OrgsFreshUntil+`'`)
+	if _, err := m.st.Drive().OrgStanding(t.Context(), "org-b"); !errors.Is(err, drive.ErrHeld) {
+		t.Fatalf("org-b: %v, want ErrHeld", err)
+	}
+	for _, p := range []string{path, "/api/staff/public-links?account=b1"} {
+		if got := m.call("staff", "org-b", "GET", p); got.Code != 200 || !strings.Contains(got.Body.String(), link.ID) {
+			t.Fatalf("GET %s during a hold: %d %s", p, got.Code, got.Body)
 		}
 	}
 

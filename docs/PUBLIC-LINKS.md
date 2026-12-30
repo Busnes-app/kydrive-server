@@ -163,7 +163,8 @@ sent is ignored) and searches every organisation; the answer's `org_id` is what 
 routes need. The read is audited `staff.read` in the link's organisation with `link=`, on a
 single-tenant install too; if that record can't be written there is no answer. An unknown or
 malformed ID, or a link of a deleted organisation, is 404, with no audit entry as no organisation's
-data was read.
+data was read. Like every staff route it also answers while the organisation is suspended or held
+because the directory reading is out of date: a report must not wait for either.
 
 `Strike` is `{id, account, notice, link?, step, created_at, created_by, acknowledged,
 removed_at?, removed_by?, removed_notice?}`; the owner's warnings omit `account` and

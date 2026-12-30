@@ -652,7 +652,8 @@ type StaffLink struct {
 
 // StaffPublicLink finds link id in whichever org holds it, for a report that names only the link.
 // The read is audited in that org, in the transaction that finds it: no audit, no answer. A
-// deleted org's link is ErrNotFound, since staff can't act in that org any more.
+// deleted org's link is ErrNotFound, since staff can't act in that org any more; a held one's is
+// found, as by every staff read (OrgSelectable).
 func (s *Store) StaffPublicLink(ctx context.Context, staff, id string) (StaffLink, error) {
 	var out StaffLink
 	err := s.transaction(ctx, func(tx *sql.Tx) error {

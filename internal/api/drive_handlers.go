@@ -145,7 +145,7 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 		status, message = 503, storageGrantPending(w, err)
 	case errors.Is(err, drive.ErrUnclear):
 		status, message = 503, "The server can't tell yet whether this was saved. Check before you try again"
-	case qmark.Interrupted(err) != "", qmark.TimedOut(err), qmark.ClosedIdle(err): // nothing was kept
+	case qmark.Interrupted(err) != "", qmark.TimedOut(err), qmark.ClosedIdle(err): // nothing of this step was kept
 		s.writeUnavailable(w, err)
 		return
 	}
