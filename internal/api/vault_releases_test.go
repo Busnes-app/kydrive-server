@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -278,7 +279,8 @@ func TestReleaseOpensTwoRoutesForOneBrowser(t *testing.T) {
 			}
 			for _, m := range anyRoute.FindAllStringSubmatch(string(src), -1) {
 				method, path, ok := strings.Cut(m[1], " ")
-				if !ok || !strings.HasPrefix(path, "/api/vault") && !strings.HasPrefix(path, "/api/drive/") || strings.Contains(path, "/release") {
+				read := slices.ContainsFunc([]string{"/api/vault", "/api/drive/", "/api/export", "/api/public"}, func(p string) bool { return strings.HasPrefix(path, p) })
+				if !ok || !read || strings.Contains(path, "/release") {
 					continue
 				}
 				body := ""
@@ -476,6 +478,33 @@ func TestReleaseAsksKyIdentity(t *testing.T) {
 	s.get(s.b, s.released(), 200) // the old no doesn't meet the new release
 }
 
+// Requests at the same time share one question.
+func TestReleaseSharesOneQuestion(t *testing.T) {
+	s := newReleaseScene(t)
+	s.release()
+	good := s.f.standing
+	s.f.standing = func(w http.ResponseWriter, r *http.Request) { time.Sleep(300 * time.Millisecond); good(w, r) }
+	ask := s.questions("upmgr")
+	codes := make([]int, 8)
+	requests := make([]*http.Request, len(codes))
+	for i := range requests {
+		requests[i] = s.b.request("GET", s.released(), nil, "Origin", s.b.origin)
+	}
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Go(func() { codes[i] = serve(s.srv, requests[i]).Code })
+	}
+	wg.Wait()
+	for _, code := range codes {
+		if code != 200 {
+			t.Fatal(codes)
+		}
+	}
+	if n := s.questions("upmgr") - ask; n != 1 {
+		t.Fatalf("asked %d times for %d requests at once", n, len(codes))
+	}
+}
+
 // cutWriter runs on after the first piece of the answer.
 type cutWriter struct {
 	*httptest.ResponseRecorder
@@ -567,4 +596,18 @@ func TestReleaseIsKnownToTheOtherManagers(t *testing.T) {
 
 func (s *releaseScene) ended(id string) bool {
 	return s.m.count(s.t, `SELECT COUNT(*) FROM drive_vault_releases WHERE release_id=? AND ended<>0`, id) != 0
+}
+
+// A self-hosted workspace stays readable after a restore, so there is nothing to release there.
+func TestReleaseIsForHostedOnly(t *testing.T) {
+	singleTenantOnly(t)
+	srv, st, _ := setupTestServer(t)
+	admin := loginAs(t, srv, st, "staffer", "admin")
+	stepUpSession(t, st, admin, "")
+	body := `{"vault":"` + uuid.NewString() + `","user":"usr_staffer","confirmed_by":"boss","reason":"ticket","administrators_told":true}`
+	for _, c := range [][3]string{{"GET", "", ""}, {"POST", "", body}, {"POST", "/" + uuid.NewString() + "/revoke", ""}} {
+		if w := send(t, srv, c[0], "/api/staff/vault-releases"+c[1], c[2], admin, ""); w.Code != 404 {
+			t.Errorf("%s %s: %d %s", c[0], c[1], w.Code, w.Body)
+		}
+	}
 }

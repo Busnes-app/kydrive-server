@@ -31,6 +31,8 @@ This document does not redesign that work. It maps the launch item to the built 
 
 ## Changes since approval
 
+- **30 Dec, release of a closed workspace (§5.4):** on a hosted server, staff can let one manager save the
+  files of a workspace that no device can open again after a restore. Decision 8 (§11).
 - **24 Dec, changes name their place:** every tree statement and file version now signs the hash of the feed
   head it was made for (`after`), and is valid directly after that head and nowhere else. A write that didn't
   get its place is therefore dead for every device without a record of it.
@@ -844,7 +846,12 @@ browser, the account's record or the witness knows. A contradiction is still ref
 
 - the same log and sequence with another hash, against a pin, the record or the witness's checkpoint;
 - records this browser still holds that the served ones don't lead to;
-- a feed that names a cancelled write.
+- a feed that names a cancelled write;
+- a witness that knows **less** than what is served: a release is for data that is behind the witness, never
+  ahead of it.
+
+A release asks for no fresh checkpoint, as nothing is written, and the checkpoint only says how far behind
+the served state is.
 
 Nothing of it is stored: no pin, floor, record entry, receipt or key. The ordinary page refuses the workspace
 afterwards as before.
@@ -858,6 +865,8 @@ afterwards as before.
 - A dishonest server can claim a release and show an old state to somebody who already had access to it.
 - A witness checkpoint names one head. If it is further than the served state, the browser can't tell from it alone whether
   that history leads through the served state, unless it holds the records between.
+- A browser compares the served feed with the one it kept only if it still has that one with its current
+  pin. Without it only the pin, the record and the witness's checkpoint stand against a fork.
 - The person needs their own key. Without it nothing can be read.
 - That the administrators were told is the word of the staff member, kept in the audit entry.
 
@@ -1104,7 +1113,7 @@ app is in the second row (owner decision, 17 Dec; §11).
 - **KyIdentity:** paging; account isolation; retention; account deletion removes the logs.
 - **Native:** §8 through real storage. **Drill:** §6.1, recorded as evidence.
 
-## 11. Decisions (owner, 17 and 18 Dec)
+## 11. Decisions (owner, 17 and 18 Dec; 8: 30 Dec)
 
 1. **Web launch claim:** the hosted web app claims the second row of §7 only, protection
    against honest restores, until the Krotri Verify envelope ships. This is recorded in
@@ -1128,6 +1137,9 @@ app is in the second row (owner decision, 17 Dec; §11).
    such a device accepts an older vault state, such as an older member list, until it is
    noticed (§1). At launch the client reads the record live from KyIdentity and checks it
    against its record pin only (§4.2 "Launch read rule").
+8. **Release of a closed workspace (30 Dec, §5.4):** staff may open one after the organisation's administrator
+   confirmed the person. At launch the manager saves the files and makes the new workspace by hand. Copying
+   inside the browser and deleting the old workspace come after launch.
 
 ## Trust boundary
 

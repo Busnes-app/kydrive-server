@@ -90,6 +90,8 @@ adapter). Put client protocol changes in `pkg/vaultclient`.
   key (KyIdentity `docs/SEEN-HEADS.md`). `seenOp` with `Op: "reset"` and no fields signs the record
   reset that keeps this browser's key (`vaultclient.SeenResetOp`) and returns that key as
   `record_key`, for KyIdentity's `/seen-heads-reset` page (`TestSeenOpReset`).
+- `released_js.go` opens a released workspace (rollback spec §5.4) in a browser object of its own, apart from the
+  open vault: `releasedOpenBegin`, `releasedList` and `releasedClose` read, nothing there signs, seals or stores.
 
 ## Verification
 CI runs `./pkg/vaultclient` and `./cmd/vault-browser` tests through `go_js_wasm_exec`.
@@ -103,7 +105,7 @@ vault's included, and nothing opens otherwise. `TestWebSeenCost` times an open o
 `vaulttest.LargestRecord` (256 vaults, 5632 items, a full local list) through `kyDriveVaultAsync`
 against the launch budget, 500 ms per open and 200 MB for the instance, and the same spec checks
 the instance's linear memory; `TestWebSeenCatchUp` reports what a device pinned far behind pays.
-Both run in Chromium only, as does `TestWebReadOnly` (`read_only` in the page's config reaches the device).
+Both run in Chromium only, as do `TestReleasedInTheBrowser` and `TestWebReadOnly` (`read_only` in the page's config reaches the device).
 `safetyNumber` runs `testdata/safety-number.json`, a copy of ky-primitives' `kt/testdata` vectors that
 `safety_native_test.go` keeps byte-identical to the pinned module; copy it again after a bump.
 Run the browser acceptance in [Vault integration](../../docs/VAULT-INTEGRATION.md).
