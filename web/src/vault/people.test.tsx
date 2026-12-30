@@ -1183,6 +1183,17 @@ describe('people folders: the pages', () => {
       expect(rows()).toEqual([['a.txt', false]]);
     });
 
+    it('counts folders inside the dropped one without saying they were chosen', async () => {
+      await budget();
+      const a = { isFile: true, name: 'a.txt', file: (ok: (f: File) => void) => ok(new File(['a'], 'a.txt')) };
+      const cut = (name: string) => ({ isFile: false, name, createReader: () => ({ readEntries: (_: unknown, fail: (e: Error) => void) => fail(new Error('NotReadableError')) }) });
+      const batches = [[a, cut('one'), cut('two')], []];
+      const dir = { isFile: false, name: 'papers', createReader: () => ({ readEntries: (ok: (e: unknown[]) => void) => ok(batches.shift()!) }) };
+      fireEvent.drop(document.querySelector('.drive-files-panel')!, { dataTransfer: { types: ['Files'], items: [{ kind: 'file', webkitGetAsEntry: () => dir, getAsFile: () => null }] } });
+      expect((await screen.findByText(/could not be read completely/)).textContent).toBe('2 folders could not be read completely. Files missing from them were not saved in “Budget”.');
+      expect(await screen.findByText('1 file uploaded')).toBeTruthy();
+    });
+
     it('says nothing of files that were saved or left out', async () => {
       await budget();
       choose('plan.txt');
