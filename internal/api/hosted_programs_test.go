@@ -165,6 +165,24 @@ func TestHostedRefusesProgramsLinkedBefore(t *testing.T) {
 	answers("the other program", phone.token, routes, programRefusal)
 }
 
+// A made-up device token costs a plaintext route no more lookups than its address's budget. Somebody
+// without one is still told that hosted keeps only encrypted files.
+func TestHostedPlaintextLimitsDeviceLookups(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	api.SetVaultBudgetForTest(m.srv, api.VaultBudget{IP: 2, Device: 10, Org: 10})
+	path := "/api/drive/files/" + m.ids["org-a"]["file"] + "/download"
+	for i, want := range []int{http.StatusUnauthorized, http.StatusUnauthorized, http.StatusTooManyRequests} {
+		w := send(t, m.srv, "GET", path, "", nil, drive.DevicePrefix+"made-up")
+		if w.Code != want || (w.Header().Get("Retry-After") != "") != (want == http.StatusTooManyRequests) {
+			t.Errorf("request %d: %d %s, want %d", i+1, w.Code, w.Body, want)
+		}
+	}
+	if w := send(t, m.srv, "GET", path, "", nil, ""); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "e2e_only") {
+		t.Errorf("without a device token: %d %s", w.Code, w.Body)
+	}
+}
+
 // TestHostedRefusesProgramsEverywhere asks for every registered route with a program linked before to
 // a workspace with encrypted files. It gets its refusal, or what somebody not signed in gets.
 func TestHostedRefusesProgramsEverywhere(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
@@ -35,11 +36,16 @@ func (s *Server) plaintext(h http.HandlerFunc) http.HandlerFunc {
 }
 
 // deviceRefused answers a request whose device token gets no further on any route. It reads no body.
-// A phone that only reads is admitted elsewhere, so it isn't refused here.
+// A phone that only reads is admitted elsewhere, so it isn't refused here. The lookup comes after the
+// vault routes' per-address budget (VaultBudget.IP): anyone can send a made-up device token.
 func (s *Server) deviceRefused(w http.ResponseWriter, r *http.Request) bool {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || !strings.HasPrefix(token, drive.DevicePrefix) {
 		return false
+	}
+	if !s.allowLocal("vault-ip:"+s.limiterAddr(r), s.vaultBudget.IP, time.Minute) {
+		s.vaultBusy(w)
+		return true
 	}
 	if s.deviceClockOff(r) {
 		s.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "device_clock"})
