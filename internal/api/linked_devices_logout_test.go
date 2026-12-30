@@ -194,10 +194,10 @@ func TestDeviceLogoutCountsWholeSeconds(t *testing.T) {
 	} {
 		var device string
 		var at int64
-		for try := 0; device == ""; try++ { // approval and redemption within one second
+		for try := 0; device == ""; try++ { // step-up, approval and redemption within one second
 			time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+			at = time.Now().Unix() // before the step-up: a second that starts after it must count as too slow
 			stepUpSession(t, st, c, "approve")
-			at = time.Now().Unix()
 			device = redeemToken(t, srv, approveStepped(t, srv, c))
 			if time.Now().Unix() != at {
 				if device = ""; try == 5 {
