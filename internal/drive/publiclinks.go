@@ -329,10 +329,11 @@ func (s *Store) CreatePublicLink(ctx context.Context, user string, size int64, d
 
 const publicColumns = `id,size,received,created,expires,max_downloads,downloads,revoked_at,revoke_reason,revoked_by,strike,blob`
 
-func scanPublic(rows *sql.Rows, now int64) (PublicLink, error) {
+// scanPublic reads one row of publicColumns, then whatever columns the caller selects after them.
+func scanPublic(row interface{ Scan(...any) error }, now int64, more ...any) (PublicLink, error) {
 	var l PublicLink
 	var blob string
-	err := rows.Scan(&l.ID, &l.Size, &l.Received, &l.Created, &l.Expires, &l.MaxDownloads, &l.Downloads, &l.RevokedAt, &l.RevokeReason, &l.RevokedBy, &l.Strike, &blob)
+	err := row.Scan(append([]any{&l.ID, &l.Size, &l.Received, &l.Created, &l.Expires, &l.MaxDownloads, &l.Downloads, &l.RevokedAt, &l.RevokeReason, &l.RevokedBy, &l.Strike, &blob}, more...)...)
 	switch {
 	case l.RevokedAt > 0:
 		l.Status = "revoked"
@@ -640,6 +641,42 @@ func (s *Store) StaffPublicLinks(ctx context.Context, staff, account string) ([]
 		return nil, err
 	}
 	return publicLinks(ctx, s.db, account, org)
+}
+
+// StaffLink is a link found by its ID alone, with the org and account it belongs to.
+type StaffLink struct {
+	PublicLink
+	Org   string `json:"org_id"`
+	Owner string `json:"owner"`
+}
+
+// StaffPublicLink finds link id in whichever org holds it, for a report that names only the link.
+// The read is audited in that org, in the transaction that finds it: no audit, no answer. A
+// deleted org's link is ErrNotFound, since staff can't act in that org any more.
+func (s *Store) StaffPublicLink(ctx context.Context, staff, id string) (StaffLink, error) {
+	var out StaffLink
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		out = StaffLink{}
+		if err := admin(ctx, tx, staff); err != nil {
+			return err
+		}
+		if !ValidPublicID(id) {
+			return ErrNotFound
+		}
+		var err error
+		out.PublicLink, err = scanPublic(tx.QueryRowContext(ctx, `SELECT `+publicColumns+`,org_id,owner FROM drive_public_links WHERE id=? AND EXISTS(SELECT 1 FROM drive_orgs o WHERE o.id=drive_public_links.org_id AND o.status!='deleted')`, id), time.Now().Unix(), &out.Org, &out.Owner)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return event(WithOrg(ctx, out.Org), tx, staff, "staff.read", "GET /api/staff/public-links/{id} link="+id)
+	})
+	if err != nil {
+		return StaffLink{}, err
+	}
+	return out, nil
 }
 
 func strikes(ctx context.Context, db *sql.DB, account, org string) ([]Strike, error) {

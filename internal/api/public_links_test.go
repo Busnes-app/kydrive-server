@@ -209,6 +209,13 @@ func TestPublicLinkStaffRoutes(t *testing.T) {
 	if got := send(t, srv, "POST", "/api/staff/public-strikes/"+k.ID+"/restore", `{"notice":"CN-7"}`, admin, ""); got.Code != 200 {
 		t.Fatalf("restore %d %s", got.Code, got.Body.String())
 	}
+	// Single-tenant: the same look-up in the one org.
+	if got := send(t, srv, "GET", "/api/staff/public-links/"+id, "", other, ""); got.Code != 403 {
+		t.Errorf("member look-up: %d", got.Code)
+	}
+	if got := send(t, srv, "GET", "/api/staff/public-links/"+id, "", admin, ""); got.Code != 200 || !strings.Contains(got.Body.String(), `"owner":"usr_uploader"`) || !strings.Contains(got.Body.String(), `"revoke_reason":"strike"`) {
+		t.Fatalf("look-up %d %s", got.Code, got.Body.String())
+	}
 	var strikes []drive.Strike
 	if got := send(t, srv, "GET", "/api/staff/public-strikes?account=usr_uploader", "", admin, ""); got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &strikes) != nil || len(strikes) != 2 {
 		t.Fatalf("strikes %d %s", got.Code, got.Body.String())
@@ -252,6 +259,92 @@ func TestPublicLinkStaffRoutesAreOrgBound(t *testing.T) {
 	}
 	if got := m.callBody("a1", "", "POST", "/api/public-links", `{"size":5}`); got.Code != 201 {
 		t.Fatalf("after the warm-up: %d %s", got.Code, got.Body.String())
+	}
+}
+
+// A report names a link and nothing else: staff find it by its ID without naming an org, the read is
+// audited in the link's org, and a miss tells and records nothing.
+func TestStaffFindAPublicLinkByItsID(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	if err := m.st.Drive().RecordFirstPayment(t.Context(), "org-b", time.Now().Add(-8*24*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	made := m.callBody("b1", "", "POST", "/api/public-links", `{"size":5}`)
+	var created struct{ Link drive.PublicLink }
+	if made.Code != 201 || json.Unmarshal(made.Body.Bytes(), &created) != nil || created.Link.ID == "" {
+		t.Fatalf("create: %d %s", made.Code, made.Body)
+	}
+	link := created.Link
+	path := "/api/staff/public-links/" + link.ID
+	reads := func() (out []string) {
+		t.Helper()
+		rows, err := m.db.Query(`SELECT org_id,user_id,resource FROM drive_events WHERE action='staff.read' ORDER BY created`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var org, user, resource string
+			if err := rows.Scan(&org, &user, &resource); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, org+" "+user+" "+resource)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	anon := httptest.NewRecorder()
+	m.srv.ServeHTTP(anon, httptest.NewRequest("GET", path, nil))
+	if anon.Code != 401 {
+		t.Errorf("nobody signed in: %d", anon.Code)
+	}
+	for _, user := range []string{"a1", "b1"} { // the link's own owner included
+		if got := m.call(user, "org-b", "GET", path); got.Code != 403 || strings.Contains(got.Body.String(), "org-b") {
+			t.Errorf("member %s: %d %s", user, got.Code, got.Body)
+		}
+	}
+	for _, id := range []string{"AAAAAAAAAAAAAAAAAAAAAA", "takedown", link.ID + "x", "%27"} {
+		if got := m.call("staff", "", "GET", "/api/staff/public-links/"+id); got.Code != 404 {
+			t.Errorf("unknown link %q: %d %s", id, got.Code, got.Body)
+		}
+	}
+	if got := reads(); len(got) != 0 {
+		t.Fatalf("refusals and misses were audited as reads: %q", got)
+	}
+
+	want := "org-b staff GET /api/staff/public-links/{id} link=" + link.ID
+	for i, org := range []string{"", "org-a"} { // the header decides nothing
+		got := m.call("staff", org, "GET", path)
+		var found drive.StaffLink
+		if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &found) != nil {
+			t.Fatalf("with X-Ky-Org %q: %d %s", org, got.Code, got.Body)
+		}
+		if found.ID != link.ID || found.Org != "org-b" || found.Owner != "b1" || found.Size != 5 || found.Created != link.Created || found.Expires != link.Expires || found.RevokedAt != 0 {
+			t.Fatalf("found %+v, made %+v", found, link)
+		}
+		if audit := reads(); len(audit) != i+1 || audit[i] != want {
+			t.Fatalf("audit %q, want %q", audit, want)
+		}
+	}
+
+	// What it answers is enough for the next step, and shows that step's result.
+	if got := m.callBody("staff", "org-b", "POST", "/api/staff/public-links/takedown", `{"link":"`+link.ID+`","notice":"N1"}`); got.Code != 200 {
+		t.Fatalf("takedown: %d %s", got.Code, got.Body)
+	}
+	if got := m.call("staff", "", "GET", path); got.Code != 200 || !strings.Contains(got.Body.String(), `"revoke_reason":"takedown"`) || !strings.Contains(got.Body.String(), `"revoked_by":"staff"`) {
+		t.Fatalf("after the takedown: %d %s", got.Code, got.Body)
+	}
+
+	// Without the audit record there is no answer.
+	if _, err := m.db.Exec(`ALTER TABLE drive_events RENAME COLUMN resource TO resource_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.call("staff", "", "GET", path); got.Code < 500 || strings.Contains(got.Body.String(), "b1") {
+		t.Fatalf("unaudited read: %d %s", got.Code, got.Body)
 	}
 }
 

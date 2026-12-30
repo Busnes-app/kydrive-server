@@ -141,7 +141,7 @@ the empty placeholder for the Report button below.
 
 ## Staff routes (copyright takedown)
 
-Administrator class `orgAdmin`: an administrator (on a multi-tenant install, of the staff org)
+Administrator class `orgAdmin`, except the look-up by link ID below: an administrator (on a multi-tenant install, of the staff org)
 who names the customer org in `X-Ky-Org` (400 `org_required` without it); single-tenant
 administrators act in the one org. A member is 403. An account or link in another org is 404,
 as one that does not exist. Each GET is audited `staff.read`; each write is a drive event in the
@@ -152,10 +152,18 @@ the last five minutes (403 `step_up_required` without it).
 | Method and path | Body | Answer, audit |
 |---|---|---|
 | `GET /api/staff/public-links?account=<user>` | | `[PublicLink]` with staff fields |
+| `GET /api/staff/public-links/{id}` | | `PublicLink` with staff fields, `org_id` and `owner` |
 | `GET /api/staff/public-strikes?account=<user>` | | `[Strike]`, removed ones included |
 | `POST /api/staff/public-links/takedown` | `{link}` (one link), or `{account}` (all of them), `notice` | `{revoked: n}`; `public_link.takedown account= link= notice= revoked=` |
 | `POST /api/staff/public-strikes` | `{account and/or link, notice}` | 201 `Strike`; `public_link.strike account= strike= step= link= notice= revoked=` |
 | `POST /api/staff/public-strikes/{strike}/restore` | `{notice}` (the counter-notice) | `{restored: n}`; `public_link.strike_removed account= strike= notice= restored=` |
+
+The look-up by link ID is for a report that names only the link. It takes no `X-Ky-Org` (one that is
+sent is ignored) and searches every organisation; the answer's `org_id` is what the other staff
+routes need. The read is audited `staff.read` in the link's organisation with `link=`, on a
+single-tenant install too; if that record can't be written there is no answer. An unknown or
+malformed ID, or a link of a deleted organisation, is 404, with no audit entry as no organisation's
+data was read.
 
 `Strike` is `{id, account, notice, link?, step, created_at, created_by, acknowledged,
 removed_at?, removed_by?, removed_notice?}`; the owner's warnings omit `account` and
