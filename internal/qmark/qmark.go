@@ -44,6 +44,12 @@ func TimedOut(err error) bool {
 	return !errors.Is(err, context.Canceled) && strings.Contains(fmt.Sprint(err), "(SQLSTATE 57014)")
 }
 
+// ClosedIdle reports a statement sent on a connection the server had closed for being idle
+// (idle_session_timeout). That limit never ends an open transaction, so the statement never ran.
+func ClosedIdle(err error) bool {
+	return strings.Contains(fmt.Sprint(err), "(SQLSTATE 57P05)")
+}
+
 // ended adds to a cancelled statement's error that its caller had gone.
 func ended(ctx context.Context, err error) error {
 	if err != nil && errors.Is(ctx.Err(), context.Canceled) && TimedOut(err) {

@@ -517,11 +517,12 @@ func TestReplicaProcessesSurviveFreezeAndKill(t *testing.T) {
 	lateBlob := r.blob(late)
 
 	a.signal(t, syscall.SIGCONT)
-	if got := <-lateDone; got.code != http.StatusConflict {
-		t.Errorf("the woken replica's completion of an upload saved meanwhile: %+v, want 409", got)
+	// 503: its first statement met a connection the database had closed meanwhile (sessionLimit).
+	if got := <-lateDone; got.code != http.StatusConflict && got.code != http.StatusServiceUnavailable {
+		t.Errorf("the woken replica's completion of an upload saved meanwhile: %+v, want 409 or 503", got)
 	}
-	if got := <-halfDone; got.code != http.StatusConflict {
-		t.Errorf("the woken replica's chunk, sent again meanwhile: %+v, want 409", got)
+	if got := <-halfDone; got.code != http.StatusConflict && got.code != http.StatusServiceUnavailable {
+		t.Errorf("the woken replica's chunk, sent again meanwhile: %+v, want 409 or 503", got)
 	}
 	applied := false
 	for end := time.Now().Add(10 * time.Second); !applied && !strings.Contains(a.log.String(), "lost the scheduled-worker lock; jobs stopped"); time.Sleep(50 * time.Millisecond) {
