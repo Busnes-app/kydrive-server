@@ -1266,6 +1266,7 @@ describe('the key of a sign-in that ran out', () => {
     ['are no object', async () => Response.json('ok')],
     ['name no keyring', async () => Response.json({ app_name: 'Drive', sso_enabled: true, sso_required: true })],
     ['are no JSON', async () => new Response('<html>')],
+    ['never come', () => new Promise<Response>(() => {})],
   ])('goes by the same rule when the settings %s', async (_, settings) => {
     const { App } = await import('../App');
     for (const [answer, stays] of [[{}, false], [{ ended: 'expired', key_until: in7() }, true]] as const) {
