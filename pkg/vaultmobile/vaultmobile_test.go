@@ -500,7 +500,14 @@ func TestCloseWaitsForAnotherClose(t *testing.T) {
 			}
 			f.mu.RUnlock()
 			<-closed
-			if f.src != nil || len(a.files) != 0 {
+			// Under the locks: the first one may still be dropping its note, which is gone by now.
+			f.mu.RLock()
+			open := f.src != nil
+			f.mu.RUnlock()
+			a.use.Lock()
+			open = open || len(a.files) != 0
+			a.use.Unlock()
+			if open {
 				t.Error("the file is still open")
 			}
 		})
