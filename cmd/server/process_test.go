@@ -660,7 +660,11 @@ func (r *replicaPair) kyIdentity(w http.ResponseWriter, q *http.Request) {
 				p.answer = make(chan int64, 1)
 				select {
 				case r.reports <- p:
-					ceiling = <-p.answer
+					select {
+					case ceiling = <-p.answer:
+					case <-q.Context().Done(): // the server that asked is gone
+						return
+					}
 				case <-time.After(2 * time.Second): // the test waits for none
 				}
 			}
