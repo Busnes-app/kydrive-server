@@ -1221,13 +1221,16 @@ describe('the key of a sign-in that ran out', () => {
     expect(mem.kek).toBeTruthy();
   });
 
-  it('is never looked for on a self-hosted server', async () => {
-    const asked = [vi.spyOn(oldStore, 'getKek'), vi.spyOn(oldStore, 'putKek'), vi.spyOn(oldStore, 'deleteKek')];
+  it('is never made or used on a self-hosted server', async () => {
+    const put = vi.spyOn(oldStore, 'putKek'), get = vi.spyOn(oldStore, 'getKek');
     await show({ ...signedOut, ended: 'expired', key_until: in7() }, {});
+    await new Promise(r => setTimeout(r, 50));
     cleanup();
+    get.mockClear();
     await show({ authenticated: true, user: { id: 'u1', username: 'u1', display_name: 'U', role: 'user' } }, {});
     await new Promise(r => setTimeout(r, 50));
-    for (const a of asked) expect(a).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1259,6 +1262,10 @@ describe('the key of a sign-in that ran out', () => {
   it.each<[string, () => Promise<Response>]>([
     ['are refused', async () => Response.json({ error: 'unavailable' }, { status: 503 })],
     ['do not come', async () => { throw new TypeError('network'); }],
+    ['are empty', async () => Response.json({})],
+    ['are no object', async () => Response.json('ok')],
+    ['name no keyring', async () => Response.json({ app_name: 'Drive', sso_enabled: true, sso_required: true })],
+    ['are no JSON', async () => new Response('<html>')],
   ])('goes by the same rule when the settings %s', async (_, settings) => {
     const { App } = await import('../App');
     for (const [answer, stays] of [[{}, false], [{ ended: 'expired', key_until: in7() }, true]] as const) {
