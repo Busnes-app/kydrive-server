@@ -386,6 +386,7 @@ func TestVaultWitnessAndRevocation(t *testing.T) {
 func TestVaultBudgetsArePerDeviceAndOrg(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	m.cfg.Vault = config.VaultConfig{Publisher: mustHybrid(t), Witness: mustHybrid(t).Public()}
 	srv := api.NewServer(m.cfg, m.st)
 	api.SetVaultBudgetForTest(srv, api.VaultBudget{IP: 1000, Device: 3, Org: 5})
@@ -473,6 +474,7 @@ func TestVaultBudgetsAreFleetWideAcrossReplicas(t *testing.T) {
 		t.Skip("multi-replica shared vault budgets require PostgreSQL")
 	}
 	m := setupMultiServer(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	m.cfg.Vault = config.VaultConfig{Publisher: mustHybrid(t), Witness: mustHybrid(t).Public()}
 	srvA := api.NewServer(m.cfg, m.st)
 	srvB := api.NewServer(m.cfg, m.st)

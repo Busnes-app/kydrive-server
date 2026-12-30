@@ -508,6 +508,7 @@ func TestWhatARevokedDeviceIsToldByOrg(t *testing.T) {
 		t.Run(c.when, func(t *testing.T) {
 			t.Parallel()
 			o, _, _, _, _ := eraseFixture(t)
+			drive.AdmitOlderProgramsForTest(o.d, true)
 			e := &ended{t: t, d: o.d, user: "a1"}
 			names := map[string][5]string{"android": c.phone, "windows": c.computers}
 			for platform := range names {

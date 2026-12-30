@@ -88,6 +88,7 @@ func TestExportOnlyBrowserLinks(t *testing.T) {
 // export-only browser, a manager's too: nothing of it can be opened again there.
 func TestExportOnlyRestoredFolder(t *testing.T) {
 	v := newExportVault(t)
+	drive.AdmitOlderProgramsForTest(v.st.Drive(), true)
 	feed, records := "/api/vaults/"+v.head.Vault+"/feed", "/api/vaults/"+v.head.Vault+"/records"
 	for _, only := range []string{"restored", "feed_restored"} {
 		if _, err := v.m.db.Exec(`UPDATE drive_vaults SET restored=0,feed_restored=0`); err != nil {

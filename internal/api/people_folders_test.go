@@ -825,6 +825,7 @@ func TestMakingAPeopleFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	drive.AdmitOlderProgramsForTest(st.Drive(), true) // as the fixture's own store
 	srv := api.NewServer(&off, st)
 	t.Cleanup(srv.Close)
 	r = found(vault.People)

@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/Busnes-app/ky-primitives/hybridsig"
@@ -89,6 +90,28 @@ func WithVaultBrowserDevice(ctx context.Context) context.Context {
 
 func vaultBrowserDevice(ctx context.Context) bool { return ctx.Value(vaultBrowserDeviceKey{}) != nil }
 
+// ErrProgramNotSupported refuses a linked program on a hosted server, which admits only its own web
+// page and phones that only read (SignInPhone). It is no ErrDenied: the link itself stays, so the person
+// sees it and can revoke it, and an ordered erase still arrives.
+var ErrProgramNotSupported = errors.New("drive: this program can't be linked with a hosted server")
+
+// programRefused is the rule for a link of platform: a hosted server refuses every program that writes,
+// until it keeps the complete rollback protection of the native client spec (§4.4). It must decide from
+// the server's own row, or from what the approval is about to write there, and never from a name,
+// platform or header that a linked program sends.
+func (s *Store) programRefused(platform string, readOnly bool) bool {
+	return s.Multi() && platform != VaultBrowserPlatform && !readOnly && !s.olderPrograms.Load()
+}
+
+// AdmitOlderProgramsForTest lets a hosted store in a test binary link and use programs, as hosted servers
+// did before programRefused. Anywhere else it panics.
+func AdmitOlderProgramsForTest(s *Store, on bool) {
+	if !testing.Testing() {
+		panic("AdmitOlderProgramsForTest outside a test")
+	}
+	s.olderPrograms.Store(on)
+}
+
 // ApproveLink records the signed-in user's approval. Native clients supply their loopback
 // redirect. The API owns the configured redirect for a vault browser.
 func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge, redirect string) (string, error) {
@@ -99,6 +122,9 @@ func (s *Store) ApproveLink(ctx context.Context, user, name, platform, challenge
 	}
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
 		return "", ErrDenied
+	}
+	if s.programRefused(platform, false) {
+		return "", ErrProgramNotSupported
 	}
 	login, err := approvingLogin(ctx)
 	if err != nil {
@@ -159,6 +185,9 @@ func unixOrZero(t time.Time) int64 {
 func (s *Store) ApprovePhone(ctx context.Context, user string) (string, error) {
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || narrowed(ctx) {
 		return "", ErrDenied
+	}
+	if s.programRefused("", false) {
+		return "", ErrProgramNotSupported
 	}
 	login, err := approvingLogin(ctx)
 	if err != nil {
@@ -270,11 +299,11 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 	if _, err := ParseDeviceKey(key); err != nil {
 		return "", "", err
 	}
-	var denied bool
+	var denied, refused bool
 	var deviceID, ssoSID, sessionHash string
 	var loginAt int64
 	err = s.transaction(ctx, func(tx *sql.Tx) error {
-		denied = false
+		denied, refused = false, false
 		token = ""
 		user = ""
 		deviceID = ""
@@ -303,6 +332,10 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 		nowT := s.nowTime().UTC()
 		if nowT.Unix() >= expires || !proven(challenge) {
 			denied = true // commit the burn
+			return nil
+		}
+		if s.programRefused(platform, false) { // a code approved before the server refused programs
+			refused = true
 			return nil
 		}
 		if platform == "" {
@@ -366,6 +399,9 @@ func (s *Store) redeem(ctx context.Context, code, phoneName, phonePlatform strin
 	}
 	if err != nil || denied {
 		return "", "", errors.Join(err, ErrDenied)
+	}
+	if refused {
+		return "", "", ErrProgramNotSupported
 	}
 	if s.afterRedeem != nil {
 		s.afterRedeem()
@@ -666,6 +702,11 @@ func (s *Store) authDevice(ctx context.Context, by, value string, verify func(id
 		if _, err = s.db.ExecContext(ctx, `UPDATE drive_devices SET last_used=? WHERE id=?`, t.Unix(), id); err != nil {
 			return DevicePrincipal{}, err
 		}
+	}
+	// Before the bar, so that a paused organization changes nothing in what the program is told. Its use
+	// is recorded above: the person sees the link, and can revoke it, for as long as it keeps asking.
+	if s.programRefused(platform, readOnly) {
+		return DevicePrincipal{}, ErrProgramNotSupported
 	}
 	if !active {
 		return DevicePrincipal{}, bar.Or(ErrDenied)

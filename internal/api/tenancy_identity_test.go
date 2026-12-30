@@ -312,6 +312,7 @@ func TestDisabledWhileTheCreateWaits(t *testing.T) {
 	for _, late := range []string{"before", "after", "never"} {
 		t.Run("the create comes "+late, func(t *testing.T) {
 			m, f := multiSSO(t)
+			drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 			send := func(event string, active bool, rev, want int) {
 				t.Helper()
 				if w := hook(t, m.srv, event, scimBody("dave", active, rev, "org-new")); w.Code != want {

@@ -92,6 +92,7 @@ func TestSignOutEverywhereDisconnectsLinkedDevices(t *testing.T) {
 // In multi-tenant mode a device logout reaches only the org its token names.
 func TestDeviceLogoutStaysInItsOrg(t *testing.T) {
 	m, f := multiSSO(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	if _, err := m.db.Exec(`UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`); err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +143,7 @@ func TestDeviceLogoutStaysInItsOrg(t *testing.T) {
 // reported, also when the account has nothing left but an expired phone.
 func TestDeviceLogoutNamingAnotherOrgIsReported(t *testing.T) { // not parallel: newFakeKySignOn, the log
 	m, f := multiSSO(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
 	stepUpSession(t, m.st, m.session["a1"], "")
 	linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))

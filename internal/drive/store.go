@@ -44,7 +44,8 @@ type Store struct {
 	now        func() time.Time
 	// afterRedeem runs once a device redemption has committed, before the approving sign-in is
 	// checked again (SetAfterRedeemHook). For tests.
-	afterRedeem func()
+	afterRedeem   func()
+	olderPrograms atomic.Bool // AdmitOlderProgramsForTest
 	// txTimeout: the server is PostgreSQL 17 or later, which has transaction_timeout
 	// (freezeTimeouts). Read once at open; a server is not downgraded under a running store.
 	txTimeout bool

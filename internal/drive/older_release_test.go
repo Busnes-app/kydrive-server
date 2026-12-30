@@ -85,6 +85,7 @@ func TestRealOlderRelease(t *testing.T) {
 	older.wants("0", "devices", "a1") // its statements are prepared for the tables as they were
 
 	p := phonesOn(t, multiTenantOn(t, cfg))
+	drive.AdmitOlderProgramsForTest(p.d, true)
 	laptop := p.device(t, "a1", "laptop", "linux", 0, 0)
 	works := func(what string) {
 		t.Helper()

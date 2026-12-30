@@ -16,12 +16,13 @@ export const SETTINGS_SECTIONS = [
 interface PersonalSettingsProps {
   section: string;
   user: { display_name: string; username: string; role: string; sso_provider?: string };
+  hosted?: boolean;
   openInNewTab: boolean;
   onOpenInNewTabChange: (value: boolean) => void;
 }
 
 /** Settings: the page head, one tab per section, then the open section. */
-export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, user, openInNewTab, onOpenInNewTabChange }) => {
+export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, user, hosted = false, openInNewTab, onOpenInNewTabChange }) => {
   const open = SETTINGS_SECTIONS.find(s => s.id === section) ?? SETTINGS_SECTIONS[0];
   // Each section opens with its own description, so the tabs stay put when switching.
   // Never the same word twice: a display name that repeats the username or role is left out.
@@ -44,7 +45,7 @@ export const PersonalSettings: React.FC<PersonalSettingsProps> = ({ section, use
       <section className={open.id === 'appearance' ? undefined : 'stack settings-panel'} aria-label={open.label}>
         <p className="settings-intro">{intro}</p>
         {open.id === 'account' && <OwnPassword local={user.sso_provider === 'local'} />}
-        {open.id === 'devices' && <Devices />}
+        {open.id === 'devices' && <Devices hosted={hosted} />}
         {open.id === 'appearance' && <Appearance />}
         {open.id === 'files' && <div className="account-preferences">
           <label className="app-preference"><input type="checkbox" checked={openInNewTab} onChange={e => onOpenInNewTabChange(e.target.checked)} />Open files in a new tab</label>
