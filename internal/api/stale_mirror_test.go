@@ -163,7 +163,8 @@ func TestUploadCompletesAfterAStorageOutage(t *testing.T) {
 func TestStaleMirrorIsNeverLostAccessToADesktop(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
-	api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
+	api.SetHostedPlaintextForTest(m.srv, true)          // reaches the plaintext routes hosted refuses
 	ctx := context.Background()
 	d, ids := m.st.Drive(), m.ids["org-a"]
 	if err := m.st.Settings().SetSetting(ctx, "drive_guest_links", "on"); err != nil {
@@ -272,6 +273,7 @@ func TestKnownRefusalsEndAccessWithinTheDay(t *testing.T) {
 			t.Parallel()
 			m := setupMultiServer(t)
 			api.SetHostedPlaintextForTest(m.srv, true) // reaches the plaintext routes hosted refuses
+			drive.AdmitOlderProgramsForTest(m.st.Drive(), true)
 			stepUpSession(t, m.st, m.session["a1"], "approve")
 			desktop := linkSigned(t, m.srv, m.session["a1"], strings.ToLower(strings.TrimRight(m.cfg.Server.AppURL, "/")))
 			m.lastPoll(t, 23*time.Hour)

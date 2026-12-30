@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
 )
@@ -11,8 +12,25 @@ import (
 const changePage = 1000
 
 func (s *Server) changeRoutes() {
-	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/changes", s.requireAuthenticated(s.driveChanges))
-	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/snapshot", s.requireAuthenticated(s.driveSnapshot))
+	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/changes", pauseIsOutage(s.requireAuthenticated(s.driveChanges)))
+	s.mux.HandleFunc("GET /api/drive/workspaces/{id}/snapshot", pauseIsOutage(s.requireAuthenticated(s.driveSnapshot)))
+}
+
+// pausedSync marks an answer to a linked device on a route wrapped by pauseIsOutage.
+type pausedSync struct{ http.ResponseWriter }
+
+func (w pausedSync) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// pauseIsOutage has writeUnavailable tell a linked device 503, not 403 org_not_active, while its org or
+// the app is paused. A pause ends no access, so a linked computer is to wait and try again.
+// Only the pause changes: a revocation, an ordered erase and a role taken away are answered as before.
+func pauseIsOutage(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+drive.DevicePrefix) {
+			w = pausedSync{w}
+		}
+		h(w, r)
+	}
 }
 
 // pageLimit reads limit, 1 to changePage, defaulting to changePage.

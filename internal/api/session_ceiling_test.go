@@ -245,6 +245,7 @@ func TestHostedVaultBrowserDeviceCeilingAndBackchannelLogout(t *testing.T) {
 		stepUpSession(s1, "approve")
 		stepUpSession(s1, "")
 		stepUpSession(s2, "approve")
+		drive.AdmitOlderProgramsForTest(m.st.Drive(), true)
 
 		vb1 := linkVaultBrowserForTest(t, m.srv, s1, origin, clock)
 		vb2 := linkVaultBrowserForTest(t, m.srv, s2, origin, clock)
@@ -415,6 +416,7 @@ func TestHostedNativeDeviceCeiling(t *testing.T) {
 		clock := func() time.Time { return cur }
 		api.SetClockForTest(m.srv, clock)
 
+		drive.AdmitOlderProgramsForTest(m.st.Drive(), true)
 		// Step up a1's session so we can link devices.
 		a1Cookie := m.session["a1"]
 		if err := m.st.Sessions().StepUp(context.Background(), crypto.SHA256Hex([]byte(a1Cookie.Value)), cur, ""); err != nil {
@@ -624,6 +626,7 @@ func TestLogoutFencesConcurrentVaultBrowserRequest(t *testing.T) {
 
 func TestBackchannelLogoutFenceSurvivesInterruptedDeviceRevocation(t *testing.T) {
 	m, f := multiSSO(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	const origin = "https://vault.example.test"
 	m.cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), BrowserOrigin: origin}
 	m.srv = api.NewServer(m.cfg, m.st)

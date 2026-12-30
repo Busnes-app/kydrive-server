@@ -19,6 +19,7 @@ import (
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/config"
 	"github.com/Busnes-app/kydrive-server/internal/crypto"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
@@ -158,6 +159,7 @@ func TestSignOutDuringAnOutageKeepsTheSession(t *testing.T) {
 // failed sign-out leaves both working and the cookies set.
 func TestSignOutWithABearerTokenEndsBothOrNeither(t *testing.T) { // not parallel: newFakeKySignOn
 	m, f := multiSSO(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	const origin = "https://vault.example.test"
 	m.cfg.Vault = config.VaultConfig{Publisher: vaultSigningKey(t), Witness: vaultSigningKey(t).Public(), BrowserOrigin: origin}
 	srv := api.NewServer(m.cfg, &endFailsStore{Store: m.st, sessions: &endFailsOnce{SessionStore: m.st.Sessions()}})

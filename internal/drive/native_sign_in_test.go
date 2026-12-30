@@ -395,6 +395,7 @@ func TestLogoutEndsThePhoneSignIn(t *testing.T) {
 func TestOlderReleaseAndPhoneLinks(t *testing.T) {
 	t.Parallel()
 	p := newPhones(t)
+	drive.AdmitOlderProgramsForTest(p.d, true)
 	_, key := deviceKey(t, elliptic.P256())
 	_, next := deviceKey(t, elliptic.P256())
 	token, id := p.signIn(t, p.in(key, "first"))

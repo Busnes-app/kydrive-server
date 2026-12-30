@@ -459,6 +459,7 @@ func TestErasedAccountKeepsFiles(t *testing.T) {
 	now := time.Now().Unix()
 	t.Run("member", func(t *testing.T) {
 		o, _, _, _, _ := eraseFixture(t)
+		drive.AdmitOlderProgramsForTest(o.d, true)
 		live, wiped, kept, other := device(o, "a1", "live", 0, 0), device(o, "a1", "wiped", now, 1), device(o, "a1", "kept", now, 0), device(o, "a2", "other", 0, 0)
 		if _, err := o.d.EraseMembers(o.ctx); err != nil {
 			t.Fatal(err)
@@ -475,6 +476,7 @@ func TestErasedAccountKeepsFiles(t *testing.T) {
 	})
 	t.Run("org", func(t *testing.T) {
 		o := poolOrgs(t)
+		drive.AdmitOlderProgramsForTest(o.d, true)
 		live, disabled, other := device(o, "b1", "live", 0, 0), device(o, "b2", "disabled", now, 3), device(o, "a1", "other", 0, 0)
 		o.exec(t, `UPDATE users SET status='inactive' WHERE id='b2'`)
 		o.deleted(t, "org-b")
@@ -512,6 +514,7 @@ func (o *orgs) says(t *testing.T, org, status string, revision int64) {
 func TestErasedAccountPhones(t *testing.T) {
 	t.Parallel()
 	o, _, _, _, _ := eraseFixture(t)
+	drive.AdmitOlderProgramsForTest(o.d, true)
 	o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,'false',CURRENT_TIMESTAMP),(?,'true',CURRENT_TIMESTAMP)`, drive.DeviceWipeDefaultSetting, drive.DeviceWipeLockedSetting)
 	now := time.Now()
 	ago := func(days int) int64 { return now.AddDate(0, 0, -days).Unix() }
@@ -553,6 +556,7 @@ func TestErasedAccountPhones(t *testing.T) {
 func TestDeletedOrgErasesPhones(t *testing.T) {
 	t.Parallel()
 	o, start := poolOrgs(t), time.Now()
+	drive.AdmitOlderProgramsForTest(o.d, true)
 	for k, v := range map[string]string{drive.DeviceWipeDefaultSetting: "false", drive.DeviceWipeLockedSetting: "true"} {
 		o.exec(t, `INSERT INTO server_settings(key,value,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, k, v)
 	}
@@ -601,6 +605,7 @@ func TestDeletedOrgErasesPhones(t *testing.T) {
 func TestPhonesOfAnOrgAnOlderReleaseReadAsDeleted(t *testing.T) {
 	t.Parallel()
 	o, start := poolOrgs(t), time.Now()
+	drive.AdmitOlderProgramsForTest(o.d, true)
 	day := func(n int) time.Time { return start.AddDate(0, 0, n) }
 	live, unlinked, confirmed := o.device(t, "b1", "live", "android", 0, 0), o.device(t, "b1", "unlinked", "ios", day(-20).Unix(), 0), o.device(t, "b1", "confirmed", "ios", day(-100).Unix(), 1)
 	over, computer := o.device(t, "b1", "over", "android", day(-31).Unix(), 0), o.device(t, "b1", "computer", "darwin", 0, 0)
@@ -825,6 +830,7 @@ func TestAccountChangesDuringThePurge(t *testing.T) {
 func TestNoPhoneIsLinkedToADeletedOrg(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
+	drive.AdmitOlderProgramsForTest(o.d, true)
 	b1 := signIn(t, o.d, "b1", "sid-b1")
 	code := approveFor(t, o.d, b1, "phone")
 	o.deleted(t, "org-b")

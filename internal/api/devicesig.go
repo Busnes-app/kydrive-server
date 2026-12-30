@@ -74,35 +74,45 @@ func (s *Server) deviceClockOff(r *http.Request) bool {
 // verifyDeviceRequest checks a request from the device id against its enrolled key, then binds
 // the body to the signed digest. A device linked before signing has no key and is refused.
 func (s *Server) verifyDeviceRequest(r *http.Request, id string, key *drive.DeviceKey) error {
+	want, err := s.verifyDeviceSignature(r, id, key)
+	if err != nil {
+		return err
+	}
+	return bindBody(r, want)
+}
+
+// verifyDeviceSignature is verifyDeviceRequest without the body, for a route that refuses the request
+// whatever it carries. It returns the signed digest.
+func (s *Server) verifyDeviceSignature(r *http.Request, id string, key *drive.DeviceKey) ([]byte, error) {
 	if key == nil {
-		return errDeviceKeyRequired
+		return nil, errDeviceKeyRequired
 	}
 	date, nonce, digest := r.Header.Get("KyDrive-Date"), r.Header.Get("KyDrive-Nonce"), r.Header.Get("KyDrive-Content-SHA256")
 	ms, err := strconv.ParseInt(date, 10, 64)
 	if err != nil || strconv.FormatInt(ms, 10) != date {
-		return errDeviceSignature
+		return nil, errDeviceSignature
 	}
 	if !s.deviceDate(ms) {
-		return errDeviceSignature
+		return nil, errDeviceSignature
 	}
 	if n, err := base64.RawURLEncoding.DecodeString(nonce); err != nil || len(n) != 16 {
-		return errDeviceSignature
+		return nil, errDeviceSignature
 	}
 	want, err := hex.DecodeString(digest)
 	if err != nil || len(want) != sha256.Size || digest != strings.ToLower(digest) {
-		return errDeviceSignature
+		return nil, errDeviceSignature
 	}
 	sig, err := base64.StdEncoding.DecodeString(r.Header.Get("KyDrive-Signature"))
 	if err != nil {
-		return errDeviceSignature
+		return nil, errDeviceSignature
 	}
 	headers, ok := headerDigest(r.Header)
 	if !ok {
-		return errDeviceSignature
+		return nil, errDeviceSignature
 	}
 	msg, ok := deviceMessage(canonicalOrigin(s.config.Server.AppURL), r.Method, r.RequestURI, date, nonce, headers, digest)
 	if !ok || !key.Verify(deviceSigPrefix, []byte(msg), sig) {
-		return errDeviceSignature
+		return nil, errDeviceSignature
 	}
 	var guard any = sharedReplay{s, "device:" + id, 2 * deviceSkew}
 	if s.shared == nil {
@@ -114,11 +124,11 @@ func (s *Server) verifyDeviceRequest(r *http.Request, id string, key *drive.Devi
 	// Held for 2*deviceSkew from now: a date accepted now stays acceptable for at most that long.
 	if err := guard.(syncauth.Replay).Check(nonce, time.Now()); err != nil {
 		if errors.Is(err, syncauth.ErrReplay) {
-			return errDeviceSignature
+			return nil, errDeviceSignature
 		}
-		return err
+		return nil, err
 	}
-	return bindBody(r, want)
+	return want, nil
 }
 
 // deviceMessage joins the signed fields, refusing any that would make the joining ambiguous.
