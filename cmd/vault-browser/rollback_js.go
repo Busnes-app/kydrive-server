@@ -189,6 +189,8 @@ type rollbackConfig struct {
 	Acknowledge []string
 	// Whole reads the feed from its start, whatever an earlier check left.
 	Whole bool
+	// Held, for releasedOpen, are the membership records this browser kept of the vault.
+	Held []vault.Record
 }
 
 // reference is the Reference client for this account over localStorage.
@@ -274,6 +276,8 @@ func (b *browser) invokeAsync(action string, input json.RawMessage, t js.Value) 
 	case "rollbackRestore":
 		b.kept = nil
 		return d.Restore(jsTransport{t})
+	case "releasedOpen":
+		return struct{}{}, b.releasedOpen(d, jsTransport{t}, in.Held, generation)
 	case "rollbackUsage":
 		// The record against its caps, read live before the page creates a vault (Config.Invite
 		// names the new vault); it stores nothing.
