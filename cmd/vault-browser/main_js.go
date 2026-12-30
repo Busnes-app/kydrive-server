@@ -59,6 +59,8 @@ type browser struct {
 	// released is a workspace open in its older state, to read only (released_js.go). It stands
 	// apart from vault and tree: no other action reads it.
 	released *vaultclient.Released
+	// releasedRun moves whenever that is closed, so an open of it that finishes after it installs nothing.
+	releasedRun int
 }
 
 // stream is a revision or public link sealer or opener behind a small-integer handle.

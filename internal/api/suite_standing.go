@@ -48,7 +48,7 @@ type standingQuestion struct {
 	err    error
 }
 
-// suiteStandingCache is keyed by organisation and subject.
+// suiteStandingCache is keyed by release, organisation and subject.
 type suiteStandingCache struct {
 	mu sync.Mutex
 	m  map[string]*standingQuestion
@@ -56,9 +56,10 @@ type suiteStandingCache struct {
 
 // userStanding is KyIdentity's answer about the person and when it was asked. Callers at the same time
 // share one question, and a yes serves for suiteStandingTTL. A no serves only those who waited for it:
-// it ends a release for good, so an old one must not meet a release opened since.
-func (s *Server) userStanding(ctx context.Context, org, sub string) (suiteStanding, time.Time, error) {
-	c, key := &s.standings, org+"\x00"+sub
+// it ends a release for good, so an old one must not meet a release opened since. For the same reason
+// two releases never share a question, not even one still under way.
+func (s *Server) userStanding(ctx context.Context, release, org, sub string) (suiteStanding, time.Time, error) {
+	c, key := &s.standings, release+"\x00"+org+"\x00"+sub
 	c.mu.Lock()
 	now := s.now()
 	q := c.m[key]

@@ -365,8 +365,10 @@ export class FakeVault {
   // releasedRun stands in for vaulttest.Reference.Released, in its order: the record and its witness, the
   // members, the feed, and the feed's witness for every epoch it holds. What the witness or this browser
   // knows may be later than what is served, never something else.
+  private releasedCloses = 0;
   private async releasedRun(v: string, held: Rec[], t: Transport): Promise<unknown> {
     this.released = null;
+    const closes = this.releasedCloses;
     const sealed = await (t.knownFeed as unknown as () => Promise<Uint8Array | null>)();
     await t.seenHeads('{"pin":null,"floor":0}'); await t.seenCheckpoint(JSON.stringify('seen-0'));
     const m = JSON.parse(await t.membership('')) as { records: Rec[]; checkpoint: { head: Head } };
@@ -388,6 +390,7 @@ export class FakeVault {
       const cp = (JSON.parse(await t.checkpoint(JSON.stringify(feedLog(v, e)))) as { checkpoint?: { head: Head } }).checkpoint;
       if (!cp || e === epoch && cp.head.sequence < at) throw new Error('The witness does not know this state of the workspace');
     }
+    if (closes !== this.releasedCloses) throw new Error('The vault was closed during the check');
     this.released = { vault: v, tree };
     return {};
   }
@@ -613,7 +616,7 @@ export class FakeVault {
       case 'treeHoldsOp': if (!this.confirmed) throw new Error('unconfirmed tree'); return this.said.has(JSON.stringify(input));
       case 'treeName': { if (!this.confirmed) throw new Error('unconfirmed tree'); const sealed = this.named.get(String(input.Item)); return sealed ? open(sealed) : ''; }
       case 'treeList': if (!this.confirmed) throw new Error('unconfirmed tree'); return [...this.tree.values()].filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
-      case 'releasedClose': this.released = null; return null;
+      case 'releasedClose': this.released = null; this.releasedCloses++; return null;
       case 'releasedList': return this.opens().filter(n => n.parent === input.Parent).map(n => ({ id: n.id, kind: n.kind, parent: n.parent, state: n.state, latest: n.latest, ...(n.kind === 'file' && { size: 1536 }), name: open(n.sealed) }));
       case 'releasedOpenBegin': {
         const n = this.opens().find(x => x.id === input.File), manifest = input.Manifest as { number: number; size: number };

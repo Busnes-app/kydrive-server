@@ -19,6 +19,10 @@ import (
 func (s *Server) vaultReleaseRoutes() {
 	s.mux.HandleFunc("GET /api/vaults/{id}/release", s.vaultDevice(s.vaultRelease))
 	s.mux.HandleFunc("GET /api/vaults/{id}/release/files/{file}/versions/{revision}", s.vaultDevice(s.readReleasedVersion))
+}
+
+// staffReleaseRoutes are there without encrypted workspaces too, so staff can always end a release.
+func (s *Server) staffReleaseRoutes() {
 	s.mux.HandleFunc("GET /api/staff/vault-releases", s.orgAdmin(s.staffVaultReleases))
 	s.mux.HandleFunc("POST /api/staff/vault-releases", s.orgAdmin(s.staffOpenRelease))
 	s.mux.HandleFunc("POST /api/staff/vault-releases/{id}/revoke", s.orgAdmin(s.staffRevokeRelease))
@@ -35,7 +39,7 @@ func (s *Server) checkRelease(r *http.Request, user, id string) (drive.VaultRele
 	if err != nil {
 		return rel, next, err
 	}
-	a, asked, err := s.userStanding(r.Context(), rel.Org, rel.Subject)
+	a, asked, err := s.userStanding(r.Context(), rel.ID, rel.Org, rel.Subject)
 	if err != nil {
 		return rel, next, err
 	}

@@ -27,6 +27,7 @@ type releasedVault struct {
 	pin     vault.Head     // the feed's newest head
 	old     vault.Head     // the feed's head in the backup
 	sealed  []byte         // the editor's stored feed, with the members of the backup
+	later   []byte         // the same feed, stored after the membership change
 	first   vault.Revision
 }
 
@@ -51,6 +52,11 @@ func newReleasedVault(t *testing.T) *releasedVault {
 	}
 	r.pin, r.sealed = pin, must(v.mgr.SealFeed(v.records[0].Vault, "this browser", tree))
 	v.commit(must(v.mgr.ChangeMembership(MembershipChange{Action: "remove", Target: MemberPin{User: "usr_ed"}})))
+	v.mgr.active.witness = r.f.key.Public() // commit opened it anew
+	if tree, _, err = r.f.open(t, v.mgr, v.entries, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.later = must(v.mgr.SealFeed(v.records[0].Vault, "this browser", tree))
 	return r
 }
 
@@ -287,6 +293,28 @@ func TestReleasedRefusesForkedFeed(t *testing.T) {
 	if err := forked.CheckFeed(r.check(r.pin)); !errors.Is(err, ErrFeedForked) {
 		t.Fatalf("with the stored feed: %v", err)
 	}
+	// So does one stored after a later change of the members, with the records this browser kept.
+	in := r.input()
+	in.Held = r.records
+	for name, tc := range map[string]struct {
+		in      ReleasedInput
+		entries []vault.FeedEntry
+		known   bool
+		want    error
+	}{
+		"an older feed":         {in, r.served, true, nil},
+		"another feed":          {in, []vault.FeedEntry{r.served[0], {Seq: 2, Op: &op}}, true, ErrFeedForked},
+		"without those records": {r.input(), []vault.FeedEntry{r.served[0], {Seq: 2, Op: &op}}, false, nil},
+	} {
+		out := must(r.fresh().OpenReleased(tc.in))
+		out.Known("this browser", r.later)
+		if err := out.VerifyFeed(tc.entries); err != nil {
+			t.Fatal(name, err)
+		}
+		if err := out.CheckFeed(r.check(r.pin)); !errors.Is(err, tc.want) || (out.known != nil) != tc.known {
+			t.Errorf("%s, stored later: %v, compared %v", name, err, out.known != nil)
+		}
+	}
 	// An entry that does not verify, or one left out, stops the read as always.
 	bad := slices.Clone(r.served)
 	revision := *bad[1].Revision
@@ -326,6 +354,14 @@ func TestReleasedAcrossRestarts(t *testing.T) {
 		}
 		if err := out.CheckFeed(check); err != nil {
 			t.Errorf("%s: %v", name, err)
+		}
+		if len(check.Checkpoints) < 2 {
+			continue
+		}
+		// A witness that lost the end of a closed epoch knows less, though it knows all of the last one.
+		check.Checkpoints[0] = r.checkpoint(vault.FeedGenesis(f.membership(), 0))
+		if err := out.CheckFeed(check); !errors.Is(err, ErrReleasedUnwitnessed) || len(out.Children("")) != 0 {
+			t.Errorf("%s, a witness behind in an earlier epoch: %v", name, err)
 		}
 	}
 }

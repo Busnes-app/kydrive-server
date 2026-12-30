@@ -32,9 +32,10 @@ func (j jsTransport) knownFeed() ([]byte, error) {
 	return out, nil
 }
 
-// releasedOpen checks and opens the older state; a lock or another vault meanwhile discards it.
+// releasedOpen checks and opens the older state; a close, a lock or another vault meanwhile discards it.
 func (b *browser) releasedOpen(d *vaulttest.Reference, t jsTransport, held []vault.Record, generation int) error {
 	b.closeReleased()
+	run := b.releasedRun
 	feed, err := t.knownFeed()
 	if err != nil {
 		return err
@@ -43,7 +44,7 @@ func (b *browser) releasedOpen(d *vaulttest.Reference, t jsTransport, held []vau
 	if err := errors.Join(refusal, err); err != nil {
 		return err
 	}
-	if b.generation != generation {
+	if b.generation != generation || b.releasedRun != run {
 		released.Close()
 		return errors.New("The vault was closed during the check")
 	}
@@ -79,8 +80,10 @@ func (b *browser) releasedAction(action string, input json.RawMessage) (any, err
 	})
 }
 
-// closeReleased forgets the released workspace, and stops what is still read from it.
+// closeReleased forgets the released workspace, also one still being opened, and stops what is still
+// read from it.
 func (b *browser) closeReleased() {
+	b.releasedRun++
 	if b.released == nil {
 		return
 	}

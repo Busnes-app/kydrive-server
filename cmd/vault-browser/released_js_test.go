@@ -185,6 +185,16 @@ func TestReleasedInTheBrowser(t *testing.T) {
 		}
 	}
 	b.account, b.identity, b.vault = account{Token: "kyd_test", User: user, Org: org}, id, ok[*vaultclient.Session](t)(vaultclient.NewSession(user, org, id))
+	// Closed while it opens, it stays closed.
+	closing := js.FuncOf(func(js.Value, []js.Value) any {
+		must(t, "releasedClose", map[string]string{}, nil)
+		return js.Global().Get("Promise").Call("resolve", js.Null())
+	})
+	defer closing.Release()
+	restored.Set("knownFeed", closing)
+	if e := run("releasedOpen", restored, []vault.Record{first, second}); !strings.Contains(e, "closed during the check") || b.released != nil {
+		t.Fatalf("closed while it opened: %q", e)
+	}
 	forked := newest
 	forked.Hash = vault.Digest([]byte("other"))
 	for name, obj := range map[string]js.Value{

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -530,6 +531,45 @@ func TestReleaseSharesOneQuestion(t *testing.T) {
 	if n := s.questions("upmgr") - ask; n != 1 {
 		t.Fatalf("asked %d times for %d requests at once", n, len(codes))
 	}
+}
+
+// A no that was asked for one release and comes late doesn't end the next one.
+func TestReleaseIsNotEndedByAnEarlierQuestion(t *testing.T) {
+	s := newReleaseScene(t)
+	first := s.release()
+	good, asked, answer := s.f.standing, make(chan struct{}), make(chan struct{})
+	var once atomic.Bool
+	s.f.standing = func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("sub") != "upmgr" || !once.CompareAndSwap(false, true) {
+			good(w, r)
+			return
+		}
+		close(asked)
+		<-answer
+		w.Write([]byte(strings.Replace(standingGood, `"may_open":true`, `"may_open":false`, 1)))
+	}
+	old, code := s.b.request("GET", s.released(), nil, "Origin", s.b.origin), make(chan int)
+	go func() { code <- serve(s.srv, old).Code }()
+	<-asked
+	s.staff("POST", "/"+first.ID+"/revoke", `{}`, 204)
+	stepUpSession(t, s.st, s.m.session["staff"], "")
+	s.release()
+	next := make(chan int, 1)
+	req := s.b.request("GET", s.released(), nil, "Origin", s.b.origin)
+	go func() { next <- serve(s.srv, req).Code }()
+	select {
+	case c := <-next:
+		if c != 200 {
+			t.Errorf("the new release: %d", c)
+		}
+	case <-time.After(time.Second):
+		t.Error("the new release waits for the question of the old one")
+	}
+	close(answer)
+	if c := <-code; c != 404 {
+		t.Errorf("the revoked release: %d", c)
+	}
+	s.get(s.b, s.released(), 200)
 }
 
 // cutWriter runs on after the first piece of the answer.

@@ -3,7 +3,9 @@ package vaultclient
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 
 	"github.com/Busnes-app/kydrive-server/internal/vault"
@@ -38,6 +40,7 @@ type ReleasedInput struct {
 type Released struct {
 	s     *Session
 	t     *Tree
+	kept  verifiedHistory // the served records and those held after them, for Known only
 	known *Tree
 }
 
@@ -79,7 +82,27 @@ func (b *Session) OpenReleased(in ReleasedInput) (*Released, error) {
 		s.feedFloor = map[string]vault.Head{in.Invite.Vault: floor}
 	}
 	b.RaiseWitnessed(s.witnessed)
-	return &Released{s: s, t: NewTree(in.Invite.Vault)}, nil
+	return &Released{s: s, t: NewTree(in.Invite.Vault), kept: verified.withHeld(in)}, nil
+}
+
+// withHeld is the history with the records the device kept after its end. leadsTo found them chained to
+// it by hash, but nothing checked their signatures here: they prove something only of a head the device
+// itself vouches for (Known). Of their members' keys, those the caller has are in it.
+func (v verifiedHistory) withHeld(in ReleasedInput) verifiedHistory {
+	if len(in.Held) <= len(v.records) {
+		return v
+	}
+	v.records, v.keys = in.Held, maps.Clone(v.keys)
+	last := v.records[len(v.records)-1]
+	v.head.Sequence, v.head.Hash = last.Sequence, last.Link().Hash()
+	for _, r := range v.records {
+		for _, m := range r.State.Members {
+			if key, ok := in.key(m.User, m.Fingerprint); ok {
+				v.keys[m.Fingerprint] = key
+			}
+		}
+	}
+	return v
 }
 
 // leadsTo refuses a history that contradicts one of heads: each must be in it or come after it. held
@@ -106,9 +129,29 @@ func (v verifiedHistory) leadsTo(heads []vault.Head, held []vault.Record) error 
 }
 
 // Known takes a feed this device sealed (SealFeed) in an ordinary open: with it CheckFeed also sees
-// whether the served feed is a part of the one the device had. One it can't open tells nothing.
+// whether the served feed is a part of the one the device had. It was verified with the members of that
+// day, often later ones than the served records name. So it opens with those records, which the device
+// kept too: the seal vouches for their head, and the head for each of them. One it can't open, or
+// whose records are gone, tells nothing.
 func (r *Released) Known(device string, sealed []byte) {
-	if known, err := r.s.OpenFeed(r.t.vault, device, sealed); err == nil {
+	if r.s.active == nil {
+		return
+	}
+	aead, err := r.s.localCipher()
+	if err != nil {
+		return
+	}
+	data, err := aead.Open(nil, nil, sealed, r.s.storedAuth(r.t.vault, device))
+	var in struct {
+		Members vault.Head `json:"members"`
+	}
+	if err != nil || json.Unmarshal(data, &in) != nil || !r.kept.holds(in.Members) {
+		return
+	}
+	then := r.kept
+	then.head, then.records = in.Members, then.records[:in.Members.Sequence]
+	s := &Session{user: r.s.user, org: r.s.org, member: r.s.member, active: &openVault{verifiedHistory: then}}
+	if known, err := s.OpenFeed(r.t.vault, device, sealed); err == nil {
 		r.known = known
 	}
 }
@@ -180,8 +223,11 @@ func (r *Released) CheckFeed(in FeedCheck) error {
 			return ErrFeedPastHold
 		}
 	}
-	if heads[len(heads)-1].Sequence < t.feed.Sequence {
-		return ErrReleasedUnwitnessed
+	// A closed epoch counts too: a witness that lost its end was set back, whatever it says of the last.
+	for i, n := range t.Lengths() {
+		if in.Checkpoints[i].Head.Sequence < n {
+			return ErrReleasedUnwitnessed
+		}
 	}
 	if dated != nil {
 		return dated
@@ -237,5 +283,5 @@ func (r *Released) BeginOpen(in RevisionRead) (*RevisionOpener, error) {
 // Close forgets the workspace's keys and tree.
 func (r *Released) Close() {
 	r.s.Close()
-	r.s.member, r.t, r.known = nil, NewTree(r.t.vault), nil
+	r.s.member, r.t, r.known, r.kept = nil, NewTree(r.t.vault), nil, verifiedHistory{}
 }

@@ -17,6 +17,7 @@ import (
 
 func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("GET /api/vault/config", s.requireAuthenticated(s.vaultWebConfig))
+	s.staffReleaseRoutes()
 	if s.config.Vault.Publisher == nil || s.config.Vault.Witness == nil {
 		return
 	}

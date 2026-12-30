@@ -171,6 +171,22 @@ describe('a released workspace', () => {
     expect(await save(reader, p, sink, options())).toMatchObject({ saved: 2, problems: [], closed: [], stopped: '' });
   });
 
+  it('stays closed when the page closed it while it opened', async () => {
+    const { s, vault } = await closed();
+    release(vault);
+    const reader = new ReleasedReader(s, vault, 'workspace'), answer = fake.fetch;
+    for (const at of [/\/release$/, /\/feed/]) {
+      let once = true;
+      vi.stubGlobal('fetch', async (...a: Parameters<typeof answer>) => { const r = await answer(...a); if (once && at.test(String(a[0]))) { once = false; reader.close(); } return r; });
+      await expect(reader.open(vault)).rejects.toThrow(/closed/);
+      expect(once).toBe(false);
+      expect(() => reader.list('')).toThrow('Open the released workspace first');
+    }
+    vi.stubGlobal('fetch', answer);
+    await reader.open(vault);
+    expect(reader.all()).toHaveLength(3);
+  });
+
   it('takes no confirmation that an ordinary workspace takes', async () => {
     const { s, vault } = await closed(), reader = new ReleasedReader(s, vault, 'workspace');
     await expect(reader.acknowledge()).rejects.toThrow('takes no confirmation');

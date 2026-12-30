@@ -1968,7 +1968,8 @@ export class VaultSession {
   // the witnesses know. Unlike an open it only asks: no receipt, record entry, pin, kept history or
   // floor is written, and the workspace is not the open one afterwards, so nothing of this page can
   // write to it.
-  openReleased(vault: string, kind: VaultKind): Promise<void> {
+  // wanted throws once the page closed it: it is asked right before the WebAssembly begins.
+  openReleased(vault: string, kind: VaultKind, wanted: () => void): Promise<void> {
     this.identityOrigin();
     return this.locked(vault, async () => {
       this.failure = this.clock = null;
@@ -1977,11 +1978,12 @@ export class VaultSession {
       const founder = founderOf(records[0]), owner = this.pins().vaults[vault] ?? founder;
       if (owner.user !== founder.user || owner.fingerprint !== founder.fingerprint) throw new VaultRefused(RELEASED_FOUNDER);
       const { keys, recovery } = await this.readKeys(records, held);
-      const Config = { device: this.deviceId(), kind, invite: { vault, owner }, keys, recovery, witness_key: this.config.witness_key,
+      // The keys of members who came after the served records, too: they may have signed what this browser kept.
+      const Config = { device: this.deviceId(), kind, invite: { vault, owner }, keys: { ...held?.keys, ...keys }, recovery: { ...held?.recovery, ...recovery }, witness_key: this.config.witness_key,
         seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [] };
       const seen = this.seenRecord(false);
       try {
-        await this.recordLocked(() => this.b.wait('releasedOpen', { Config, Held: held?.records ?? [] }, this.releasedTransport(vault, records, head.log, seen)));
+        await this.recordLocked(() => { wanted(); return this.b.wait('releasedOpen', { Config, Held: held?.records ?? [] }, this.releasedTransport(vault, records, head.log, seen)); });
       } catch (e) {
         const why = this.ended(e);
         if (seen.signInAgain) throw new SignInAgain();

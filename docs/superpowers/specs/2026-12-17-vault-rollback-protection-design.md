@@ -830,7 +830,7 @@ devices. Nothing can be written.
 
 **Checked on every request.** KyDrive's own conditions each time. KyIdentity's answer for the person
 is reused for at most 5 seconds, counted from when the question was **sent**; requests at the same time share
-one question. The administrator is asked about when the release opens, not again.
+one question. An answer counts for the release it was asked for only: an old "no" never ends a new release. The administrator is asked about when the release opens, not again.
 
 - A loss that a check sees (no access, no longer a manager, a complete "no" from KyIdentity) **ends the
   release for good**. The end is stored in the database, so it holds on every replica.
@@ -849,7 +849,7 @@ browser, the account's record or the witness knows. A contradiction is still ref
 - the same log and sequence with another hash, against a pin, the record or the witness's checkpoint;
 - records this browser still holds that the served ones don't lead to;
 - a feed that names a cancelled write;
-- a witness that knows **less** than what is served: a release is for data that is behind the witness, never
+- a witness that knows **less** than what is served, of the members or of any epoch of the feed: a release is for data that is behind the witness, never
   ahead of it.
 
 A release asks for no fresh checkpoint, as nothing is written, and the checkpoint only says how far behind
@@ -867,8 +867,8 @@ afterwards as before.
 - A dishonest server can claim a release and show an old state to somebody who already had access to it.
 - A witness checkpoint names one head. If it is further than the served state, the browser can't tell from it alone whether
   that history leads through the served state, unless it holds the records between.
-- A browser compares the served feed with the one it kept only if it still has that one with its current
-  pin. Without it only the pin, the record and the witness's checkpoint stand against a fork.
+- A browser compares the served feed with the one it kept only if it still has that one, the records of the members
+  it was checked with, and the keys of those who signed a restart in it. Without them only the pin, the record and the witness's checkpoint stand against a fork.
 - The person needs their own key. Without it nothing can be read.
 - KyDrive sends no notice and can't prove that one went out. That the administrators were told, or that there is no
   other, is the word of the staff member, kept in the audit entry with their ID and the time, without addresses.

@@ -27,6 +27,8 @@ const ended = (e: unknown) => e instanceof HttpError && e.status === 404 && e.co
 
 export class ReleasedReader implements Source {
   private isOpen = false;
+  private opening = 0; // opens under way
+  private run = 0; // moves with every close, so an open that finishes after it stays closed
   constructor(private readonly session: VaultSession, private readonly vault: string, private readonly kind: VaultKind) {}
 
   get busy() { return this.session.busy; }
@@ -36,11 +38,22 @@ export class ReleasedReader implements Source {
   // open asks the server for the release each time, before anything of the older state is read.
   async open(vault: string) {
     this.close();
-    await this.reachable(vault);
-    await this.session.openReleased(vault, this.kind);
-    this.isOpen = true;
+    const run = this.run, wanted = () => { if (run !== this.run) throw new Error('The page was closed while the workspace opened.'); };
+    this.opening++;
+    try {
+      await this.reachable(vault);
+      wanted();
+      // A close before the WebAssembly begins is seen by wanted there, a later one by the WebAssembly.
+      await this.session.openReleased(vault, this.kind, wanted);
+      wanted();
+      this.isOpen = true;
+    } finally { this.opening--; }
   }
-  close() { if (this.isOpen) this.session.released.call('releasedClose'); this.isOpen = false; }
+  close() {
+    this.run++;
+    if (this.isOpen || this.opening) this.session.released.call('releasedClose');
+    this.isOpen = false;
+  }
   async loadTree() { /* open checked the files too */ }
 
   // Nothing about a released workspace can be answered with yes: what does not match is refused.
