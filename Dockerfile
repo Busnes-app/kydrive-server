@@ -20,7 +20,7 @@ RUN GOOS=js GOARCH=wasm CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflag
     && cmp wasm_exec.js "$(go env GOROOT)/lib/wasm/wasm_exec.js"
 
 # Build the React frontend. Builders run on the build host, so an arm64 image needs no emulation.
-FROM --platform=$BUILDPLATFORM node:26.15.0-alpine@sha256:df75aada7d777a1df91caffb68473c444bd6c9704280d878e6d66b4f638a58d3 AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend-builder
 WORKDIR /app/web
 COPY web/package*.json ./
 RUN npm ci
