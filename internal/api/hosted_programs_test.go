@@ -183,8 +183,107 @@ func TestHostedPlaintextLimitsDeviceLookups(t *testing.T) {
 	}
 }
 
+// noProgramRoutes are the routes no linked program is asked for on: they need a browser session or another
+// secret, are public, or don't exist on hosted. A program gets what somebody not signed in gets.
+var noProgramRoutes = strings.Split(strings.TrimSpace(`
+/
+GET /.well-known/assetlinks.json
+/api/
+/api/auth/change-password
+/api/auth/login
+/api/auth/logout
+/api/auth/me
+/api/auth/pow-challenge
+PUT /api/auth/preferences
+POST /api/auth/sso/keyring-binding
+/api/auth/step-up
+PUT /api/backup/bulk-retention
+POST /api/backup/deposit
+POST /api/backup/drill
+POST /api/backup/export-capsule
+POST /api/backup/pair-remote
+DELETE /api/backup/pairing
+POST /api/backup/pin-key
+PUT /api/backup/schedule
+GET /api/backup/status
+GET /api/devices
+POST /api/devices/approve
+GET /api/devices/pending-wipes
+POST /api/devices/phone-code
+GET /api/devices/tls-pin
+POST /api/devices/token
+DELETE /api/devices/{id}
+POST /api/devices/{id}/wipe
+GET /api/drive/
+POST /api/drive/
+PUT /api/drive/
+GET /api/drive/audit
+GET /api/drive/deleted-workspaces
+PUT /api/drive/device-policy
+GET /api/drive/directory
+GET /api/drive/erasure-status
+PUT /api/drive/guest-links-policy
+GET /api/drive/status
+GET /api/drive/trash-retention
+PUT /api/drive/trash-retention
+POST /api/drive/workspaces
+DELETE /api/drive/workspaces/{id}
+PUT /api/drive/workspaces/{id}/name
+PUT /api/drive/workspaces/{id}/quota
+POST /api/drive/workspaces/{id}/restore
+PUT /api/drive/workspaces/{id}/retention
+GET /api/export
+GET /api/export/workspaces
+GET /api/public-links
+POST /api/public-links
+GET /api/public-links/status
+POST /api/public-links/warnings/{id}/acknowledge
+DELETE /api/public-links/{id}
+POST /api/public-links/{id}/complete
+GET /api/public-links/{id}/upload
+PUT /api/public-links/{id}/upload
+GET /api/public/{id}
+GET /api/public/{id}/content
+/api/settings
+GET /api/settings/kypost
+GET /api/settings/rate-limit-networks
+PUT /api/settings/rate-limit-networks
+/api/settings/theme
+POST /api/sso/kysignon/backchannel-logout
+/api/sso/kysignon/callback
+/api/sso/kysignon/login
+POST /api/sso/kysignon/native/binding
+POST /api/sso/kysignon/native/exchange
+POST /api/sso/kysignon/native/start
+POST /api/sso/kysignon/start
+/api/sso/kysignon/sync
+POST /api/sso/route
+GET /api/staff/public-links
+POST /api/staff/public-links/takedown
+GET /api/staff/public-strikes
+POST /api/staff/public-strikes
+POST /api/staff/public-strikes/{id}/restore
+GET /api/suite/apps
+POST /api/suite/kypost/status
+POST /api/vault-browser/token
+POST /api/vault-relay/check
+GET /api/vault-relay/checkpoint
+PUT /api/vault-relay/checkpoint
+POST /api/vault-relay/gateway
+GET /api/vault-seen-witness/{log}
+POST /api/vault-seen-witness/{log}
+GET /api/vault/config
+GET /auth/android/callback
+GET /healthz
+GET /livez
+GET /readyz
+/scim/
+GET /whiteboard.html
+`), "\n")
+
 // TestHostedRefusesProgramsEverywhere asks for every registered route with a program linked before to
-// a workspace with encrypted files. It gets its refusal, or what somebody not signed in gets.
+// a workspace with encrypted files. It gets its refusal from each but noProgramRoutes, so a route that
+// stops looking at the link fails here, and a new one is refused or named above.
 func TestHostedRefusesProgramsEverywhere(t *testing.T) {
 	v := newExportVault(t)
 	files, err := filepath.Glob("*.go")
@@ -193,7 +292,10 @@ func TestHostedRefusesProgramsEverywhere(t *testing.T) {
 	}
 	fill := strings.NewReplacer("{id}", v.head.Vault, "{file}", v.file, "{item}", v.file, "{revision}", "1", "{user}", "usr_upmgr", "{log}", v.receipts[0].Log, "{$}", "")
 	param := regexp.MustCompile(`\{[^}]+\}`)
-	refused := 0
+	named := map[string]bool{}
+	for _, route := range noProgramRoutes {
+		named[route] = false
+	}
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
@@ -213,15 +315,22 @@ func TestHostedRefusesProgramsEverywhere(t *testing.T) {
 				body = `{}`
 			}
 			w := serve(v.srv, v.mgrA.request(method, path, []byte(body), "KyDrive-Vault", v.head.Vault))
-			if w.Code == http.StatusUnauthorized && strings.TrimSpace(w.Body.String()) == programRefusal {
-				refused++
-			} else if nobody := send(t, v.srv, method, path, body, nil, ""); w.Code != nobody.Code || w.Code != http.StatusFound && w.Body.String() != nobody.Body.String() {
-				t.Errorf("%s: %d %.200s", m[1], w.Code, w.Body)
+			if _, ok := named[m[1]]; !ok {
+				if w.Code != http.StatusUnauthorized || strings.TrimSpace(w.Body.String()) != programRefusal {
+					t.Errorf("%s: %d %.200s, want the refusal", m[1], w.Code, w.Body)
+				}
+				continue
+			}
+			named[m[1]] = true
+			if nobody := send(t, v.srv, method, path, body, nil, ""); w.Code != nobody.Code || w.Code != http.StatusFound && w.Body.String() != nobody.Body.String() {
+				t.Errorf("%s: %d %.200s, want the answer without a sign-in", m[1], w.Code, w.Body)
 			}
 		}
 	}
-	if refused < 90 {
-		t.Fatalf("only %d routes gave the refusal", refused)
+	for route, seen := range named {
+		if !seen {
+			t.Errorf("%s is no route", route)
+		}
 	}
 }
 

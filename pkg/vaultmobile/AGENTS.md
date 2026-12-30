@@ -30,7 +30,8 @@ opened files.
   verified recovery chain leads from it to the key this phone holds. The records don't name the workspace, so
   the outcome stays `Reduced`, a question, until `ConfirmReduced`, also when the record or the phone knows the
   vault already. The founder, the members' keys and which vault it is are pinned by that answer and not before.
-  The heads the check saw are kept at once: they only ever refuse an older state of that same vault.
+  The heads the check saw are kept at once, on the phone and in the account's record, where the vault
+  takes one of its 256 places for good (spec §4.4, known limit 4).
 - `device_revoked` is reported only when `GET /api/drive/device` and `GET /api/vault/account` both say it, and
   `Outcome.Wipe` only when both ask for it. Every other code, `device_wipe_pending` too, deletes nothing.
 - `sign_in_again` is the outcome also when KyDrive itself refuses a request because the sign-in is over. Like
