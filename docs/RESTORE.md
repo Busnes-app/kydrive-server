@@ -404,11 +404,71 @@ whose account and access to the workspace are live now:
 - **To the managers in the restored list:** also the file list, with encrypted names and the versions'
   sizes and times, because only a manager can open the folder. In a folder that people share with each
   other every member gets it, but only once the list of members is confirmed.
-- **To nobody:** file content, through any route.
+- **To nobody:** file content, through any route, except to one manager during a release (below).
 
 Somebody who was removed from the folder after the backup, but still has access to the workspace, is in
 the restored list too. They get what they could already read at the time of the backup, and nothing
 newer. This ends when the later records are back, or when the folder has been opened and they are removed again.
+
+**If no browser saw the last changes of the members**, nobody can open the folder again: every
+manager's browser says that the members changed after the backup, and it stays so. First ask everybody
+who used the folder after the backup to open it once, in the browser they used then. Only if that
+doesn't help, KyDrive's staff can release the folder to **one manager for at most 24 hours**. That manager
+saves its files on a computer and puts them into a new workspace. Nothing else opens: no other person,
+no linked computer or phone, no link, and nobody can write to the folder.
+
+1. An administrator of the organisation names the manager who will save the files, and confirms the
+   person through a channel you trust. **Ask whether this person was removed from the folder, or was made
+   less than a manager, after the backup.** KyDrive can't see that: the restored data still says manager.
+2. Both must be in order at KyIdentity now, the administrator as an administrator of this
+   organisation and the manager as somebody who may open KyDrive. If KyIdentity was restored too, release its own
+   hold on the organisation first. KyDrive asks for itself and refuses without a complete answer.
+3. Look at what is closed: `GET /api/staff/vault-releases` names each closed vault with its workspace and
+   its managers' account IDs. The staff routes take the organisation in `X-Ky-Org`.
+4. Choose the end: at most 24 hours after you open the release, so leave time for this step. Then write to
+   **all** active administrators of the organisation. Take the list and the addresses from KyIdentity, never from
+   the person who asks for the release. Use this text, with no names of files or folders:
+
+   > After a restore, the encrypted workspace <workspace ID> of your organisation can't be opened any more.
+   > <Administrator> confirmed that <manager> may save its files. Until <date, time and time zone>, <manager> can
+   > read the files in it as they were at the time of the backup, and save them on a computer, where they are no
+   > longer encrypted. If this is not right, write to <staff address> at once and we end it.
+
+   If the manager is the organisation's **only** active administrator, there is nobody else to tell. Record that in
+   step 5 instead.
+5. Open the release: `POST /api/staff/vault-releases` with `{"vault", "user", "confirmed_by", "reason",
+   "until", "administrators"}`. `until` is the end the notice names, such as `2027-01-31T15:00:00Z`.
+   `administrators` is `"told"` once the notice has gone to all of them, or `"only_the_manager"`. `user` is the manager's KyDrive account ID, `confirmed_by` the
+   administrator's KyIdentity subject. The reason is for you, for example a ticket number; put no names of files in it.
+   It needs a confirmation at KyIdentity from the last five minutes.
+6. The new workspace needs room beside the old one, which still counts. If the organisation's storage
+   isn't enough, **write down the old limit, the new one and the reason**, then raise it the usual way.
+7. The manager opens the workspace in the web app and chooses **Save the files**. The page explains
+   what it means before it opens anything. They need their own encryption key: without it nobody can help. Then
+   they compare the list of files that were not saved, make a new workspace, choose its members one by one,
+   and upload the files.
+8. If the time isn't enough, open a new release (all steps from 2). What was already saved is skipped if the
+   page stayed open. After a reload the download starts from the beginning.
+9. `POST /api/staff/vault-releases/{id}/revoke` ends a release at once, also a download under way. A release ends by
+   itself at its end time, when the manager loses the role or the access, and with the next restore.
+
+| Answer | Meaning |
+|---|---|
+| 409 `administrator_refused` | KyIdentity doesn't name them as an active administrator of this organisation |
+| 409 `person_refused` | the manager may not open KyDrive now |
+| 503 `directory_unavailable` | KyIdentity gave no complete answer. Nothing was released; try again |
+| 403 without `step_up_required` | KyDrive's data doesn't list the person as a manager of this workspace |
+| other 409 | the text says which: the workspace isn't closed, a release is open already, the end isn't within the next 24 hours, or `only_the_manager` although another administrator confirmed |
+
+**The old workspace stays stored**, closed, and nobody can delete it on its own yet. It goes when the
+organisation is deleted. Leave the raised limit as it is until then.
+
+**What a release can't prevent:** if the administrator confirms the wrong person, that person can read what they
+could read at the time of the backup, and keep a copy of it. The audit log keeps who opened the release, until when, who confirmed
+it and for whom, as IDs, with the time and what staff recorded about the notice.
+
+**KyDrive can't prove that the notice went out.** It sends none itself. It refuses a release without the staff
+member's word, and keeps that word with their ID, but it checks neither the mail nor who got it.
 
 **A workspace whose encrypted folder isn't in the backup** is refused in every browser that has shown the folder
 before: "This isn't the encrypted folder this browser knows". Find out first whether a later backup has it.

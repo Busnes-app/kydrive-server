@@ -35,6 +35,7 @@ type fakeKySignOn struct {
 	orgFeed    http.HandlerFunc // answers /api/suite/orgs instead of orgs, when set
 	groupFeed  http.HandlerFunc
 	access     http.HandlerFunc // answers /api/suite/apps, else 404
+	standing   http.HandlerFunc // answers /api/suite/standing, else 404
 
 	erased     string                          // the /api/suite/erased answer (its entries after since), else none
 	erasedFeed func(since, limit int64) string // the /api/suite/erased answer, when set
@@ -101,6 +102,12 @@ func newFakeKySignOn(t *testing.T) *fakeKySignOn {
 				return
 			}
 			f.access(w, r)
+		case "/api/suite/standing":
+			if f.standing == nil {
+				http.NotFound(w, r)
+				return
+			}
+			f.standing(w, r)
 		case "/api/suite/erased":
 			f.asked = append(f.asked, r.URL.Query().Get("since"))
 			since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)

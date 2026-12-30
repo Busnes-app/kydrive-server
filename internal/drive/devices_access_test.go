@@ -25,7 +25,7 @@ var (
 		// Device-only vault routes. Membership writes also verify the vault manager's signature.
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault", "GiveVaultKeys",
 		"CommitVaultRecovery", "ResealVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
-		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding",
+		"WriteVaultVersion", "ReadVaultVersion", "ReadReleasedVersion", "UserVaultRelease", "OtherVaultRelease", "BindVaultEditor", "VaultEditorBinding",
 		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault",
 		"MakePeopleFolder", "PeopleFolders", "PeopleFolderMembers", "RenamePeopleFolder", "LeavePeopleFolder", "SetPeopleFolderDeleted",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",
@@ -50,7 +50,7 @@ var (
 		"PausedAccounts", "ReconcileSuiteGroups", "ServiceToken", "SweepOrphans",
 		// Public links: browser-session, anonymous, staff and retention routes only; creating one
 		// is refused above.
-		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "FirstPaymentsRead", "RecordFirstPayment", "RecordFirstPayments", "RecordStrike", "RestoreStrike", "RevokePublicLink", "StaffPublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
+		"AcknowledgeStrike", "AppendPublicLink", "CompletePublicLink", "OpenPublicLink", "PublicLinkInfo", "PublicLinkUpload", "PublicLinks", "PublicSharing", "FirstPaymentsRead", "RecordFirstPayment", "RecordFirstPayments", "RecordStrike", "RestoreStrike", "OpenVaultRelease", "RevokeVaultRelease", "StaffVaultReleases", "VaultReleaseSubject", "SweepVaultReleases", "DirectoryEndsRelease", "RevokePublicLink", "StaffPublicLink", "StaffPublicLinks", "Strikes", "SweepPublicLinks", "TakeDown",
 		// KyPost's signed routes and ticket uploads.
 		"ExpireTickets", "IssueTicket", "PeerFree", "PeerSetting", "Ticket", "TicketUpload",
 	}

@@ -837,6 +837,7 @@ UNION SELECT id FROM drive_public_links WHERE owner=?1 AND org_id=?2) x WHERE 1=
 		{"", `DELETE FROM drive_upload_sessions WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_upload_receipts WHERE owner=?1 AND workspace IN (SELECT id FROM drive_workspaces WHERE org_id=?2)`},
 		{"", `DELETE FROM drive_vault_uploads WHERE owner=?1 AND org_id=?2`},
+		{"", `DELETE FROM drive_vault_releases WHERE user_id=?1 AND org_id=?2`},
 		{"", `DELETE FROM drive_vault_usage WHERE user_id=?1 AND org_id=?2`},                                          // their share of the allowance; the org's own row keeps the sum
 		{"", `UPDATE drive_vault_recovery SET recovery_copy=NULL,keyring_envelope='' WHERE user_id=?1 AND org_id=?2`}, // dropUnnamedKey below takes the public rest
 		{"", `DELETE FROM drive_link_users WHERE user_id=?1`},

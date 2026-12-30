@@ -276,6 +276,8 @@ const ELSEWHERE = 'This browser knows this encrypted folder in another workspace
 const NO_KEY = 'Your account has no encryption key on the server, so its encrypted files can\'t be opened here. Write to support.';
 const MEMBERS_OLDER = 'This workspace\'s list of members is older than this browser has seen. The server may have been changed. Do not add files; tell your administrator.';
 const RESTORE_PENDING = 'This workspace was restored from a backup. It is read-only until a manager of the workspace opens it to finish the restore.';
+// RELEASED_FOUNDER: as PinChanged's, for a released workspace, which no confirmation opens.
+const RELEASED_FOUNDER = 'This workspace\'s encrypted history does not start from the key this browser saw first. Someone may have replaced it. It is not opened; tell your administrator.';
 // RESTORE_CLOSED: a hosted server gives out nothing of a restored vault before that (409).
 export const RESTORE_CLOSED = 'This workspace was restored from a backup. It stays closed until a manager of the workspace opens it. Then it opens here too.';
 // EXPORT_CLOSED is the same to an export-only sign-in: nobody can open it again while the organization is stopped.
@@ -366,6 +368,9 @@ async function together<T>(work: Promise<T>[]): Promise<T[]> {
 
 // VaultRefused is a vault the rollback check closed: nothing is shown, and what was goes.
 export class VaultRefused extends Error {}
+// MembersAhead: the witness knows later member changes than this server and this browser do. For such a
+// workspace alone the page asks whether staff released it (ReleasedFiles.tsx).
+export class MembersAhead extends VaultRefused {}
 // OtherVaultShown: the server gives workspace another vault than the one this browser knows there,
 // or none (now is '').
 export class OtherVaultShown extends VaultRefused {
@@ -1530,7 +1535,7 @@ export class VaultSession {
     // Members changed since the records were read, or in changes a restore lost: reading again tells.
     if (checkpoint.head.sequence > verified.sequence) {
       if (!retried) return this.openHistory(vault, true);
-      throw new VaultRefused(MEMBERS_CHANGED);
+      throw new MembersAhead(MEMBERS_CHANGED);
     }
     // From here to the save nothing awaits: the pin is read again (another tab may have opened a
     // newer head meanwhile), the WebAssembly refuses a history without it, and the head saved
@@ -1553,7 +1558,7 @@ export class VaultSession {
       }
       if (!retried) return this.openHistory(vault, true);
       this.close();
-      throw new VaultRefused(MEMBERS_OLDER);
+      throw new MembersAhead(MEMBERS_OLDER);
     }
     // A key can be replaced, and its chain grow, without a new record.
     const moved = Object.keys(chains).some(user => chains[user].length !== held?.chains?.[user]?.length);
@@ -1948,13 +1953,81 @@ export class VaultSession {
   // seenRecord is the account's record through KyDrive's relay. The seen-heads witness is optional.
   // While something is being saved it waits out a 429 or 503 itself, so its requests go through ask.
   // Else its limited says that a limit is why it has no answer (again).
-  private seenRecord(): SeenRecord {
+  // tells: it may give that witness the receipts it lacks; a page that only asks gets a refusal instead.
+  private seenRecord(tells = true): SeenRecord {
     const noted = async (asked: Promise<Response>) => { const r = await asked; if (r.status === 429 && !spent.has(r)) seen.limited = r; return r; };
     const seen: SeenRecord = new SeenRecord(this.b, this.identityOrigin(), (method, path, body, extra) => noted(this.ask(method, path, body, extra)),
-      this.config.seen_witness_key ? (method, log, body) => noted(this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body)) : null, this.seenToken,
+      this.config.seen_witness_key ? (method, log, body) => method === 'POST' && !tells ? Promise.resolve(new Response(null, { status: 403 })) : noted(this.request(method, `/api/vault-seen-witness/${encodeURIComponent(log)}`, body)) : null, this.seenToken,
       new Patience(undefined, () => this.writing > 0, () => { this.crowded++; seen.limited = null; }));
     return seen;
   }
+
+  // openReleased checks and opens the older state of a workspace that stays closed after a restore
+  // (rollback spec §5.4), for released.ts, which asked the server for the release first. It reads by the
+  // ordinary routes and the WebAssembly compares what it gets with all that this browser, its record and
+  // the witnesses know. Unlike an open it only asks: no receipt, record entry, pin, kept history or
+  // floor is written, and the workspace is not the open one afterwards, so nothing of this page can
+  // write to it.
+  // wanted throws once the page closed it: it is asked right before the WebAssembly begins.
+  openReleased(vault: string, kind: VaultKind, wanted: () => void): Promise<void> {
+    this.identityOrigin();
+    return this.locked(vault, async () => {
+      this.failure = this.clock = null;
+      const { records, head } = await this.readRecords(vault);
+      const held = await this.held.get(this.user, vault).catch(() => null) as History<VaultRecord, Key> | null | undefined;
+      const founder = founderOf(records[0]), owner = this.pins().vaults[vault] ?? founder;
+      if (owner.user !== founder.user || owner.fingerprint !== founder.fingerprint) throw new VaultRefused(RELEASED_FOUNDER);
+      const { keys, recovery } = await this.readKeys(records, held);
+      // The keys of members who came after the served records, too: they may have signed what this browser kept.
+      const Config = { device: this.deviceId(), kind, invite: { vault, owner }, keys: { ...held?.keys, ...keys }, recovery: { ...held?.recovery, ...recovery }, witness_key: this.config.witness_key,
+        seen_witness_key: this.config.seen_witness_key ?? '', deployment: this.config.deployment ?? '', notice_keys: this.config.notice_keys ?? [] };
+      const seen = this.seenRecord(false);
+      try {
+        await this.recordLocked(() => { wanted(); return this.b.wait('releasedOpen', { Config, Held: held?.records ?? [] }, this.releasedTransport(vault, records, head.log, seen)); });
+      } catch (e) {
+        const why = this.ended(e);
+        if (seen.signInAgain) throw new SignInAgain();
+        // Words of the WebAssembly: what it found wrong with this one workspace.
+        throw why === e && !(e instanceof ClockWrong) ? new VaultRefused((e as Error).message) : why;
+      }
+    });
+  }
+
+  // releasedTransport answers the device with GET requests only.
+  private releasedTransport(vault: string, records: VaultRecord[], log: string, seen: SeenRecord): Transport {
+    const kept = <T,>(work: (arg: string) => Promise<T>) => async (arg: string) => {
+      try { return JSON.stringify(await work(arg)); } catch (e) { this.failure = e; throw e; }
+    };
+    const never = async () => { throw new Error('A released workspace is only read.'); };
+    let entries: unknown[] = [], next: number | null = 0;
+    const part = async () => {
+      while (!entries.length && next !== null) ({ entries, next } = await this.feedPage(vault, next));
+      await turn();
+      const out = entries.slice(0, FEED_PART);
+      entries = entries.slice(FEED_PART);
+      return out;
+    };
+    return {
+      membership: kept(async () => ({ records, checkpoint: await this.checkpoint(vault, log) })),
+      feed: kept(async () => ({ entries: await part(), whole: true })),
+      moreFeed: kept(async () => ({ entries: await part() })),
+      checkpoint: kept(async arg => { const cp = await this.known(vault, JSON.parse(arg) as string); return cp ? { checkpoint: cp } : {}; }),
+      seenHeads: arg => seen.heads(arg),
+      seenCheckpoint: arg => seen.checkpoint(arg),
+      notice: async () => JSON.stringify({ notice: null }),
+      // The feed this browser stored at an earlier open, sealed. It is bytes, not JSON.
+      knownFeed: (async () => await stored(this.user, vault, this.mark)) as unknown as Transport[string],
+      cancel: never, putSeen: never,
+    };
+  }
+
+  // released is all else that released.ts may do: ask, and use the WebAssembly's actions for a released
+  // workspace.
+  readonly released = {
+    get: (path: string): Promise<Response> => this.request('GET', path),
+    call: <T,>(action: 'releasedList' | 'releasedOpenBegin' | 'releasedClose' | 'openEnd' | 'streamClose', input: unknown = null): T => this.b.call<T>(action, input),
+    open: (handle: number, piece: Uint8Array): Uint8Array => this.b.bytes('openWrite', handle, piece),
+  };
 
   // deviceConfig is the device's own configuration (pkg/vaultclient/vaulttest Config); the
   // WebAssembly adds the account and its keys.

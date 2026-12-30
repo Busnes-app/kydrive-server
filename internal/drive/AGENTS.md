@@ -387,6 +387,10 @@ Own drive schema and domain operations over the application's database and blob 
   `vaultContentScope`. Records, receipts and notices stay open, as repair needs them, and the feed
   for managers alone (`VaultFeed`); `VaultRecords` asks for live workspace access as always. The relay check refuses either mark in both
   modes. A self-hosted vault stays readable: one without a manager would never open again.
+- `vault_releases.go` (schema 69, rollback spec §5.4) is the one way past `vaultReadable`: `ReadReleasedVersion`,
+  for the person of an open release, to read only. No other read may ask for a release. The release's restore marks must
+  still be the vault's, and access and the manager role are checked at each read; a loss ends it in the
+  database (`endRelease`), an error doesn't. KyIdentity's part is the caller's (`internal/api`).
 - `fence.go` is what `kydrive-server fence-restored-database` reads (report, witness comparison,
   clocks, other sessions, `RestoredFenceSetting`). Only a later head or epoch at the witness is proof
   of a restore; another history is reported apart. A restore's label holds until a server starts: `FenceStands` looks for the

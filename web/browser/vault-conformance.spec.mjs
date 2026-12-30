@@ -49,10 +49,11 @@ async function run(page, pattern) {
 test('vault rollback conformance in browser storage', async ({ page }, info) => {
   test.skip(info.project.name !== 'light-1280', 'one run is enough');
   test.setTimeout(240000);
-  const { code, log } = await run(page, '^TestWeb(Conformance|ReadOnly)$');
+  const { code, log } = await run(page, '^(TestWeb(Conformance|ReadOnly)|TestReleasedInTheBrowser)$');
   expect(code, log).toBe(0);
   expect(log).toContain('--- PASS: TestWebConformance');
   expect(log).toContain('--- PASS: TestWebReadOnly');
+  expect(log).toContain('--- PASS: TestReleasedInTheBrowser');
   expect(log).not.toContain('--- SKIP');
 });
 

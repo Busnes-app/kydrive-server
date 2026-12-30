@@ -17,6 +17,7 @@ import (
 
 func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("GET /api/vault/config", s.requireAuthenticated(s.vaultWebConfig))
+	s.staffReleaseRoutes()
 	if s.config.Vault.Publisher == nil || s.config.Vault.Witness == nil {
 		return
 	}
@@ -54,6 +55,7 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("PUT /api/vaults/{id}/workspace", s.vaultDevice(s.bindVaultWorkspace))
 	s.mux.HandleFunc("GET /api/vaults/{id}/workspace-members", readOnly(s.vaultDevice(s.vaultWorkspaceMembers)))
 	s.peopleFolderRoutes()
+	s.vaultReleaseRoutes()
 	s.mux.HandleFunc("POST /api/vault-recovery", s.vaultDevice(s.commitVaultRecovery))
 	s.mux.HandleFunc("PUT /api/vault-keyring-envelope", s.requireAuthenticated(s.vaultDevice(s.resealVaultRecovery)))
 	s.mux.HandleFunc("GET /api/vault-recovery", readOnly(s.vaultRead(s.vaultRecoveryCopy)))

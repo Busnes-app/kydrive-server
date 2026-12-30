@@ -45,39 +45,57 @@ func vaultAccess(ctx context.Context, q queryer, user, id string, need int) (vau
 	if need >= roleRank[vault.Editor] {
 		principal = vaultPrincipal
 	}
-	org, err := principal(ctx, q, user)
+	a, err := vaultStanding(ctx, q, user, id, principal)
 	if err != nil {
 		return vault.Record{}, vault.Head{}, err
+	}
+	if a.rank < need {
+		return vault.Record{}, vault.Head{}, vault.ErrDenied
+	}
+	if need >= roleRank[vault.Editor] {
+		if err := vaultWritable(ctx, q, a.record.Org, id); err != nil {
+			return vault.Record{}, vault.Head{}, err
+		}
+		if a.keyChange {
+			return vault.Record{}, vault.Head{}, vault.ErrKeyChange
+		}
+	}
+	return a.record, a.head, nil
+}
+
+// vaultRole is what a member may do in a vault: rank is their role, capped by their workspace role.
+type vaultRole struct {
+	record    vault.Record
+	head      vault.Head
+	rank      int
+	keyChange bool // a people folder waits for new keys
+}
+
+// vaultStanding is the vaultRole of a member that principal admits, a closed vault's too: what they
+// may read there is the caller's to decide.
+func vaultStanding(ctx context.Context, q queryer, user, id string, principal func(context.Context, queryer, string) (string, error)) (vaultRole, error) {
+	org, err := principal(ctx, q, user)
+	if err != nil {
+		return vaultRole{}, err
 	}
 	head, state, err := vaultHead(ctx, q, org, id)
 	if err != nil {
-		return vault.Record{}, vault.Head{}, err
+		return vaultRole{}, err
 	}
 	member, found := state.State.Member(user)
 	if !found {
-		return vault.Record{}, vault.Head{}, vault.ErrMissing
+		return vaultRole{}, vault.ErrMissing
 	}
 	// Before the role: a folder they left, or a deleted one, is missing for everybody.
 	due, err := peopleMember(ctx, q, org, id, user)
 	if err != nil {
-		return vault.Record{}, vault.Head{}, err
+		return vaultRole{}, err
 	}
 	ceiling, err := vaultCeiling(ctx, q, org, id, user)
 	if err != nil {
-		return vault.Record{}, vault.Head{}, err
+		return vaultRole{}, err
 	}
-	if min(roleRank[member.Role], ceiling) < need {
-		return vault.Record{}, vault.Head{}, vault.ErrDenied
-	}
-	if need >= roleRank[vault.Editor] {
-		if err := vaultWritable(ctx, q, org, id); err != nil {
-			return vault.Record{}, vault.Head{}, err
-		}
-		if due {
-			return vault.Record{}, vault.Head{}, vault.ErrKeyChange
-		}
-	}
-	return state, head, nil
+	return vaultRole{record: state, head: head, rank: min(roleRank[member.Role], ceiling), keyChange: due}, nil
 }
 
 // VaultWitnessLog lets user ask the witness about log as one of vault id: the log of its members,
@@ -557,18 +575,27 @@ func (s *Store) vaultFits(ctx context.Context, tx *sql.Tx, org, id string, extra
 }
 
 func (s *Store) ReadVaultVersion(ctx context.Context, st objects.Store, user, id, file string, number int64) (io.ReadSeekCloser, vault.Revision, error) {
+	return s.readVersion(ctx, st, user, id, file, number, func(tx *sql.Tx) (string, error) {
+		record, _, err := s.vaultContentScope(ctx, tx, user, id)
+		return record.Org, err
+	})
+}
+
+// readVersion opens a version, the latest for number 0, in the org scope answers: scope is what refuses
+// whoever may not read it, in the transaction that reads.
+func (s *Store) readVersion(ctx context.Context, st objects.Store, user, id, file string, number int64, scope func(*sql.Tx) (string, error)) (io.ReadSeekCloser, vault.Revision, error) {
 	var r vault.Revision
 	var blob string
 	var size int64
 	if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		r, blob, size = vault.Revision{}, "", 0
-		record, _, err := s.vaultContentScope(ctx, tx, user, id)
+		org, err := scope(tx)
 		if err != nil {
 			return err
 		}
 		var manifest string
 		err = tx.QueryRowContext(ctx, `SELECT blob,size,manifest FROM drive_vault_versions WHERE org_id=? AND vault_id=? AND file_id=?
-AND (?=0 OR revision=?) ORDER BY revision DESC LIMIT 1`, record.Org, id, file, number, number).Scan(&blob, &size, &manifest)
+AND (?=0 OR revision=?) ORDER BY revision DESC LIMIT 1`, org, id, file, number, number).Scan(&blob, &size, &manifest)
 		if errors.Is(err, sql.ErrNoRows) {
 			return vault.ErrMissing
 		}

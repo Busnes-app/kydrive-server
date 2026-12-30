@@ -156,6 +156,18 @@ func (b *Session) ReadRevision(in RevisionRead) ([]byte, error) {
 // size and digest against in.Body, and returns the generation's vault key. The date comes last: a
 // manifest that is wrong is told as that, whatever the clock shows.
 func (b *Session) revisionKey(in RevisionRead, whole bool) (*age.HybridIdentity, error) {
+	key, err := b.undatedRevisionKey(in, whole)
+	if err == nil {
+		err = b.checkpointAge()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+// undatedRevisionKey is revisionKey without the checkpoint's date.
+func (b *Session) undatedRevisionKey(in RevisionRead, whole bool) (*age.HybridIdentity, error) {
 	doc, err := b.undatedDocument(in.File, false)
 	if err != nil {
 		return nil, err
@@ -173,14 +185,7 @@ func (b *Session) revisionKey(in RevisionRead, whole bool) (*age.HybridIdentity,
 		err != nil || revision.Verify(public) != nil {
 		return nil, errors.New("The vault revision signer or head did not verify")
 	}
-	key, err := b.generationIdentity(revision.Generation)
-	if err == nil {
-		err = b.checkpointAge()
-	}
-	if err != nil {
-		return nil, err
-	}
-	return key, nil
+	return b.generationIdentity(revision.Generation)
 }
 
 // generationIdentity returns the vault key of a verified generation, walking previous back

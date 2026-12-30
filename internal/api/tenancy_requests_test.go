@@ -3,10 +3,12 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -254,6 +256,10 @@ func TestCrossOrgAdminRequests(t *testing.T) {
 				}
 			}
 			call := func(user, org, id string) *httptest.ResponseRecorder {
+				if route == "POST /api/staff/vault-releases" { // names its workspace in the body
+					body = fmt.Sprintf(`{"vault":%q,"user":"b1","confirmed_by":"b2","reason":"ticket","until":%q,"administrators":"told"}`,
+						id, time.Now().Add(time.Hour).Format(time.RFC3339))
+				}
 				return m.callBody(user, org, method, pathParam.ReplaceAllString(path, id), body)
 			}
 			memberStatus := 403

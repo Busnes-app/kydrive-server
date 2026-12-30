@@ -9,6 +9,18 @@ import { histories } from './history';
 // at a time. Nothing is skipped in silence: what is not saved, or saved under another name, is in
 // the Report. No dates: the server keeps none for encrypted files.
 
+// Source is what a download reads from: the page's session, or a released workspace (released.ts).
+export type Source = {
+  readonly busy: number;
+  expectVault(workspace: string, vault: string, kind?: VaultKind): void;
+  open(vault: string): Promise<unknown>; loadTree(): Promise<unknown>;
+  acknowledge(ack: string): Promise<unknown>; acceptKey(user: string, fingerprint: string): void; recheck(vault: string): Promise<unknown>;
+  assurance(): { reduced: boolean }; confirmReduced(): void;
+  list(parent: string): Item[]; all(): Item[];
+  read(vault: string, item: Item, write: (piece: Uint8Array) => Promise<void>): Promise<void>;
+  reachable(vault: string): Promise<void>;
+};
+
 // kind is what the vault is opened as (VaultSession.expectVault).
 // accepted holds the questions (Problem.ask) the person answered with yes for it.
 export type Place = { workspace: string; vault: string; kind?: VaultKind; name: string; accepted?: string[] };
@@ -22,8 +34,8 @@ export type Problem = { path: string; reason: string; vault?: string; ask?: stri
 // keeps no answer. roots names the vault of each workspace's own folder; limit is plan's.
 export type Plan = { roots: Record<string, string>; limit: number; files: Wanted[]; folders: string[][]; size: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; places: Record<string, Place> };
 // Report: stopped says why the download ended early ('' when it went through every file); signIn: a new
-// sign-in goes on.
-export type Report = { signIn?: boolean; saved: number; earlier: number; total: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; stopped: string };
+// sign-in goes on; each: problems names the files not reached too.
+export type Report = { signIn?: boolean; saved: number; earlier: number; total: number; problems: Problem[]; closed: Problem[]; renamed: { from: string; to: string }[]; stopped: string; each?: boolean };
 // Done is what an earlier download saved: the version, and where, by vault and file. It is kept in
 // this browser, so that a stopped download goes on instead of starting over.
 export type Done = Record<string, { latest: number; path: string[] }>;
@@ -104,7 +116,7 @@ const final = (e: unknown): Stopped | null => removedDevice(e) ? new Stopped(REM
 
 // patient does work again until the server takes it: for OUTAGE in all, turns counts how far that
 // is. It says whether it had to wait. Any other failure of work is the caller's.
-async function patient(s: VaultSession, work: () => Promise<unknown>, o: Pause, turns = { n: 0 }): Promise<boolean> {
+async function patient(s: Source, work: () => Promise<unknown>, o: Pause, turns = { n: 0 }): Promise<boolean> {
   const wait = o.wait ?? (async seconds => { for (let n = seconds * 4; n > 0 && !o.stopped(); n--) await new Promise(r => setTimeout(r, 250)); });
   for (let waited = false; ; waited = true) {
     const before = s.busy;
@@ -127,10 +139,10 @@ const question = (e: unknown) => e instanceof AckRequired ? e.ack : e instanceof
 const refused = (place: Place, e: unknown): Problem => { const ask = question(e); return { path: place.name, reason: called(place, text(e)), ...(ask && { vault: place.vault, ask }) }; };
 // enter opens a place's vault, if it is the one this browser knows there, past the questions the person
 // answered with yes, each once.
-const enter = async (s: VaultSession, { workspace, vault, kind, accepted = [] }: Place) => {
+const enter = async (s: Source, { workspace, vault, kind, accepted = [] }: Place) => {
   s.expectVault(workspace, vault, kind);
   const left = new Set(accepted), open = async () => { await s.open(vault); await s.loadTree(); };
-  for (let go = open; ;) try { await go(); return; } catch (e) {
+  for (let go: () => Promise<unknown> = open; ;) try { await go(); return; } catch (e) {
     if (!left.delete(question(e))) throw e;
     go = open;
     if (e instanceof AckRequired) go = () => s.acknowledge(e.ack);
@@ -141,7 +153,7 @@ const enter = async (s: VaultSession, { workspace, vault, kind, accepted = [] }:
 // sure is false for a place whose files have nothing earlier here to be compared with, until the person
 // said yes to that. The files view asks before it shows such a workspace; so nothing is saved from it
 // unasked either.
-const sure = (s: VaultSession, place: Place) => {
+const sure = (s: Source, place: Place) => {
   if (!s.assurance().reduced) return true;
   if (!place.accepted?.includes('unknown')) return false;
   s.confirmReduced();
@@ -152,7 +164,7 @@ const unsure = (place: Place): Problem => ({ path: place.name, reason: UNKNOWN, 
 
 // plan opens each place and lists what will be saved. limit is the largest file this browser saves.
 // had is what earlier downloads saved: a workspace keeps the folder it got there, and no other gets that one.
-export async function plan(s: VaultSession, places: Place[], limit: number, o: Pause, had: Done = {}): Promise<Plan> {
+export async function plan(s: Source, places: Place[], limit: number, o: Pause, had: Done = {}): Promise<Plan> {
   const earlier = Object.entries(had).map(([k, d]) => ({ vault: vaultOf(k), root: folded(d.path[0]) }));
   const out: Plan = { roots: {}, limit, files: [], folders: [], size: 0, problems: [], closed: [], renamed: [], places: Object.fromEntries(places.map(p => [p.vault, p])) }, roots = new Set<string>(), turns = { n: 0 };
   for (const place of places) {
@@ -197,13 +209,14 @@ export const unlisted = (done: Done, p: Plan): Done => { const mine = new Set(p.
 export const saved = (done: Done, f: Wanted) => done[key(f)]?.latest === f.item.latest;
 
 export type Progress = { files: number; bytes: number; name: string; waiting: boolean };
-export type Options = { done: Done; keep: (done: Done) => Promise<void>; stopped: () => boolean; on: (p: Progress) => void; wait?: (seconds: number) => Promise<void> };
+// each: the report also names every file that was not reached.
+export type Options = { each?: boolean; done: Done; keep: (done: Done) => Promise<void>; stopped: () => boolean; on: (p: Progress) => void; wait?: (seconds: number) => Promise<void> };
 
-export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Promise<Report> {
+export async function save(s: Source, p: Plan, sink: Sink, o: Options): Promise<Report> {
   const report: Report = { saved: 0, earlier: 0, total: p.files.length + p.problems.length, problems: [...p.problems], closed: [...p.closed], renamed: [...p.renamed], stopped: '' };
   const progress: Progress = { files: 0, bytes: 0, name: '', waiting: false };
   const show = (change: Partial<Progress>) => o.on({ ...Object.assign(progress, change) });
-  let kept = Date.now();
+  let kept = Date.now(), told = report.problems.length;
   const store = (f: Wanted, path: string[]) => {
     report.saved++;
     o.done[key(f)] = { latest: f.item.latest, path };
@@ -255,6 +268,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
         }, pause, turns).catch(x => {
           // That is the end of this workspace only: the others go on, and the report names it.
           if (x instanceof HttpError && (x.status === 404 || x.status === 403)) throw new Closed(NO_ACCESS);
+          if (x instanceof VaultRefused) throw new Closed(x.message);
           throw x instanceof HttpError ? new Stopped(`The server refused to go on: ${x.message}.`) : x;
         });
         if (!outage && --tries === 0) return e instanceof HttpError ? UNSENT : 'Its content is damaged or incomplete.';
@@ -266,6 +280,7 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
       if (!(e instanceof NameRefused)) throw e;
       report.problems.push({ path: d.join('/'), reason: e.message });
     });
+    told = report.problems.length;
     for (const vault of new Set(p.files.map(f => f.vault))) {
       const failed: { f: Wanted; reason: string }[] = [];
       const pass = async (files: Wanted[]) => {
@@ -318,6 +333,16 @@ export async function save(s: VaultSession, p: Plan, sink: Sink, o: Options): Pr
     // What is ready is still stored, unless this browser may keep nothing of the account.
     if (!(e instanceof Stopped && e.why === 'removed')) await sink.end(true).catch(() => {});
   }
+  if (o.each) {
+    // By count: two files may have the same path.
+    const named = new Map<string, number>();
+    for (const x of report.problems.slice(told)) named.set(x.path, (named.get(x.path) ?? 0) + 1);
+    for (const f of p.files) if (!saved(o.done, f)) {
+      const n = named.get(f.shown) ?? 0;
+      if (n) named.set(f.shown, n - 1); else report.problems.push({ path: f.shown, reason: 'It was not reached.' });
+    }
+    report.each = true;
+  }
   await o.keep(o.done).catch(() => {});
   return report;
 }
@@ -327,7 +352,7 @@ export const missing = (r: Report) => r.total - r.saved - r.earlier;
 // listText is the list the person keeps, or sends to support.
 export function listText(r: Report, drive: string, now = new Date()): string {
   const lines = [`Download from ${drive}, ${now.toLocaleString()}`, `${r.saved + r.earlier} of ${r.total} files saved.`];
-  if (r.stopped) lines.push('', `Stopped early: ${r.stopped} Files not reached are not listed one by one.`);
+  if (r.stopped) lines.push('', `Stopped early: ${r.stopped}${r.each ? '' : ' Files not reached are not listed one by one.'}`);
   const part = (title: string, rows: string[]) => { if (rows.length) lines.push('', title, ...rows); };
   part('NOT SAVED', r.problems.map(x => `${x.path}: ${x.reason}`));
   part('WORKSPACES NOT OPENED', r.closed.map(x => `${x.path}: ${x.reason}`));
@@ -475,7 +500,8 @@ export function intoZips(limit: number, give: (zip: Blob, number: number) => Pro
 // The record of what is saved lives beside the kept histories: a wipe forgets it with them. It stays
 // after a sign-out, so that the download goes on after the next sign-in, and it holds names: so it is
 // sealed under the account's key.
-export const doneStore = (s: VaultSession, how: 'folder' | 'zip') => ({
+export type DoneStore = { get(): Promise<Done>; put(done: Done): Promise<void> };
+export const doneStore = (s: VaultSession, how: 'folder' | 'zip'): DoneStore => ({
   get: async (): Promise<Done> => {
     try {
       const v: unknown = JSON.parse(s.openNote(String(await s.kept.get(s.user, 'export-' + how))));
@@ -484,5 +510,7 @@ export const doneStore = (s: VaultSession, how: 'folder' | 'zip') => ({
   },
   put: async (done: Done) => { try { await s.kept.put(s.user, 'export-' + how, s.sealNote(JSON.stringify(done))); } catch { /* the next one is kept */ } },
 });
+// pageStore keeps that record on this page only: nothing of a released workspace stays in the browser.
+export const pageStore = (): DoneStore => { let now: Done = {}; return { get: async () => ({ ...now }), put: async done => { now = { ...done }; } }; };
 // forgetDone drops both records of an account that signs out by itself. One whose sign-in only ran out goes on later.
 export const forgetDone = (user: string) => histories.drop(user, ['export-folder', 'export-zip']).catch(() => {});

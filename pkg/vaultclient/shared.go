@@ -108,9 +108,41 @@ type openVault struct {
 	witness    *hybridsig.PublicKey
 }
 
+// verifyHistory is verifyRecords, and refuses a history without every head this device has seen.
+func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
+	verified, err := b.verifyRecords(in)
+	if err != nil {
+		return verifiedHistory{}, err
+	}
+	if in.Pin == nil && len(in.Pins) == 0 && !in.FirstOpen {
+		return verifiedHistory{}, errFirstOpen
+	}
+	for _, p := range b.historyFloors(in) {
+		if !verified.holds(p) {
+			return verifiedHistory{}, errors.New("The vault log is older than one this device has seen: it was rolled back or forked")
+		}
+	}
+	return verified, nil
+}
+
+var errFirstOpen = errors.New("Pass the vault head this device saw last, or FirstOpen if it never opened the vault")
+
+// historyFloors are the membership heads this device has seen: the caller's and the Session's own.
+func (b *Session) historyFloors(in HistoryInput) []vault.Head {
+	floors := slices.Clone(in.Pins)
+	if in.Pin != nil {
+		floors = append(floors, *in.Pin)
+	}
+	if floor, seen := b.floor[in.Invite.Vault]; seen {
+		floors = append(floors, floor)
+	}
+	return floors
+}
+
 // Check the genesis against a Fingerprint the Session already trusts. All later key pins
 // come from the signed manager transitions and are compared to the directory before use.
-func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
+// Whether the history is the newest one is the caller's to check.
+func (b *Session) verifyRecords(in HistoryInput) (verifiedHistory, error) {
 	refusal := errors.New("The vault membership records did not verify")
 	if !in.Kind.Valid() {
 		return verifiedHistory{}, errors.New("Pass the kind of vault this is")
@@ -179,23 +211,7 @@ func (b *Session) verifyHistory(in HistoryInput) (verifiedHistory, error) {
 	}
 	current := in.Records[len(in.Records)-1]
 	head := vault.Head{Log: genesis.Link().Hash(), Sequence: current.Sequence, Hash: current.Link().Hash()}
-	verified := verifiedHistory{in.Kind, head, in.Records, pinned, proofs}
-	if in.Pin == nil && len(in.Pins) == 0 && !in.FirstOpen {
-		return verifiedHistory{}, errors.New("Pass the vault head this device saw last, or FirstOpen if it never opened the vault")
-	}
-	floors := slices.Clone(in.Pins)
-	if in.Pin != nil {
-		floors = append(floors, *in.Pin)
-	}
-	if floor, seen := b.floor[in.Invite.Vault]; seen {
-		floors = append(floors, floor)
-	}
-	for _, p := range floors {
-		if !verified.holds(p) {
-			return verifiedHistory{}, errors.New("The vault log is older than one this device has seen: it was rolled back or forked")
-		}
-	}
-	return verified, nil
+	return verifiedHistory{in.Kind, head, in.Records, pinned, proofs}, nil
 }
 
 func (b *Session) OpenHistory(in HistoryInput) (vault.State, error) {

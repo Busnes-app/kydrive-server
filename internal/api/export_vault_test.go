@@ -438,7 +438,7 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 		"GET /api/vault-uploads/x", "PUT /api/vault-uploads/x", "POST /api/vault-uploads/x/complete", "DELETE /api/vault-uploads/x",
 		"POST /api/vaults/" + id + "/items/" + v.file, "POST /api/vaults/" + id + "/feed/restart", "POST /api/vaults/" + id + "/feed/confirm",
 		"POST /api/vaults/" + id + "/intents/x/cancel", "PUT /api/vaults/" + id + "/turns/x", "DELETE /api/vaults/" + id + "/turns/x",
-		"GET /api/vaults/" + id + "/tree",
+		"GET /api/vaults/" + id + "/tree", "GET /api/vaults/" + id + "/release", "GET /api/vaults/" + id + "/release/files/" + v.file + "/versions/1",
 		"PUT " + item + "/editor", "GET " + item + "/editor", "POST " + item + "/editor/session",
 		"PUT /api/vaults/" + id + "/workspace", "GET /api/vaults/" + id + "/workspace-members", "POST /api/vault-recovery",
 		"POST /api/drive/people-folders", "GET /api/drive/people-folders/" + id + "/members", "PUT /api/drive/people-folders/" + id + "/name", "POST /api/drive/people-folders/" + id + "/leave",

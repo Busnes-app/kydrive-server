@@ -208,6 +208,10 @@ and the WebAssembly adapter.
   when a manager in the verified history signed it (`foldername_test.go`). `FolderName` reads the name
   of a folder beside the open one, from its verified history without a checkpoint: for a list only.
   `vaulttest/people.go` has the conformance scenarios of such a folder.
+- `released.go` checks the served state of a released workspace (rollback spec §5.4) with every signature, hash and
+  chain. It tolerates one thing, a state older than the pin, the record or the witness's checkpoint, and refuses
+  the same sequence with another hash and a witness that is behind. It returns nothing to store. Never use it
+  for an ordinary open. `vaulttest/released.go` has its servers.
 - `verifyHistory` looks up each pair of person and key once per call. Every record names all
   members, so doing it per record made 97 records of up to 49 members cost 0.8 s in WebAssembly,
   not 0.14 s.

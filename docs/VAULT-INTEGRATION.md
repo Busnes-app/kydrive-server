@@ -267,6 +267,9 @@ checks and editor bindings answer 409. The routes a device needs to repair it st
 with access to the workspace: records, replay, feed
 receipts, restore notices, restart and confirm. `GET .../feed` answers only managers meanwhile, and
 everybody else with 409, as only a manager's device can confirm or restart it.
+If no device holds the later records, staff can release the closed vault to one manager for 24
+hours, to read only: rollback spec §5.4, and "Restoring a hosted database in place" in
+[RESTORE.md](RESTORE.md) for the procedure.
 
 - `POST /api/vaults/{id}/replay` takes `vault.Replay`: the records the device verified past
   the server's head (at most 256 per call, with a 1 MiB signed JSON limit), the signing

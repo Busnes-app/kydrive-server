@@ -15,8 +15,9 @@ import (
 // does neither fails here, whatever route it gets, unless it only reads and is listed.
 func TestAdministratorChangesAskForConfirmation(t *testing.T) {
 	t.Parallel()
-	reads := map[string]bool{"Workspaces": true, "Grants": true, "Events": true, "DeletedWorkspaces": true, "StaffPublicLinks": true, "StaffPublicLink": true, "Strikes": true}
-	role := map[string]bool{"admin": true, "adminIn": true, "staffTarget": true} // the last two call the first
+	reads := map[string]bool{"Workspaces": true, "Grants": true, "Events": true, "DeletedWorkspaces": true, "StaffPublicLinks": true, "StaffPublicLink": true, "Strikes": true,
+		"StaffVaultReleases": true, "VaultReleaseSubject": true}
+	role := map[string]bool{"admin": true, "adminIn": true, "staffTarget": true, "staffOrg": true} // the others call the first
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)

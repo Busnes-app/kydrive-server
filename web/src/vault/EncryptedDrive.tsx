@@ -14,7 +14,7 @@ import { Menu } from '../components/Menu';
 import type { MenuEntry } from '../components/Menu';
 import { useStepUp } from '../components/StepUp';
 import { ClockWrong, loadBridge } from './bridge';
-import { AckRequired, DeviceWiped, FeedRolledBack, KEY_CHANGE, KeyHere, NotRecorded, OtherVaultShown, PinChanged, REMOVED, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, bindingKey, bindings, onDeviceWiped, openFolders, removedDevice, vaultSession } from './client';
+import { AckRequired, DeviceWiped, FeedRolledBack, KEY_CHANGE, KeyHere, MembersAhead, NotRecorded, OtherVaultShown, PinChanged, REMOVED, SIGN_IN_AGAIN, SeenRefused, SignInAgain, VaultChanged, VaultRefused, bindingKey, bindings, onDeviceWiped, openFolders, removedDevice, vaultSession } from './client';
 import { knownVault } from './known';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
@@ -22,6 +22,7 @@ import { currentKek, dropEarlierKey, earlierKey, isUndecryptable, keyringScope, 
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { OtherVault } from './OtherVault';
 import { DownloadAll } from './DownloadAll';
+import { ReleasedFiles } from './ReleasedFiles';
 import type { FolderList } from './DownloadAll';
 import { signInAfresh } from './signin';
 import { PublicLinkDialog } from './PublicLinkDialog';
@@ -180,6 +181,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const chosen = useRef(new Set<Chosen>());
   const [dragging, setDragging] = useState(false);
   const [everything, setEverything] = useState(false);
+  // shut: the workspace is closed because the witness knows later member changes (MembersAhead).
+  const [shut, setShut] = useState(false);
   const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
   const [history, setHistory] = useState<{ item: Item; versions: Version[] } | null>(null);
   const historyNow = useRef(history);
@@ -282,7 +285,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       setParent(''); setPath([]); setTrash(false); dropUploads();
       setNewFolder(null); setEdit(null); setPlaceIn(null); setSharing(null); setHistory(null); withdraw();
       setPeopleOpen(false); setRenaming(null); setNews('');
-      setPhase('opening');
+      setPhase('opening'); setShut(e instanceof MembersAhead);
       if (e instanceof PinChanged) setPin(e);
       else if (e instanceof FeedRolledBack) setRolled(e);
       else if (e instanceof SignInAgain) setSignIn(true);
@@ -384,7 +387,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
 
   useEffect(() => {
     let live = true;
-    setMessage(''); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setUnplaced([]); setPlaceIn(null); chooseFor.current = null; setPeople([]); setView(openSettings ? 'settings' : 'files'); setHistory(null); withdraw();
+    setMessage(''); setShut(false); setPin(null); setRolled(null); setRefused(null); setOther(null); setSignIn(false); setClock(''); setNotice(''); setLate(''); setResetLink(''); setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE); setItems([]); setFolders([]); setWaiting([]); setUndecided([]); setUnplaced([]); setPlaceIn(null); chooseFor.current = null; setPeople([]); setView(openSettings ? 'settings' : 'files'); setHistory(null); withdraw();
     setInside({ members: [] }); setInvited([]); setPeopleOpen(false); setRenaming(null); setTakenOut([]); tidied.current = ''; const joined = shared?.joined(); setNews(joined?.names.length ? joinedNews(joined.names) : ''); if (joined?.missing) setMessage(joined.missing);
     // Try again keeps the uploads; another workspace does not.
     const place = `${workspace.id}/${workspace.vault ?? ''}`;
@@ -989,7 +992,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       <div className="button-row"><button className="btn-secondary" onClick={() => { giveUpStopped(); setPhase('declined'); }}>Cancel</button><button onClick={start}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>{say('This workspace was not opened on this device. Open it again from the workspace list when you are ready.')}</p></div>
-    : phase === 'loading' || phase === 'opening' ? (message ? null : <Opening key={workspace.id}>{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</Opening>)
+    : phase === 'loading' || phase === 'opening' ? (message ? shut && session && workspace.vault ? <ReleasedFiles key={workspace.vault} session={session} user={user} workspace={workspace} kind={kind} busy={serial} saveAs={saveAs} /> : null : <Opening key={workspace.id}>{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</Opening>)
     : phase === 'locked' ? keyPanel(`Unlock with ${names.account}`, <>
       <p>{lockedBy === 'downgrade_refused' || lockedBy === 'decrypt_failed'
         ? `${names.account} did not deliver a valid key, so nothing was opened. Sign in again to retry.`

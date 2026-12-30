@@ -188,6 +188,8 @@ CREATE INDEX drive_peer_tickets_owner ON drive_peer_tickets(owner,expires);`,
 	nativeSignInSchema(sqlite),
 	// The KyIdentity tokens of that sign-in (identity_tokens.go); drive schema 68.
 	phoneSignInTokensSchema(sqlite),
+	// Releases of workspaces that stay closed after a restore (vault_releases.go); drive schema 69.
+	vaultReleasesSchema,
 }
 
 // deviceLogoutIndexSchema is drive schema 51: a logout finds the device codes and vault-browser

@@ -56,6 +56,11 @@ type browser struct {
 	// kept is the verified feed the last check left, for the next one to continue (treeKept,
 	// rollbackOpen): of this account and one vault, in this page only.
 	kept *vaultclient.Tree
+	// released is a workspace open in its older state, to read only (released_js.go). It stands
+	// apart from vault and tree: no other action reads it.
+	released *vaultclient.Released
+	// releasedRun moves whenever that is closed, so an open of it that finishes after it installs nothing.
+	releasedRun int
 }
 
 // stream is a revision or public link sealer or opener behind a small-integer handle.
@@ -89,7 +94,7 @@ var errUnchecked = errors.New("This workspace is being checked, or its last chec
 func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 	switch action {
 	case "createVault", "vaultKind", "verifyHistory", "openVault", "changeMembership", "sealRevision", "readRevision", "bindEditor", "openEditor", "refreshCheckpoint", "replay",
-		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeName", "treeChange", "signRevision", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "localSeal", "localOpen", "createPeopleFolder", "renamePeopleFolder", "folderName":
+		"recoveryCreate", "treeReset", "treeKept", "treeVerify", "treeList", "treeVersions", "treeHolds", "treeHoldsOp", "treeName", "treeChange", "signRevision", "treeFeed", "treeFeedLog", "treeCheckFeed", "treeRestart", "sealBegin", "openBegin", "intentCreate", "localSeal", "localOpen", "createPeopleFolder", "renamePeopleFolder", "folderName", "releasedList", "releasedOpenBegin":
 		if b.vault == nil {
 			return nil, errors.New("Unlock your vault key first")
 		}
@@ -281,6 +286,7 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		if b.vault != nil {
 			b.vault.Close()
 		}
+		b.closeReleased()
 		b.closeStreams()
 		if b.tree = nil; in.Keep == "" || in.Keep != b.treeVault {
 			b.treeVault, b.kept = "", nil
@@ -292,6 +298,7 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 		if b.vault != nil {
 			b.vault.Close()
 		}
+		b.closeReleased()
 		b.closeStreams()
 		*b = browser{generation: b.generation + 1}
 		return nil, nil
@@ -378,6 +385,8 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 			return nil, errors.New("The file revision does not match the verified tree")
 		}
 		return b.begin(func() (stream, error) { return b.vault.BeginOpen(in) })
+	case "releasedList", "releasedOpenBegin", "releasedClose":
+		return b.releasedAction(action, input)
 	case "intentCreate":
 		return b.intentCreate(input)
 	case "seenLimits":
@@ -435,6 +444,8 @@ func (b *browser) invoke(action string, input json.RawMessage) (any, error) {
 				}
 				return map[string]any{"manifest": sealed.Manifest, "tail": sealed.Body}, nil
 			case *vaultclient.RevisionOpener:
+				return s.End()
+			case releasedOpener:
 				return s.End()
 			case *vaultclient.LinkSealer:
 				tail, err := s.End()
@@ -552,17 +563,7 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 		if err := json.Unmarshal(input, &in); err != nil {
 			return nil, err
 		}
-		items := []treeEntry{}
-		for _, it := range b.tree.Children(in.Parent) {
-			name, err := b.vault.OpenName(it)
-			e := treeEntry{it.ID, it.Kind, it.Parent, it.State, it.Latest, nil, name, err != nil}
-			if v, ok := b.tree.Version(it.ID, it.Latest); ok {
-				e.Size = new(vaultclient.PlainSize(v.Size))
-			}
-			items = append(items, e)
-		}
-		slices.SortFunc(items, func(a, b treeEntry) int { return strings.Compare(a.Name+"\x00"+a.ID, b.Name+"\x00"+b.ID) })
-		return items, nil
+		return listed(b.tree.Children(in.Parent), b.vault.OpenName, b.tree.Version), nil
 	default:
 		var in vaultclient.TreeChange
 		if err := json.Unmarshal(input, &in); err != nil {
@@ -570,6 +571,21 @@ func (b *browser) treeAction(action string, input json.RawMessage) (any, error) 
 		}
 		return b.vault.SignTreeChange(b.tree, in)
 	}
+}
+
+// listed is a folder's items for the page, by name.
+func listed(children []vault.TreeItem, name func(vault.TreeItem) (string, error), version func(string, int64) (vault.Revision, bool)) []treeEntry {
+	items := []treeEntry{}
+	for _, it := range children {
+		text, err := name(it)
+		e := treeEntry{it.ID, it.Kind, it.Parent, it.State, it.Latest, nil, text, err != nil}
+		if v, ok := version(it.ID, it.Latest); ok {
+			e.Size = new(vaultclient.PlainSize(v.Size))
+		}
+		items = append(items, e)
+	}
+	slices.SortFunc(items, func(a, b treeEntry) int { return strings.Compare(a.Name+"\x00"+a.ID, b.Name+"\x00"+b.ID) })
+	return items
 }
 
 // begin opens a stream under the lowest free handle.
@@ -610,7 +626,7 @@ func streamAction(s stream, action string) bool {
 	switch s.(type) {
 	case *vaultclient.RevisionSealer:
 		prefix = "seal"
-	case *vaultclient.RevisionOpener:
+	case *vaultclient.RevisionOpener, releasedOpener:
 		prefix = "open"
 	case *vaultclient.LinkSealer:
 		prefix = "linkSeal"
@@ -792,6 +808,7 @@ func (b *browser) seal(identity *vaultclient.Identity, passphrase string) ([]byt
 	if err != nil {
 		return nil, err
 	}
+	b.closeReleased()
 	b.identity, b.vault, b.kept = identity, session, nil
 	b.generation++
 	return sealed, nil
@@ -846,6 +863,7 @@ func (b *browser) unlock(passphrase string, sealed []byte) (string, error) {
 	if err != nil || !ok || device.Curve != elliptic.P256() {
 		return "", errors.New("Invalid browser device key")
 	}
+	b.closeReleased()
 	b.closeStreams()
 	*b = browser{account: secret.Account, device: device, identity: key, vault: session, generation: b.generation + 1}
 	return b.account.User, nil

@@ -170,6 +170,7 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_vault_retired_rooms(room) VALUES('retired-room')`,
 		`INSERT INTO drive_vault_feed(org_id,vault_id,seq,body,kind) VALUES('` + drive.DefaultOrg + `','vault-fixture',1,'{}','op')`,
 		`INSERT INTO drive_vault_intents(org_id,vault_id,intent_id,user_id,state,intent_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture','0123456789abcdef0123456789abcdef','owner','cancelled',1)`,
+		`INSERT INTO drive_vault_releases(org_id,vault_id,release_id,user_id,staff,confirmed_by,reason,restored,feed_restored,opened,until) VALUES('` + drive.DefaultOrg + `','vault-fixture','release','owner','staff','admin','why',1,1,1,2)`,
 		`INSERT INTO drive_vault_notices(org_id,vault_id,restore_id,digest,epoch,body,loaded_ms,expires_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture','r1','d1',1,'{}',1,2)`,
 		`INSERT INTO drive_vault_restart_reports(org_id,vault_id,epoch,link,notice,time_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture',1,'l1','n1',1)`,
 		`INSERT INTO drive_vault_window_probes(org_id,vault_id,probed_ms) VALUES('` + drive.DefaultOrg + `','vault-fixture',1)`,
