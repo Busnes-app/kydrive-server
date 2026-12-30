@@ -2,6 +2,8 @@
 
 A complete restore requires a sealed KyDrive `.kycap`, its independent Restic repository and k custodian cards. Metadata alone is insufficient. Do not start the restored drive until every referenced blob has been verified.
 
+**Before you begin, ask everybody to choose Pause in KyDrive on every linked computer.** Quitting the app is not enough: syncing goes on in the background. A paused computer stays paused after a restart. What to do with it afterwards is under "Linked computers after a restore" below.
+
 1. Stop the destination drive. Preserve its previous data directory and image digest for rollback. Choose an empty, private restore directory.
 2. Download the selected capsule through a KyRecovery operator session. Compare its ID/timestamp/digest with KyRecovery's record and the product's saved receipt; the product token cannot list or download capsules.
 3. Run the product restore command. Pass only the paths and expected service name in arguments; enter k custodian shares on stdin when prompted. Do not put shares in arguments, files, shell history or environment variables.
@@ -41,6 +43,29 @@ Retain every Restic snapshot referenced by a retained capsule. Bulk pruning is o
 
 Replica groundwork: restore reset also deletes the private `replica_config_fingerprint`
 row. A future multi-mode startup records its effective configuration afresh.
+
+## Linked computers after a restore
+
+A computer may hold newer files than the restored server. Link it anew instead of letting it go on
+from where it was, so that these files are kept. For each linked computer, tell the person who uses it:
+
+1. Choose **Pause**, if you haven't yet. In KyDrive 0.7.3 do this for every account. If KyDrive already
+   shows **Sign in again**, don't choose it.
+2. Copy the whole KyDrive folder to another place.
+3. Choose **Unlink…**. Leave "Also remove KyDrive files from this computer" unticked, then choose
+   **Unlink**.
+4. Once the restored server is in service, link the computer again with **Link** (0.7.3, for a further
+   account: **Add account**) and choose the workspaces. If KyDrive shows **Resume**, choose it.
+5. The files from before stay in their old folder. KyDrive starts a new one beside it, such as
+   `Photos (2)`. Compare the two, and copy what the server doesn't have into the new folder.
+
+KyDrive 0.6.0 and older have no **Sign in again** button. The steps are the same.
+
+A computer that was off during the restore needs the same steps. After step 3 of the restore above it can't
+sync until it is linked again. A raw copy of the data volume or a snapshot of the virtual machine has
+no such step: put back that way, the server still knows its linked computers, and each one that isn't
+paused syncs as soon as it reaches the server. Then keep computers that nobody could pause off the
+network until they are unlinked.
 
 ## Vaults and documents after a restore
 
