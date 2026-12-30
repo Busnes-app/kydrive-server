@@ -135,7 +135,7 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 400, "Invalid or expired code")
 		return
 	}
-	if errors.Is(err, drive.ErrInvalid) {
+	if errors.Is(err, drive.ErrInvalid) || errors.Is(err, drive.ErrProgramNotSupported) {
 		s.driveError(w, err)
 		return
 	}
@@ -372,6 +372,9 @@ func (s *Server) deviceAuth(w http.ResponseWriter, r *http.Request, token string
 	return p, true
 }
 
+// programNotSupported is the code a hosted server gives a program it doesn't admit (drive.ErrProgramNotSupported).
+const programNotSupported = "program_not_supported"
+
 // writeDeviceRefusal answers why drive.DeviceAuth refused a device.
 func (s *Server) writeDeviceRefusal(w http.ResponseWriter, err error) {
 	var revoked drive.ErrDeviceRevoked
@@ -389,6 +392,10 @@ func (s *Server) writeDeviceRefusal(w http.ResponseWriter, err error) {
 		s.writeJSON(w, 401, map[string]any{"error": "device_revoked", "wipe": revoked.Wipe})
 	case errors.Is(err, drive.ErrSignInAgain): // the link goes on: nothing on the phone is to be erased
 		s.writeJSON(w, 401, map[string]string{"error": "sign_in_again"})
+	case errors.Is(err, drive.ErrProgramNotSupported):
+		// A 401 on every route, and never a 403: a linked computer reads a 403 on a workspace's changes as
+		// lost access to it. On this 401 it pauses, and keeps its files and its link.
+		s.writeJSON(w, 401, map[string]string{"error": programNotSupported})
 	case errors.Is(err, drive.ErrDenied):
 		s.writeError(w, 401, "Invalid device credential")
 	case errors.Is(err, drive.ErrReadOnly):

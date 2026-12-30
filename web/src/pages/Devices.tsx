@@ -26,7 +26,8 @@ async function loadPolicy(): Promise<Policy> {
 }
 
 // Devices lists the computers and phones linked with KyDrive apps, links a phone and revokes them.
-export function Devices() {
+// A hosted server links none from here.
+export function Devices({ hosted = false }: { hosted?: boolean }) {
   const [list, setList] = useState<Device[]>([]);
   const [rules, setRules] = useState<Policy | null>(null);
   const [revoking, setRevoking] = useState<Device | null>(null);
@@ -66,8 +67,10 @@ export function Devices() {
 
   return <section className="panel" aria-labelledby="devices-heading">
     <h2 id="devices-heading">Devices</h2>
-    <p>Computers linked with the {names.drive} desktop app keep your files in sync; link one from the app and approve it here. Phones with the {names.drive} Android app link by scanning a code shown here.</p>
-    <div className="button-row"><button type="button" className="btn-secondary" onClick={() => setLinking(true)}><Smartphone size={16} aria-hidden="true" />Link a phone</button></div>
+    {hosted ? <p>Devices linked with your account. Revoke one you lost or no longer use. The {names.drive} desktop app can't be linked with this service; open your files in the browser.</p> : <>
+      <p>Computers linked with the {names.drive} desktop app keep your files in sync; link one from the app and approve it here. Phones with the {names.drive} Android app link by scanning a code shown here.</p>
+      <div className="button-row"><button type="button" className="btn-secondary" onClick={() => setLinking(true)}><Smartphone size={16} aria-hidden="true" />Link a phone</button></div>
+    </>}
     {list.length > 0 ? <ul className="item-list" aria-label="Your devices">{list.map(d => <li key={d.id}>
       <div className="item-main"><span className="item-title">{isPhone(d) ? <Smartphone size={16} aria-hidden="true" /> : <Laptop size={16} aria-hidden="true" />}{d.name}</span>
         <span className="item-meta">{platforms[d.platform] ?? d.platform} · linked <When value={d.created} dateOnly /> · {d.last_used ? <>last used <When value={d.last_used} relativeOnly /></> : 'never used'}</span></div>

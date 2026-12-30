@@ -27,6 +27,7 @@ type goneOrg struct {
 func newGoneOrg(t *testing.T) *goneOrg {
 	t.Helper()
 	m, f := multiSSO(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // what a full link hears is tested with one
 	// The org's ID and the member's are as KyIdentity's erased list carries them.
 	recordOrgs(t, m.st.Drive(), m.db, erasedOrg)
 	if w := hook(t, m.srv, "user.created", scimBody("fay", true, 1, erasedOrg)); w.Code != http.StatusOK {

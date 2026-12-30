@@ -822,7 +822,7 @@ separate verified export-only exception described under Export.
 | What | Effect |
 |---|---|
 | Browser sessions | Refused through `activePrincipal` with 403 `org_not_active`, and kept (amended 22 Dec 2026, ky-launch#51). KyIdentity also sends back-channel logouts for every client session (T "Suspension", step 3); they carry `ky_reason: org_not_active`, which ends nothing. One without it, from an older KyIdentity, still deletes them. |
-| App passwords, agent tokens, device tokens, service tokens | Refused at each use. Not revoked: a resume brings them back without re-linking every computer. Devices get 403 `org_not_active`, never wipe. |
+| App passwords, agent tokens, device tokens, service tokens | Refused at each use. Not revoked: a resume brings them back without re-linking every computer. Devices get 403 `org_not_active`, never wipe; on `/changes` and `/snapshot` 503 `unavailable` (amended 29 Dec 2026), so that a linked computer waits. |
 | Editor sessions | Revoked in the status transaction (`RevokeUserEditors` for each of the org's users, as `internal/store/AGENTS.md` describes for revocation paths), so Euro-Office callbacks in flight are fenced. |
 | Guest links, organisation links, KyPost tickets and routes, viewing copies | Refused, through the creator's or owner's `activePrincipal` |
 | Suite group reconcile | Skips the org |

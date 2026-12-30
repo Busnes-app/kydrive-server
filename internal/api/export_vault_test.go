@@ -65,10 +65,12 @@ func newExportVault(t *testing.T) *exportVault {
 	mgr, ed := v.session("upmgr"), v.session("upzed")
 	stepUpSession(t, m.st, mgr, "")
 	stepUpSession(t, m.st, ed, "")
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links stand in for the page that fills it
 	v.found(mgr, ed)
 	v.file, v.body = uuid.NewString(), v.seal([]byte("the plan"))
 	v.place(v.file)
 	v.put(v.mgrA, "usr_upmgr", v.mgrKey, v.file, 1, v.body)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), false)
 	return v
 }
 
@@ -116,6 +118,7 @@ func (v *exportVault) version() string {
 // folders. It is the only such device, it reads and never writes, and it ends with its sign-in.
 func TestExportOnlyBrowserReadsEncryptedFiles(t *testing.T) {
 	v := newExportVault(t)
+	drive.AdmitOlderProgramsForTest(v.st.Drive(), true)
 	d := v.st.Drive()
 	personal, err := d.EnsurePersonalWorkspace(t.Context(), "usr_upmgr")
 	if err != nil {

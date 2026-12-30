@@ -117,7 +117,7 @@ func storedState(t *testing.T, query func(string) *strings.Builder, dataDir stri
 // Hosted stores only end-to-end encrypted vault ciphertext (whole-drive E2E): every plaintext
 // upload, upload session, blank whiteboard, download and guest route, and every route that takes
 // the name of a file or folder, answers 403 e2e_only to every credential, before authentication,
-// the body or storage, and stores nothing.
+// the body or storage, and stores nothing. A program linked before gets its own 401 there.
 func TestHostedRefusesPlaintext(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
@@ -138,7 +138,9 @@ func TestHostedRefusesPlaintext(t *testing.T) {
 		t.Fatal(err)
 	}
 	stepUpSession(t, m.st, m.session["a1"], "approve")
+	drive.AdmitOlderProgramsForTest(d, true)
 	device := redeemToken(t, m.srv, approveStepped(t, m.srv, m.session["a1"]))
+	drive.AdmitOlderProgramsForTest(d, false)
 	// Real upload sessions, so a request that reached its handler would change one.
 	session := func(name string) string {
 		u, err := d.StartUpload(ctx, "a1", drive.UploadSession{Workspace: ids["workspace"], Name: name, Size: 4}, 1<<20)
@@ -174,8 +176,12 @@ func TestHostedRefusesPlaintext(t *testing.T) {
 	for _, rt := range routes {
 		for _, c := range credentials {
 			got, read := callPlaintext(m.srv, rt, c.cookie, c.bearer)
-			if got.Code != http.StatusForbidden || strings.TrimSpace(got.Body.String()) != want {
-				t.Errorf("%s %s as %s: %d %s, want 403 e2e_only", rt.method, rt.path, c.name, got.Code, got.Body.String())
+			code, want := http.StatusForbidden, want
+			if c.bearer == device { // a program linked before hears the same on every route
+				code, want = http.StatusUnauthorized, programRefusal
+			}
+			if got.Code != code || strings.TrimSpace(got.Body.String()) != want {
+				t.Errorf("%s %s as %s: %d %s, want %d %s", rt.method, rt.path, c.name, got.Code, got.Body.String(), code, want)
 			}
 			if read {
 				t.Errorf("%s %s as %s: the body was read before the refusal", rt.method, rt.path, c.name)

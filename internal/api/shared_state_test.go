@@ -11,6 +11,7 @@ import (
 
 	"github.com/Busnes-app/ky-primitives/syncauth"
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 	"github.com/Busnes-app/kydrive-server/internal/testdb"
 )
@@ -34,6 +35,7 @@ func anotherReplica(t *testing.T, m *multiAPI) *api.Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	drive.AdmitOlderProgramsForTest(st.Drive(), true) // its tests sign as a full link
 	srv := api.NewServer(m.cfg, st)
 	t.Cleanup(srv.Close)
 	return srv
@@ -123,14 +125,18 @@ func TestSharedStateHoldsNoClientAddress(t *testing.T) {
 func TestReplicasRefuseAReplayedDeviceSignature(t *testing.T) {
 	t.Parallel()
 	m, b := twoReplicas(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	d := linkSigned(t, m.srv, m.session["a1"], api.DeviceOriginForTest(m.srv))
 	r := d.request("GET", "/api/drive/workspaces", nil)
 	replay := r.Clone(context.Background())
 	if got := serve(m.srv, r); got.Code != http.StatusOK {
 		t.Fatalf("first: %d %s", got.Code, got.Body.String())
 	}
-	if got := serve(b, replay); got.Code != http.StatusUnauthorized {
-		t.Fatalf("replay to the other replica: %d, want 401", got.Code)
+	if got := serve(b, replay); got.Code != http.StatusUnauthorized || strings.Contains(got.Body.String(), "program_not_supported") {
+		t.Fatalf("replay to the other replica: %d %s, want 401 for the replay", got.Code, got.Body.String())
+	}
+	if got := serve(b, d.request("GET", "/api/drive/workspaces", nil)); got.Code != http.StatusOK {
+		t.Fatalf("a new request to the other replica: %d %s", got.Code, got.Body.String())
 	}
 }
 

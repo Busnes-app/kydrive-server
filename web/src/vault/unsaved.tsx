@@ -21,7 +21,6 @@ export const addUnsaved = (of: string, where: string, name: string, kind: Kind =
 const begin = (id: string) => { user = id; hidden = isWipedAccount(id); set([]); };
 onDeviceWiped(() => { hidden = true; set(files.map(bare)); });
 
-// A folder may lie inside the one that was chosen, so only files are said to be chosen.
 const count = (n: number, folder: boolean) => `${n} ${folder ? 'folder' : 'file'}${n === 1 ? '' : 's'}${folder ? '' : ' you chose'}`;
 
 export function UnsavedFiles({ user }: { user: string }) {

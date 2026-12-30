@@ -109,6 +109,9 @@ func (s *Server) driveError(w http.ResponseWriter, err error) {
 	status := 500
 	message := "Drive operation failed"
 	switch {
+	case errors.Is(err, drive.ErrProgramNotSupported): // approving or redeeming a link
+		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": "This app can't be linked with this service. Open your files in the browser", "code": programNotSupported})
+		return
 	case errors.Is(err, drive.ErrDenied):
 		status = 403
 		message = "Document access denied"

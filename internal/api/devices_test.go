@@ -476,6 +476,7 @@ func TestPhoneQRLink(t *testing.T) {
 func TestDeviceDirectoryClaims(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	m.cfg.SSO.KySignOnIssuer = "https://identity.e2e.test/tenant/"
 	for _, row := range []struct{ id, sub, org string }{{"a1", "Exact:Alice", "org-a"}, {"b1", "Exact:Bob", "org-b"}} {
 		stepUpSession(t, m.st, m.session[row.id], "approve")
