@@ -56,6 +56,39 @@ func (s *Server) commitVaultRecovery(w http.ResponseWriter, r *http.Request, use
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// resealVaultRecovery replaces the keyring envelope beside the account's recovery copy, after the
+// organisation's keyring lost the key it was made under. It takes the web page's own sign-in, its
+// linked browser of the same account and a confirmation for this alone, spent by it. The route is not
+// under /api/vault-recovery/: there a request passes without the CSRF check.
+func (s *Server) resealVaultRecovery(w http.ResponseWriter, r *http.Request, user string) {
+	if !s.multi() {
+		s.writeError(w, http.StatusNotFound, "Not found")
+		return
+	}
+	var in struct {
+		Head     string `json:"head"`
+		Envelope []byte `json:"keyring_envelope"`
+	}
+	err := errRecoveryLimit
+	if signedIn := s.driveUser(r); signedIn == nil || signedIn.ID != user {
+		err = vault.ErrDenied
+	} else if s.allowAttempt("vault-recovery-commit:"+user, recoveryCommits, recoveryWindow) {
+		err = vault.ErrInvalid
+		if vault.Decode(r.Body, &in) == nil && len(in.Envelope) != 0 {
+			if !s.stepUpOK(w, r, stepUpReseal) {
+				return
+			}
+			err = s.store.Drive().ResealVaultRecovery(r.Context(), user, in.Head, in.Envelope)
+		}
+	}
+	s.auditRecovery(r.Context(), r, user, "vault.recovery_reseal", err)
+	if err != nil {
+		s.recoveryError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // vaultRecoveryCopy returns the caller's own ciphertext copy. A device was linked after
 // step-up, and the copy opens only with the offline recovery key, so step-up adds nothing here.
 func (s *Server) vaultRecoveryCopy(w http.ResponseWriter, r *http.Request, user string) {

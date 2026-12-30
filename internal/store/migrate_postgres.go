@@ -29,7 +29,7 @@ import (
 // a migration refuses a schema with a table it does not list.
 var migrationTables = []string{
 	"drive_orgs", "drive_key", "server_settings",
-	"users", "groups", "group_members", "sessions", "audit_records", "mfa_challenges",
+	"users", "groups", "group_members", "sessions", "session_ends", "audit_records", "mfa_challenges",
 	"session_logouts", "sso_logouts", "sso_logout_tokens", "sso_subject_logouts",
 	"drive_workspaces", "drive_personal_workspaces", "drive_grants", "drive_suite_groups",
 	"drive_folders", "drive_files", "drive_versions", "drive_changes", "drive_change_floor",

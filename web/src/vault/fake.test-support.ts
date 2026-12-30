@@ -67,6 +67,8 @@ export class FakeVault {
   recoveries = 0;
   recoveryPosts: string[] = [];
   recoveryBody: { keyring_envelope?: string } | null = null;
+  // confirmedReseal: KyIdentity confirmed that the account's envelope may be replaced; used up by it.
+  confirmedReseal = false;
   // loseRecoveryReply commits the next registration, then drops its reply.
   loseRecoveryReply = false;
   // failRecoveryPost drops the next registration before the server has it.
@@ -682,6 +684,15 @@ export class FakeVault {
       this.recoveryBody = had && !this.lostRecovery && JSON.stringify(had.record) === JSON.stringify(sent.record) ? had : sent;
       this.lostRecovery = false;
       if (this.loseRecoveryReply) { this.loseRecoveryReply = false; throw new TypeError('network'); }
+      return json(null, 204);
+    }
+    if (path === '/api/vault-keyring-envelope' && method === 'PUT') { // as resealVaultRecovery
+      if (!this.confirmedReseal) return json({ error: 'Confirm it is you', code: 'step_up_required', method: 'sso', action: 'reseal' }, 403);
+      this.confirmedReseal = false;
+      const { head, keyring_envelope } = text() as { head: string; keyring_envelope: string }, had = this.recoveryBody as { record?: unknown; keyring_envelope?: string };
+      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(JSON.stringify(had.record ?? {}))));
+      if (head !== Array.from(hash, b => b.toString(16).padStart(2, '0')).join('')) return json({ error: 'Vault state conflict' }, 409);
+      this.recoveryBody = { ...had, keyring_envelope };
       return json(null, 204);
     }
     if (path === '/api/vault-recovery') return this.lostRecovery ? json({ error: 'Not found' }, 404) : json({ record: {}, copy: 'Y29weQ==', ...this.recoveryBody });

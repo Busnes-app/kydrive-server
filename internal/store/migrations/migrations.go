@@ -456,6 +456,35 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS identity_refresh_at BIGINT NOT NUL
 		Name:     "longer_usernames",
 		Postgres: `ALTER TABLE users ALTER COLUMN username TYPE VARCHAR(254);`,
 	},
+	{
+		// Why and when a hosted browser sign-in ended (store.EndedSession), for as long as its browser
+		// may keep the keyring key it had. sso_sid and created_at let a later logout find the row. Named
+		// by the session's token hash, which signs nobody in: the session itself is gone.
+		Version: 25,
+		Name:    "session_ends",
+		SQLite: `CREATE TABLE session_ends (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sso_sid TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL,
+    reason TEXT NOT NULL,
+    ended_at DATETIME NOT NULL
+);
+CREATE INDEX idx_session_ends_user ON session_ends(user_id);
+CREATE INDEX idx_session_ends_sid ON session_ends(sso_sid);
+CREATE INDEX idx_session_ends_ended ON session_ends(ended_at);`,
+		Postgres: `CREATE TABLE IF NOT EXISTS session_ends (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sso_sid TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL,
+    reason TEXT NOT NULL,
+    ended_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_ends_user ON session_ends(user_id);
+CREATE INDEX IF NOT EXISTS idx_session_ends_sid ON session_ends(sso_sid);
+CREATE INDEX IF NOT EXISTS idx_session_ends_ended ON session_ends(ended_at);`,
+	},
 }
 
 // endUnboundSSOLogins ends, once in migration 9, the SSO sessions and MFA challenges of

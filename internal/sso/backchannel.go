@@ -27,6 +27,9 @@ type LogoutClaims struct {
 	// Reason is the token's ky_reason, why the login ended when the person is not the cause:
 	// ReasonOrgNotActive, ReasonSignInAgain, ReasonAccessRevoked, or "" for anything else, which ends it as ever.
 	Reason string
+	// Restored is the token's ky_restored: the login ended only because KyIdentity was restored from a
+	// backup. Nothing but true says so, and never beside ReasonAccessRevoked.
+	Restored bool
 }
 
 // The values of KyIdentity's ky_reason (its docs/INTEGRATIONS.md and docs/PROVISIONING.md). An
@@ -94,6 +97,7 @@ func (f *oauthFlow) verifyLogout(ctx context.Context, raw string) (*LogoutClaims
 		JTI    string                     `json:"jti"`
 		IAT    int64                      `json:"iat"`
 		Reason json.RawMessage            `json:"ky_reason"`
+		Back   json.RawMessage            `json:"ky_restored"`
 		Nonce  *json.RawMessage           `json:"nonce"`
 		Events map[string]json.RawMessage `json:"events"`
 	}
@@ -105,6 +109,7 @@ func (f *oauthFlow) verifyLogout(ctx context.Context, raw string) (*LogoutClaims
 		return nil, ErrInvalidLogoutToken
 	}
 	out := &LogoutClaims{Subject: claims.Sub, SessionID: claims.SID, IssuedAt: time.Unix(claims.IAT, 0).UTC(), OrgID: claims.OrgID, JTI: claims.JTI, Expires: token.Expiry.UTC(), Reason: knownReason(claims.Reason)}
+	out.Restored = string(claims.Back) == "true" && out.Reason != ReasonAccessRevoked
 	if rest, ok := strings.CutPrefix(claims.SID, devicesSID); ok {
 		if out.SessionID = ""; claims.Sub == "" {
 			return nil, ErrInvalidLogoutToken

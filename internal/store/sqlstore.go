@@ -220,7 +220,7 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	for _, table := range []string{
-		"sessions", "mfa_challenges", "drive_app_passwords", "drive_device_codes",
+		"sessions", "session_ends", "mfa_challenges", "drive_app_passwords", "drive_device_codes",
 		"drive_service_tokens", "drive_link_users", "drive_links", "drive_editor_saves",
 		"drive_editor_documents", "drive_editor_sessions", "drive_upload_segments", "drive_upload_sessions", "drive_upload_receipts",
 		"drive_vault_upload_segments", "drive_vault_uploads",
@@ -1133,8 +1133,10 @@ func (u *userStore) RevokeDirectoryCredentials(ctx context.Context, subject stri
 			return err
 		}
 		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM sessions WHERE user_id = ? AND created_at < ?`), id, cutoff.UTC()); err != nil {
-				return err
+			for _, table := range []string{"sessions", "session_ends"} {
+				if _, err := tx.ExecContext(ctx, u.store.rebind(`DELETE FROM `+table+` WHERE user_id = ? AND created_at < ?`), id, cutoff.UTC()); err != nil {
+					return err
+				}
 			}
 		}
 		if err := u.store.drive.RevokeSSOSubjectGrants(ctx, tx, provider, subject, cutoff); err != nil {
@@ -1378,7 +1380,7 @@ func (s *SQLStore) inTx(ctx context.Context, apply func(*sql.Tx) error) error {
 // revokeGrants ends every credential-derived grant of an account: sessions and MFA challenges.
 
 func (s *SQLStore) revokeGrants(ctx context.Context, tx *sql.Tx, userID string) error {
-	for _, table := range []string{"sessions", "mfa_challenges"} {
+	for _, table := range []string{"sessions", "session_ends", "mfa_challenges"} {
 		if _, err := tx.ExecContext(ctx, s.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
 			return err
 		}
@@ -1427,6 +1429,16 @@ func (s *sessionStore) CreateSession(ctx context.Context, sess *Session, expecte
 	}
 	return nil
 }
+
+// The reasons EndedSession gives.
+const (
+	EndExpired  = "expired"  // the sign-in ran out by time
+	EndRestored = "restored" // KyIdentity ended it because it was restored from a backup (LogoutToken.Restored)
+)
+
+// KeptKeyTTL is how long after its sign-in ended a browser may keep its keyring key to open its own
+// copy once more, and so how long EndedSession answers. It is counted from the end and never renewed.
+const KeptKeyTTL = 7 * 24 * time.Hour
 
 // SSOLogoutFence outlives the 5-minute login callback window, so a logout or MFA reset that
 // lands while the browser is still finishing a login also ends it.
@@ -1542,20 +1554,34 @@ func (s *sessionStore) EndLinkedDevices(ctx context.Context, provider, subject, 
 			return err
 		}
 		var err error
-		other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, end)
+		if other, err = s.store.drive.RevokeLinkedDevices(ctx, tx, provider, subject, org, cutoff, end); err != nil || token.Restored {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, s.store.rebind(`DELETE FROM session_ends WHERE created_at < ? AND user_id IN (SELECT id FROM users WHERE sso_subject = ? AND sso_provider IN ('scim', 'kysignon') AND (? = '' OR org_id = ?))`), cutoff.UTC(), subject, org, org)
 		return err
 	})
 	return other, err
 }
 
-// deleteSessions spends token, deletes the sessions matching where, and runs extra in one transaction.
+// deleteSessions spends token, deletes the sessions matching where, and what is kept of those that
+// ended before (session_ends has the same columns), and runs extra in one transaction. With
+// token.Restored it notes why they end instead, and what is kept stays.
 func (s *sessionStore) deleteSessions(ctx context.Context, token LogoutToken, extra func(*sql.Tx) error, where string, args ...any) error {
 	return s.store.inTx(ctx, func(tx *sql.Tx) error {
 		if err := s.spendLogoutToken(ctx, tx, token); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...); err != nil {
-			return err
+		tables := []string{"sessions", "session_ends"} // in this order, see noteEnds
+		if token.Restored {
+			tables = tables[:1]
+			if err := s.noteEnds(ctx, tx, EndRestored, s.store.now(), where, args...); err != nil {
+				return err
+			}
+		}
+		for _, table := range tables {
+			if _, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM `+table+` WHERE `+where), args...); err != nil {
+				return err
+			}
 		}
 		if extra != nil {
 			return extra(tx)
@@ -1653,7 +1679,11 @@ func (s *sessionStore) expired(ctx context.Context, sess *Session) error {
 	now := s.store.now().UTC()
 	if !now.Before(sess.ExpiresAt) || (!sess.HardExpiresAt.IsZero() && !now.Before(sess.HardExpiresAt)) {
 		// The hourly sweep removes a row this delete misses.
-		return errors.Join(ErrSessionExpired, s.DeleteSession(ctx, sess.TokenHash))
+		end := sess.ExpiresAt
+		if !sess.HardExpiresAt.IsZero() && sess.HardExpiresAt.Before(end) {
+			end = sess.HardExpiresAt
+		}
+		return errors.Join(ErrSessionExpired, s.ExpireSession(ctx, sess.TokenHash, end))
 	}
 	return nil
 }
@@ -1864,8 +1894,12 @@ func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
 		if _, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO session_logouts (token_hash, expires_at) VALUES (?, ?) ON CONFLICT (token_hash) DO UPDATE SET expires_at = excluded.expires_at`), tokenHash, now.Add(fenceTTL)); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE token_hash = ?"), tokenHash)
-		return err
+		for _, table := range []string{"sessions", "session_ends"} {
+			if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM "+table+" WHERE token_hash = ?"), tokenHash); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -1878,15 +1912,100 @@ func (s *sessionStore) EndSession(ctx context.Context, tokenHash string) error {
 }
 
 func (s *sessionStore) DeleteUserSessions(ctx context.Context, userID string) error {
-	_, err := s.store.db.ExecContext(ctx, s.store.rebind("DELETE FROM sessions WHERE user_id = ?"), userID)
-	return err
+	return s.store.inTx(ctx, func(tx *sql.Tx) error {
+		for _, table := range []string{"sessions", "session_ends"} {
+			if _, err := tx.ExecContext(ctx, s.store.rebind("DELETE FROM "+table+" WHERE user_id = ?"), userID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *sessionStore) CleanExpiredSessions(ctx context.Context) error {
 	now := s.store.now().UTC()
-	q := s.store.rebind("DELETE FROM sessions WHERE expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)")
-	_, err := s.store.db.ExecContext(ctx, q, now, now)
+	if err := s.expire(ctx, now, `expires_at <= ? OR (hard_expires_at IS NOT NULL AND hard_expires_at <= ?)`, now, now); err != nil {
+		return err
+	}
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind(`DELETE FROM session_ends WHERE ended_at <= ?`), now.Add(-KeptKeyTTL))
 	return err
+}
+
+func (s *sessionStore) ExpireSession(ctx context.Context, tokenHash string, end time.Time) error {
+	return s.expire(ctx, end, `token_hash = ?`, tokenHash)
+}
+
+// expire deletes the sessions matching where, all past their time. On a multi-tenant store it notes
+// that this is why each ended, and when it did (at, or when its own time was up if that was before),
+// not when that was seen. One that a logout has fenced is left to that logout, which knows whether to
+// note its end, or to the prune (drive.ReconcileLogoutFences).
+func (s *sessionStore) expire(ctx context.Context, at time.Time, where string, args ...any) error {
+	where = `(` + where + `) AND NOT ` + drive.SessionFencedSQL
+	return s.store.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.noteEnds(ctx, tx, EndExpired, at, where, args...); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.store.rebind(`DELETE FROM sessions WHERE `+where), args...)
+		return err
+	})
+}
+
+// noteEnds notes for EndedSession, on a multi-tenant store, why the sessions matching where end: at at, or
+// when their own time was up if that was before. Export-only sign-ins leave no note, and an earlier note
+// stays as it is. The caller deletes the sessions in the same transaction. Their rows are locked first, so
+// of this and a logout that deletes sessions and then notes, either this one finds no session or the
+// logout finds the note.
+func (s *sessionStore) noteEnds(ctx context.Context, tx *sql.Tx, reason string, at time.Time, where string, args ...any) error {
+	if s.store.drive == nil || !s.store.drive.Multi() {
+		return nil
+	}
+	lock := ""
+	if s.store.driver == "postgres" {
+		lock = " FOR UPDATE OF sessions"
+	}
+	const own = `CASE WHEN hard_expires_at IS NOT NULL AND hard_expires_at < expires_at THEN hard_expires_at ELSE expires_at END`
+	_, err := tx.ExecContext(ctx, s.store.rebind(`INSERT INTO session_ends (token_hash, user_id, sso_sid, created_at, reason, ended_at)
+SELECT token_hash, user_id, sso_sid, created_at, '`+reason+`', CASE WHEN `+own+` < ? THEN `+own+` ELSE ? END
+FROM sessions WHERE (`+where+`) AND NOT export_only`+lock+` ON CONFLICT (token_hash) DO NOTHING`), append([]any{at.UTC(), at.UTC()}, args...)...)
+	return err
+}
+
+func (s *sessionStore) DropEnd(ctx context.Context, tokenHash string) error {
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind(`DELETE FROM session_ends WHERE token_hash = ?`), tokenHash)
+	return err
+}
+
+func (s *sessionStore) DropEnds(ctx context.Context, sid, subject, org string, cutoff time.Time) error {
+	query, args := `DELETE FROM session_ends WHERE sso_sid = ? AND user_id IN (SELECT id FROM users WHERE org_id = ?)`, []any{sid, org}
+	if sid == "" {
+		query, args = `DELETE FROM session_ends WHERE created_at < ? AND user_id IN (SELECT id FROM users WHERE sso_subject = ? AND org_id = ?)`, []any{cutoff.UTC(), subject, org}
+	}
+	_, err := s.store.db.ExecContext(ctx, s.store.rebind(query), args...)
+	return err
+}
+
+func (s *sessionStore) EndedSession(ctx context.Context, tokenHash string) (reason string, at time.Time, err error) {
+	if s.store.drive == nil || !s.store.drive.Multi() {
+		return "", time.Time{}, ErrNotFound
+	}
+	var active bool
+	var bar drive.Bar
+	// Not rebound, like Authenticate.
+	err = s.store.db.QueryRowContext(ctx, `SELECT e.reason, e.ended_at, `+drive.ActivePrincipalSQL("e.user_id")+`, `+drive.UserBarSQL("e.user_id")+` FROM session_ends e WHERE e.token_hash = ? AND e.ended_at > ?`,
+		tokenHash, s.store.now().UTC().Add(-KeptKeyTTL)).Scan(&reason, &at, &active, &bar)
+	if errorsIs(err, sql.ErrNoRows) {
+		return "", time.Time{}, ErrNotFound
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if !active {
+		if bar == drive.HeldByCell { // says nothing about the person: ask again
+			return "", time.Time{}, ErrHeld
+		}
+		return "", time.Time{}, ErrNotFound
+	}
+	return reason, at.UTC(), nil
 }
 
 func (s *sessionStore) CleanExpiredMFAChallenges(ctx context.Context) error {

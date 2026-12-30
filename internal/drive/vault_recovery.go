@@ -190,6 +190,40 @@ func (s *Store) CommitVaultRecovery(ctx context.Context, user string, in VaultRe
 	})
 }
 
+// ResealVaultRecovery replaces the keyring envelope on the caller's newest record, and nothing else:
+// record, copy and account key stay. head is that record's hash, so an envelope made for an older
+// recovery identity is a conflict. Only an account that has an envelope gets another.
+func (s *Store) ResealVaultRecovery(ctx context.Context, user, head string, envelope []byte) error {
+	if len(envelope) == 0 || !validKeyringEnvelope(envelope) {
+		return vault.ErrInvalid
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		org, err := vaultPrincipal(ctx, tx, user)
+		if err != nil {
+			return err
+		}
+		newest, _, err := vaultRecoveryHead(ctx, tx, org, user)
+		if err != nil {
+			return err
+		}
+		if newest == nil {
+			return vault.ErrMissing
+		}
+		if newest.Hash() != head {
+			return vault.ErrConflict
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE drive_vault_recovery SET keyring_envelope=? WHERE org_id=? AND user_id=? AND sequence=? AND recovery_copy IS NOT NULL AND keyring_envelope<>''`,
+			base64.StdEncoding.EncodeToString(envelope), org, user, newest.Sequence)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return errors.Join(vault.ErrConflict, err)
+		}
+		return event(WithOrg(ctx, org), tx, user, "vault.recovery_reseal", user)
+	})
+}
+
 // VaultRecoveryCopy returns the caller's own newest record and copy, never another account's.
 func (s *Store) VaultRecoveryCopy(ctx context.Context, user string) (VaultRecovery, error) {
 	var out VaultRecovery

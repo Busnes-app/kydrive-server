@@ -61,6 +61,7 @@ func (o *orgs) orgLeft(t *testing.T, org string) map[string]int {
 	for table, q := range map[string]string{
 		"group_members":             `SELECT COUNT(*) FROM group_members WHERE user_id IN ('b1','b2') OR group_id='group-b'`,
 		"sessions":                  `SELECT COUNT(*) FROM sessions WHERE user_id IN ('b1','b2')`,
+		"session_ends":              `SELECT COUNT(*) FROM session_ends WHERE user_id IN ('b1','b2')`,
 		"drive_personal_workspaces": `SELECT COUNT(*) FROM drive_personal_workspaces WHERE owner IN ('b1','b2')`,
 		"drive_files":               `SELECT COUNT(*) FROM drive_files WHERE workspace NOT IN (SELECT id FROM drive_workspaces)`,
 		"drive_folders":             `SELECT COUNT(*) FROM drive_folders WHERE workspace NOT IN (SELECT id FROM drive_workspaces)`,
@@ -118,6 +119,7 @@ func TestOrgPurgeLeavesNothing(t *testing.T) {
 	t.Parallel()
 	o := poolOrgs(t)
 	o.exec(t, `INSERT INTO sessions(token_hash,user_id,expires_at,created_at) VALUES('sess-b','b1',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
+	o.exec(t, `INSERT INTO session_ends(token_hash,user_id,created_at,reason,ended_at) VALUES('ended-b','b1',CURRENT_TIMESTAMP,'expired',CURRENT_TIMESTAMP)`)
 	// Lifetime vault charges in both orgs: the org's and a member's share.
 	for _, org := range []string{"org-a", "org-b"} {
 		o.exec(t, `INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash) VALUES(?,?,?,1,'hash')`, org, "vault-"+org, "vault-"+org)

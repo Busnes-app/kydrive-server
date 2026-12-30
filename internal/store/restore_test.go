@@ -55,6 +55,7 @@ func restoreStore(t *testing.T) (*SQLStore, drive.File) {
 		`INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires) VALUES('service','owner','` + ws + `','Service','reader','service-hash',1)`,
 		`INSERT INTO drive_links(id,workspace,resource_kind,resource_id,role,scope,token_hash,created_by,created) VALUES('org','` + ws + `','file','` + f.ID + `','reader','org','org-hash','owner','now'),('guest','` + ws + `','file','` + f.ID + `','reader','guest','guest-hash','owner','now')`,
 		`INSERT INTO drive_link_users VALUES('org','owner','now')`,
+		`INSERT INTO session_ends(token_hash,user_id,created_at,reason,ended_at) VALUES('ended','owner',CURRENT_TIMESTAMP,'expired',CURRENT_TIMESTAMP)`,
 		`INSERT INTO drive_editor_sessions(id,file_id,revision,user_id,token_hash,expires) VALUES('editor','` + f.ID + `',1,'owner','editor-hash',1)`,
 		`INSERT INTO drive_editor_documents(key,file_id,base_revision,current_revision,closed) VALUES('document','` + f.ID + `',1,1,false)`,
 		`INSERT INTO drive_editor_saves(key,digest,revision) VALUES('document','digest',1)`,
@@ -91,7 +92,7 @@ func TestResetAfterRestore(t *testing.T) {
 		if err := s.ResetAfterRestore(ctx); err != nil {
 			t.Fatal(err)
 		}
-		for _, table := range []string{"sessions", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes", "drive_service_tokens", "drive_links", "drive_link_users", "drive_editor_sessions", "drive_editor_documents", "drive_editor_saves", "drive_upload_sessions", "drive_upload_segments", "drive_upload_receipts"} {
+		for _, table := range []string{"sessions", "session_ends", "mfa_challenges", "drive_app_passwords", "drive_devices", "drive_device_codes", "drive_service_tokens", "drive_links", "drive_link_users", "drive_editor_sessions", "drive_editor_documents", "drive_editor_saves", "drive_upload_sessions", "drive_upload_segments", "drive_upload_receipts"} {
 			var n int
 			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err != nil || n != 0 {
 				t.Errorf("%s contains restored grants: %d, %v", table, n, err)

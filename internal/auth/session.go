@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/config"
@@ -19,7 +20,10 @@ import (
 const (
 	SessionCookieName = "ky_session"
 	CSRFCookieName    = "ky_csrf"
-	HeaderCSRF        = "X-CSRF-Token"
+	// EndCookieName names a hosted sign-in after it ended, so the page can ask why it did
+	// (EndHash). It signs nobody in.
+	EndCookieName = "ky_session_end"
+	HeaderCSRF    = "X-CSRF-Token"
 
 	// Hosted multi-tenant web session ceilings (single-tenant keeps fixed SessionTTL).
 	HostedSessionAbsoluteTTL   = 24 * time.Hour
@@ -170,8 +174,50 @@ func (sm *SessionManager) issue(ctx context.Context, w http.ResponseWriter, r *h
 		Domain:   sm.config.CookieDomain,
 	})
 	sm.writeCSRFCookie(w, rawToken, cookieExpires)
+	if multi {
+		if old := sm.EndHash(r); old != "" { // this sign-in takes the last one's place
+			if err := sm.store.Sessions().DropEnd(ctx, old); err != nil {
+				log.Printf("note of the last sign-in not deleted: %s", qmark.LogText(err))
+			}
+		}
+		if exportOnly {
+			sm.writeEndCookie(w, "", time.Unix(0, 0))
+		} else {
+			sm.writeEndCookie(w, tokenHash+"."+sm.endMAC(tokenHash), hardExpiresAt.Add(store.KeptKeyTTL))
+		}
+	}
 
 	return sess, rawToken, nil
+}
+
+func (sm *SessionManager) endMAC(tokenHash string) string {
+	return crypto.ComputeHMACSHA256([]byte("ky-session-end:"+tokenHash), sm.config.SessionSecret)
+}
+
+func (sm *SessionManager) writeEndCookie(w http.ResponseWriter, value string, expires time.Time) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sm.cookieName(EndCookieName),
+		Value:    value,
+		Path:     "/",
+		Expires:  expires,
+		HttpOnly: true,
+		Secure:   sm.config.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+		Domain:   sm.config.CookieDomain,
+	})
+}
+
+// EndHash is the token hash the end cookie names, for store.Sessions.EndedSession, "" without a genuine one.
+func (sm *SessionManager) EndHash(r *http.Request) string {
+	cookie, err := r.Cookie(sm.cookieName(EndCookieName))
+	if err != nil {
+		return ""
+	}
+	hash, mac, _ := strings.Cut(cookie.Value, ".")
+	if !crypto.VerifyHMACSHA256([]byte("ky-session-end:"+hash), sm.config.SessionSecret, mac) {
+		return ""
+	}
+	return hash
 }
 
 // AuthenticateRequest reads the session cookie and returns the user. Sessions are cookie-only so
@@ -219,7 +265,11 @@ func (sm *SessionManager) Authenticate(r *http.Request) (store.Authenticated, er
 			lastActive = sess.CreatedAt.UTC()
 		}
 		if !now.Before(hard) || !now.Before(lastActive.Add(HostedSessionIdleTTL)) {
-			if err := sm.store.Sessions().DeleteSession(r.Context(), tokenHash); err != nil {
+			end := lastActive.Add(HostedSessionIdleTTL)
+			if hard.Before(end) {
+				end = hard
+			}
+			if err := sm.store.Sessions().ExpireSession(r.Context(), tokenHash, end); err != nil {
 				log.Printf("expired hosted session not deleted: %s", qmark.LogText(err))
 			}
 			return store.Authenticated{}, store.ErrSessionExpired
@@ -335,9 +385,13 @@ func (sm *SessionManager) writeCSRFCookie(w http.ResponseWriter, rawSession stri
 
 // RevokeSession ends the active session and clears the browser cookies.
 func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+	hash := sm.EndHash(r) // the sign-in ran out just before
 	if raw := sm.SessionToken(r); raw != "" {
+		hash = crypto.SHA256Hex([]byte(raw))
+	}
+	if hash != "" {
 		// A session that could not be ended keeps its cookies, so a retry really ends it.
-		if err := sm.store.Sessions().EndSession(ctx, crypto.SHA256Hex([]byte(raw))); err != nil {
+		if err := sm.store.Sessions().EndSession(ctx, hash); err != nil {
 			return err
 		}
 	}
@@ -353,6 +407,9 @@ func (sm *SessionManager) RevokeSession(ctx context.Context, w http.ResponseWrit
 		Domain:   sm.config.CookieDomain,
 	})
 
+	if sm.multi() {
+		sm.writeEndCookie(w, "", time.Unix(0, 0))
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sm.cookieName(CSRFCookieName),
 		Value:    "",

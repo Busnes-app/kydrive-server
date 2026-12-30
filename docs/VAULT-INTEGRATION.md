@@ -374,6 +374,14 @@ devices only: any `Origin` header, the staging browser origin included, is refus
   drive events (`vault.recovery_register`, `_replace`, `_rotate`). There is no step-up: device
   linking already requires it, bearer devices have no session to step up, and the copy opens
   only with the offline recovery key.
+- `PUT /api/vault-keyring-envelope` (hosted service only, `404` elsewhere) replaces
+  `keyring_envelope` on the caller's newest record, for a browser whose account got a new
+  keyring key: `{"head": "<SHA-256 of the newest record, hex>", "keyring_envelope": "<base64>"}`.
+  Nothing else changes: no record is added, and the account key, the recovery key and the copy
+  stay. It takes the browser session with its CSRF token, the signed request of a linked browser
+  of the same account, and a fresh confirmation for the action `reseal`. `409` means that another
+  record is the newest by now, or that it has no envelope to replace. It counts towards the limit of commits and is audited
+  (`vault.recovery_reseal`).
 
 The server stores only age ciphertext to an ML-KEM-768 + X25519 recipient; it refuses a copy
 in any other form. After a replacement the server refuses records and revisions signed by

@@ -72,6 +72,9 @@ type Store interface {
 type LogoutToken struct {
 	JTI     string
 	Expires time.Time
+	// Restored: the sign-ins end only because KyIdentity was restored from a backup, so on a
+	// multi-tenant store their browsers may keep the keyring key (EndRestored).
+	Restored bool
 }
 
 // PauseSettles is how long PauseDirectoryUser's pause is not lifted. KyIdentity gives up on sending
@@ -186,6 +189,17 @@ type SessionStore interface {
 	// RefundKeyringApprove restores a spent window (same end) after the approval it covered failed.
 	RefundKeyringApprove(ctx context.Context, tokenHash string, until int64, now time.Time) error
 	DeleteSession(ctx context.Context, tokenHash string) error
+	// ExpireSession deletes a session whose time ran out at end and, on a multi-tenant store, notes
+	// that for EndedSession.
+	ExpireSession(ctx context.Context, tokenHash string, end time.Time) error
+	// EndedSession says why and when a hosted sign-in ended, for KeptKeyTTL after it, while its account
+	// may sign in. Only an end that lets the browser keep its keyring key is noted, and any later
+	// logout or revocation of the sign-in or its account removes the note: ErrNotFound for every other.
+	EndedSession(ctx context.Context, tokenHash string) (reason string, at time.Time, err error)
+	// DropEnd forgets what is noted of an ended sign-in, and DropEnds of those of sid in org, or with no
+	// sid of subject's from before cutoff.
+	DropEnd(ctx context.Context, tokenHash string) error
+	DropEnds(ctx context.Context, sid, subject, org string, cutoff time.Time) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	// EndSSOSubject ends the provider subject's sessions whose credentials were verified
 	// before cutoff and fences that subject's earlier logins until fenceUntil.

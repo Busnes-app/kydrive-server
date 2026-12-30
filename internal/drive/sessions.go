@@ -472,13 +472,14 @@ func (s *Store) ReconcileLogoutFences(ctx context.Context, tx *sql.Tx, at time.T
 
 // RevokeUserCredentials ends, in the caller's transaction, everything that a user whose access ends
 // had given out: pending computer links are deleted,
-// linked computers revoked (no wipe), and service tokens, guest links and public links revoked. Nil (no
+// linked computers revoked (no wipe), what is kept of ended sign-ins deleted, and service tokens, guest links and public links revoked. Nil (no
 // drive store) is a no-op.
 func (s *Store) RevokeUserCredentials(ctx context.Context, tx *sql.Tx, user string) error {
 	if s == nil {
 		return nil
 	}
 	for _, q := range []string{
+		`DELETE FROM session_ends WHERE user_id=?`,
 		`DELETE FROM drive_device_codes WHERE user_id=?`,
 		`UPDATE drive_service_tokens SET revoked=true WHERE user_id=? AND revoked=false`,
 		`UPDATE drive_links SET revoked=1 WHERE created_by=? AND scope='guest' AND revoked=0`,

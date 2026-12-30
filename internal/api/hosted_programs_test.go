@@ -267,6 +267,7 @@ POST /api/staff/public-strikes/{id}/restore
 GET /api/suite/apps
 POST /api/suite/kypost/status
 POST /api/vault-browser/token
+PUT /api/vault-keyring-envelope
 POST /api/vault-relay/check
 GET /api/vault-relay/checkpoint
 PUT /api/vault-relay/checkpoint

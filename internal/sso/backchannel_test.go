@@ -83,6 +83,24 @@ func TestVerifyLogoutToken(t *testing.T) {
 		}
 	}
 
+	// ky_restored: only true counts, and anything else is no, never a refusal.
+	for _, tc := range []struct {
+		restored, reason any
+		want             bool
+	}{
+		{true, nil, true}, {true, "sign_in_again", true}, {true, "something_new", true}, {true, "access_revoked", false},
+		{false, nil, false}, {nil, nil, false}, {"true", nil, false}, {1, nil, false}, {[]bool{true}, nil, false}, {map[string]any{"at": 1}, nil, false},
+	} {
+		c := valid()
+		c["ky_restored"], c["ky_reason"] = tc.restored, tc.reason
+		if got, err := client.VerifyLogoutToken(ctx, signJWT(t, key, logoutHeader, c)); err != nil || got.Restored != tc.want || got.SessionID != "sid-1" {
+			t.Fatalf("ky_restored %v, ky_reason %v: claims=%+v error=%v, want %v", tc.restored, tc.reason, got, err, tc.want)
+		}
+	}
+	if got, err := client.VerifyLogoutToken(ctx, signJWT(t, key, logoutHeader, valid())); err != nil || got.Restored {
+		t.Fatalf("no ky_restored: claims=%+v error=%v", got, err)
+	}
+
 	cases := map[string]func(h map[string]string, c map[string]any) *rsa.PrivateKey{
 		"foreign key":    func(h map[string]string, c map[string]any) *rsa.PrivateKey { return other },
 		"wrong audience": func(h map[string]string, c map[string]any) *rsa.PrivateKey { c["aud"] = "other"; return key },
