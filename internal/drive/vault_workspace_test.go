@@ -3,6 +3,7 @@ package drive_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -359,6 +360,75 @@ func TestBindingGoesWithItsVault(t *testing.T) {
 	if got, err := f.d.WorkspaceVault(f.ctx, f.ws); err != nil || got != "" {
 		t.Fatalf("binding outlived its vault: %q %v", got, err)
 	}
+}
+
+// TestMyFilesTakesOnlyItsOwnersVault: My files is bound only to a vault its owner made, with their key of now or
+// an earlier one of their recovery records. A shared workspace takes any manager's vault, as before.
+func TestMyFilesTakesOnlyItsOwnersVault(t *testing.T) {
+	t.Parallel()
+	f := newBoundFixture(t)
+	now, earlier := vault.Key{Recipient: "now", Signing: []byte("now")}, strings.Repeat("e", 64)
+	body, err := json.Marshal(now)
+	noErr(t, "key", err)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := f.db.Exec(q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	keys := func() {
+		exec(`INSERT INTO drive_vault_user_keys(org_id,user_id,body) VALUES(?,'wmgr',?)`, drive.DefaultOrg, string(body))
+		exec(`INSERT INTO drive_vault_recovery(org_id,user_id,sequence,body,key_fingerprint) VALUES(?,'wmgr',1,'{}',?)`, drive.DefaultOrg, earlier)
+	}
+	// made is a vault whose first record signer signed, naming fingerprint for them, with wmgr as a manager.
+	made := func(signer, fingerprint string) string {
+		t.Helper()
+		members := [][2]string{{signer, vault.Manager}}
+		if signer != "wmgr" {
+			members = append(members, [2]string{"wmgr", vault.Manager})
+		}
+		id := plantVault(t, f.db, drive.DefaultOrg, f.ws, members...)
+		var data []byte
+		if err := f.db.QueryRow(`SELECT body FROM drive_vault_records WHERE vault_id=?`, id).Scan(&data); err != nil {
+			t.Fatal(err)
+		}
+		var r vault.Record
+		noErr(t, "record", json.Unmarshal(data, &r))
+		r.State.Members[0].Fingerprint = fingerprint
+		data, err := json.Marshal(r)
+		noErr(t, "record", err)
+		exec(`UPDATE drive_vault_records SET body=? WHERE vault_id=?`, string(data), id)
+		return id
+	}
+	mine, err := f.d.EnsurePersonalWorkspace(f.ctx, "wmgr")
+	noErr(t, "My files", err)
+	bind := func(id, workspace string) error {
+		return f.d.BindVaultWorkspace(f.ctx, objects.DirTree(t.TempDir()), "wmgr", id, workspace)
+	}
+	refused := func(what, id string, want error) {
+		t.Helper()
+		if err := bind(id, mine); !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", what, err, want)
+		}
+		if got, err := f.d.WorkspaceVault(f.ctx, mine); err != nil || got != "" {
+			t.Fatalf("%s: My files has vault %q, %v", what, got, err)
+		}
+	}
+	refused("an owner without a key", made("wmgr", now.Fingerprint()), vault.ErrDenied)
+	keys()
+	refused("somebody else's vault", made("wed", now.Fingerprint()), vault.ErrDenied)
+	refused("a key the owner never had", made("wmgr", strings.Repeat("f", 64)), vault.ErrDenied)
+	refused("no key named", made("wmgr", ""), vault.ErrDenied)
+	folder := uuid.NewString()
+	exec(`INSERT INTO drive_vaults(org_id,id,log_id,sequence,hash,kind) VALUES(?,?,?,1,'h',?)`, drive.DefaultOrg, folder, "log-"+folder, string(vault.People))
+	exec(`INSERT INTO drive_vault_records(org_id,vault_id,sequence,body,kind) SELECT org_id,?,1,body,? FROM drive_vault_records WHERE vault_id=?`, folder, string(vault.People), made("wmgr", now.Fingerprint()))
+	refused("a people folder", folder, vault.ErrConflict)
+
+	// The key was replaced between making the vault and binding it.
+	noErr(t, "earlier key", bind(made("wmgr", earlier), mine))
+	exec(`DELETE FROM drive_workspace_vaults WHERE workspace=?`, mine)
+	noErr(t, "current key", bind(made("wmgr", now.Fingerprint()), mine))
+	noErr(t, "a shared workspace with another manager's vault", bind(made("wed", "x"), f.ws))
 }
 
 // TestEraseDropsTheVaultBoundToMyFiles: erasing an account takes the vault bound to its My

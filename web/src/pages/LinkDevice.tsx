@@ -34,7 +34,7 @@ function parse(search: string): LinkRequest | null {
   return ok ? r : null;
 }
 
-export function LinkDevice({ onClose }: { onClose: () => void }) {
+export function LinkDevice({ hosted = false, onClose }: { hosted?: boolean; onClose: () => void }) {
   const [raw] = useState(() => sessionStorage.getItem(pending) ?? '');
   const [request] = useState(() => parse(raw));
   const [stepUp, stepUpNode] = useStepUp();
@@ -66,6 +66,9 @@ export function LinkDevice({ onClose }: { onClose: () => void }) {
       <h2 id="link-device-heading">{request?.platform === 'vault-browser' ? 'Link a vault browser' : 'Link a computer'}</h2>
       {!request ? <>
         <Alert>This link request is not valid. Start linking again from the {names.drive} app on your computer.</Alert>
+        <div className="button-row"><button type="button" className="btn-secondary" onClick={cancel}>Close</button></div>
+      </> : hosted && request.platform !== 'vault-browser' ? <>
+        <Alert>The {names.drive} desktop app can't be linked with this service. Open your files in the browser.</Alert>
         <div className="button-row"><button type="button" className="btn-secondary" onClick={cancel}>Close</button></div>
       </> : <>
         <p>Link <strong>{request.name}</strong> ({platforms[request.platform]}) to your {names.drive}?</p>

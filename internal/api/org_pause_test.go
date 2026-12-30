@@ -40,6 +40,7 @@ func newCredentials(t *testing.T, m *multiAPI) *credentials {
 	t.Helper()
 	c := &credentials{t: t, m: m, cookie: m.session["a1"], service: strings.Repeat("h", 64)}
 	stepUpSession(t, m.st, c.cookie, "approve")
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // what stops a full link is tested with one
 	c.device = linkSigned(t, m.srv, c.cookie, api.DeviceOriginForTest(m.srv))
 	workspace := m.ids["org-a"]["workspace"]
 	if _, err := m.st.Drive().CreateServiceToken(context.Background(), "a1", workspace, "Robot", "reader", c.service); err != nil {
@@ -135,6 +136,65 @@ func TestStoppedOrgPausesItsPeople(t *testing.T) {
 	for what, got := range c.answers() {
 		if ended := got.Code == http.StatusUnauthorized || strings.Contains(got.Body.String(), `"authenticated":false`); !ended && what != "service token" || strings.Contains(got.Body.String(), "org_not_active") {
 			t.Fatalf("deleted, %s: %d %s", what, got.Code, got.Body.String())
+		}
+	}
+}
+
+// While its people are paused, a linked device's request for a workspace's changes or snapshot is a 503
+// with no data: a pause ends no access, so the computer is to wait.
+// Browsers keep the 403 and its code, a role taken away is still a 403, and a revocation comes first.
+func TestPausedSyncIsAnOutage(t *testing.T) {
+	t.Parallel()
+	m := setupMultiServer(t)
+	c := newCredentials(t, m)
+	workspace := m.ids["org-a"]["workspace"]
+	base := "/api/drive/workspaces/" + workspace
+	sync := []string{base + "/changes?after=0", base + "/snapshot"}
+	device := func(path string) *httptest.ResponseRecorder {
+		return serve(m.srv, c.device.request("GET", path, nil))
+	}
+	work := func(when string) {
+		t.Helper()
+		for _, path := range sync {
+			if got := device(path); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), m.ids["org-a"]["file"]) {
+				t.Fatalf("%s, %s: %d %s", when, path, got.Code, got.Body)
+			}
+		}
+	}
+	work("before")
+	for _, stop := range []struct{ name, on, off string }{
+		{"suspended", `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`, `UPDATE drive_orgs SET status='active' WHERE id='org-a'`},
+		{"turned off", `UPDATE drive_orgs SET enabled=0 WHERE id='org-a'`, `UPDATE drive_orgs SET enabled=1 WHERE id='org-a'`},
+		{"turned off for the person", `UPDATE users SET status='paused' WHERE id='a1'`, `UPDATE users SET status='active' WHERE id='a1'`},
+	} {
+		m.exec(t, stop.on)
+		for _, path := range sync {
+			got := device(path)
+			unavailable(t, stop.name+", "+path, got)
+			if strings.Contains(got.Body.String(), m.ids["org-a"]["file"]) || got.Header().Get("Retry-After") == "" {
+				t.Errorf("%s, %s: %v %s", stop.name, path, got.Header(), got.Body)
+			}
+			orgNotActive(t, stop.name+", browser, "+path, send(t, m.srv, "GET", path, "", c.cookie, ""))
+		}
+		orgNotActive(t, stop.name+", another route", device("/api/drive/workspaces"))
+		m.exec(t, stop.off)
+		work("after " + stop.name)
+	}
+
+	// The person's place in the workspace is taken away: that is no pause.
+	m.exec(t, `DELETE FROM group_members WHERE group_id=? AND user_id='a1'`, m.ids["org-a"]["group"])
+	for _, path := range sync {
+		if got := device(path); got.Code != http.StatusForbidden && got.Code != http.StatusNotFound {
+			t.Errorf("no role, %s: %d %s", path, got.Code, got.Body)
+		}
+	}
+
+	// An ordered erase is told during a pause too.
+	m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-a'`)
+	m.exec(t, `UPDATE drive_devices SET revoked_at=?,wipe=1 WHERE hash=?`, time.Now().Unix(), crypto.SHA256Hex([]byte(c.device.token)))
+	for _, path := range sync {
+		if got := device(path); got.Code != http.StatusUnauthorized || strings.TrimSpace(got.Body.String()) != `{"error":"device_revoked","wipe":true}` {
+			t.Errorf("revoked while suspended, %s: %d %s", path, got.Code, got.Body)
 		}
 	}
 }
@@ -1225,6 +1285,7 @@ func TestLinkedDevicesByLogoutReason(t *testing.T) { // not parallel: newFakeKyS
 		for _, platform := range []string{"android", "windows"} {
 			t.Run(name+", "+platform, func(t *testing.T) {
 				m, f := multiSSO(t)
+				drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 				f.org = "org-a"
 				m.exec(t, `UPDATE users SET sso_provider='kysignon',sso_subject='sub-a1' WHERE id='a1'`)
 				m.exec(t, `UPDATE drive_orgs SET status='suspended' WHERE id='org-b'`)

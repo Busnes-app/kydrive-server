@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -79,10 +80,55 @@ func boundMembership(ctx context.Context, q queryer, org string, record vault.Re
 	return nil
 }
 
+// ownVault refuses to bind vault id to somebody's My files unless they made it: they signed its first record,
+// with their key of now or an earlier one of their recovery records. The signatures were checked when both were
+// stored. A shared workspace takes the vault of any of its managers.
+func ownVault(ctx context.Context, tx *sql.Tx, org, id, workspace string) error {
+	var owner string
+	err := tx.QueryRowContext(ctx, `SELECT owner FROM drive_personal_workspaces WHERE workspace=?`, workspace).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var data []byte
+	if err := tx.QueryRowContext(ctx, `SELECT body FROM drive_vault_records WHERE org_id=? AND vault_id=? AND sequence=1`, org, id).Scan(&data); err != nil {
+		return err
+	}
+	var first vault.Record
+	if err := json.Unmarshal(data, &first); err != nil {
+		return err
+	}
+	founder, found := first.State.Member(owner)
+	if first.Signer != owner || !found {
+		return vault.ErrDenied
+	}
+	key, err := vaultUserKey(ctx, tx, org, owner)
+	if errors.Is(err, vault.ErrMissing) {
+		return vault.ErrDenied
+	}
+	if err != nil {
+		return err
+	}
+	if key.Fingerprint() == founder.Fingerprint {
+		return nil
+	}
+	var earlier bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM drive_vault_recovery WHERE org_id=? AND user_id=? AND key_fingerprint=?)`, org, owner, founder.Fingerprint).Scan(&earlier); err != nil {
+		return err
+	}
+	if !earlier {
+		return vault.ErrDenied
+	}
+	return nil
+}
+
 // BindVaultWorkspace binds vault id to workspace for good. The caller manages both, both are
 // in the caller's org, the workspace has no vault and no file or folder in any state, and the vault has
-// no version, upload or editor binding. The vault's quota moves to the workspace. Its open upload
-// sessions end with it and lose what staging holds of them, which the server could read.
+// no version, upload or editor binding. My files takes only a vault its owner made (ownVault). The vault's
+// quota moves to the workspace. Its open upload sessions end with it and lose what staging holds of them, which
+// the server could read.
 func (s *Store) BindVaultWorkspace(ctx context.Context, staging objects.Tree, user, id, workspace string) error {
 	var org string
 	var ended []string
@@ -104,6 +150,9 @@ func (s *Store) BindVaultWorkspace(ctx context.Context, staging objects.Tree, us
 			return vault.ErrMissing
 		}
 		if err := authorize(ctx, tx, user, workspace, roleRank[vault.Manager]); err != nil {
+			return err
+		}
+		if err := ownVault(ctx, tx, org, id, workspace); err != nil {
 			return err
 		}
 		var used bool

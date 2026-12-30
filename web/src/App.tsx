@@ -267,11 +267,11 @@ export const App: React.FC = () => {
 
   if (exportOnly) return <>{notice && <div className="app-notice"><Alert>{notice}</Alert></div>}<ExportOnly user={user.id} until={exportUntil} onLogout={() => void handleLogout()} onSignedOut={() => void signedOutElsewhere()} /></>;
 
-  if (linking) return <LinkDevice onClose={() => setLinking(false)} />;
+  // Hosted refuses plaintext content routes and programs; the views then offer only vault actions.
+  const hosted = settings?.e2e_only === true;
+  if (linking) return <LinkDevice hosted={hosted} onClose={() => setLinking(false)} />;
 
   const admin = user.role === 'admin';
-  // Hosted refuses plaintext content routes; the views then offer only vault actions.
-  const hosted = settings?.e2e_only === true;
   const tabs = ['drive', ...(admin ? ADMIN_TABS : []), ...SETTINGS_TABS];
   // An unknown address lands on the drive, or Settings' first section.
   const fallback = chosenTab?.startsWith('settings/') ? SETTINGS_TABS[0] : 'drive';
@@ -303,7 +303,7 @@ export const App: React.FC = () => {
       {activeTab === 'activity' && <AdminActivity />}
       {activeTab === 'backup' && <Backup />}
       {activeTab === 'server-settings' && <Settings settings={settings} onOpenAppearance={() => go('settings/appearance')} />}
-      {activeTab.startsWith('settings/') && <PersonalSettings section={activeTab.slice('settings/'.length)} user={user}
+      {activeTab.startsWith('settings/') && <PersonalSettings section={activeTab.slice('settings/'.length)} user={user} hosted={hosted}
         openInNewTab={openInNewTab} onOpenInNewTabChange={value => void changeOpenInNewTab(value)} />}
     </AppHeader>
   );

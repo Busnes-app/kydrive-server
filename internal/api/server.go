@@ -1100,13 +1100,14 @@ func (s *Server) productName() string {
 // writeUnavailable answers a request the store could not serve while checking who sent it:
 // 503, never 401, so a browser keeps its session and a client its credentials and keys. The
 // cause is logged, never sent. ErrOrgNotActive, the refusal that ends nothing either, is a 403
-// with its own code.
+// with its own code, except on the routes of pauseIsOutage.
 func (s *Server) writeUnavailable(w http.ResponseWriter, err error) {
-	if errors.Is(err, drive.ErrOrgNotActive) {
+	if !errors.Is(err, drive.ErrOrgNotActive) {
+		log.Printf("[API] store unavailable: %s", qmark.LogText(err))
+	} else if _, sync := w.(pausedSync); !sync {
 		s.writeJSON(w, http.StatusForbidden, map[string]string{"error": s.productName() + " is not active for your organization", "code": orgNotActive})
 		return
 	}
-	log.Printf("[API] store unavailable: %s", qmark.LogText(err))
 	w.Header().Set("Retry-After", "5")
 	// Keep this exact text: desktop (kydrive-desktop core/api/api.go savedNothing) and Android
 	// (KyDrive-for-Android Drive.kt) match it verbatim to distinguish retryable 503s.

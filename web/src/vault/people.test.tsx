@@ -1183,6 +1183,14 @@ describe('people folders: the pages', () => {
       expect(rows()).toEqual([['a.txt', false]]);
     });
 
+    it('counts several dropped folders that could not be read, and names them', async () => {
+      await budget();
+      const dir = (name: string) => ({ kind: 'file', getAsFile: () => null, webkitGetAsEntry: () => ({ isFile: false, name, createReader: () => ({ readEntries: (_: unknown, fail: (e: Error) => void) => fail(new Error('NotReadableError')) }) }) });
+      fireEvent.drop(document.querySelector('.drive-files-panel')!, { dataTransfer: { types: ['Files'], items: [dir('papers'), dir('plans')] } });
+      const said = await screen.findByText('2 folders could not be read completely. Files missing from them were not saved in “Budget”.');
+      expect([...said.parentElement!.querySelectorAll('li')].map(li => li.textContent)).toEqual(['papers', 'plans']);
+    });
+
     it('says nothing of files that were saved or left out', async () => {
       await budget();
       choose('plan.txt');

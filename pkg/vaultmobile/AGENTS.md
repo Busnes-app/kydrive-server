@@ -25,6 +25,12 @@ opened files.
 - Every exported function that can fail turns a panic into an error (`caught`): a panic would end the app.
 - An `error` from `Client.Check` means that no check was made. It proves nothing about the workspace or the
   link, and the app deletes nothing for it. What a check found is `Outcome.Code`.
+- `CheckOwn` is the only check for what the server calls the account's own workspace. The first record must be
+  signed by this account: `not_own_workspace` otherwise, and `own_key_unproven` when it was an earlier key and no
+  verified recovery chain leads from it to the key this phone holds. The records don't name the workspace, so
+  the outcome stays `Reduced`, a question, until `ConfirmReduced`, also when the record or the phone knows the
+  vault already. The founder, the members' keys and which vault it is are pinned by that answer and not before.
+  The heads the check saw are kept at once: they only ever refuse an older state of that same vault.
 - `device_revoked` is reported only when `GET /api/drive/device` and `GET /api/vault/account` both say it, and
   `Outcome.Wipe` only when both ask for it. Every other code, `device_wipe_pending` too, deletes nothing.
 - `sign_in_again` is the outcome also when KyDrive itself refuses a request because the sign-in is over. Like

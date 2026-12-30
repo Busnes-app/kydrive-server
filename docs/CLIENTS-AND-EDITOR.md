@@ -14,6 +14,8 @@ client searches and previews what it holds, and the routes answer 404.
 
 ## Linked computers
 
+This section is about servers you run yourself. A hosted server links no desktop app and no phone by QR code, and refuses one linked earlier: its files stay on the device, and the person can still see and revoke it. The browser, and a phone app that signs in and only reads, work there.
+
 The KyDrive desktop app ([kydrive-desktop](https://github.com/Busnes-app/kydrive-desktop), in development) keeps chosen workspaces in a local folder. Choosing **Link** in the app opens KyDrive in the browser; after the usual sign-in, the user approves the computer by name. The app receives its own credential, kept in the computer's keychain, and never sees a password. Shared with me is not synced yet.
 
 **Phones** link with KyDrive for Android ([KyDrive-for-Android](https://github.com/Busnes-app/KyDrive-for-Android), in development). **Settings → Phones & apps → Devices → Link a phone** asks the user to confirm it's them, then shows a QR code that works once, for two minutes; the app scans it and gets the same kind of credential as a computer. Anyone who scans the code first gets that credential, so the dialog names the phone that used it, with **Revoke**.
