@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { Alert } from '../components/Alert';
-import { onDeviceWiped } from './client';
+import { isWipedAccount, onDeviceWiped } from './client';
 
 // Files somebody chose that were not saved, and whose page no longer shows it: the folder or workspace
 // closed or was left. They are named above whatever is on the screen until the person closes the notice.
@@ -9,14 +9,14 @@ type Unsaved = { where: string; name: string; maybe: boolean };
 
 let user = ''; // whose files these are: an upload that ends after a sign-out tells the next account nothing
 let files: readonly Unsaved[] = [];
-let hidden = false; // a wiped browser keeps no names, only how many files there are
+let hidden = false; // a wiped browser keeps no names, only how many files there are, until the page reloads
 const heard = new Set<() => void>();
 const set = (next: readonly Unsaved[]) => { files = next; for (const hear of [...heard]) hear(); };
 const listen = (hear: () => void) => { heard.add(hear); return () => { heard.delete(hear); }; };
 const bare = (f: Unsaved): Unsaved => ({ ...f, where: '', name: '' });
 
 export const addUnsaved = (of: string, where: string, name: string, maybe = false) => { if (of !== user) return; const f = { where, name, maybe }; set([...files, hidden ? bare(f) : f]); };
-const begin = (id: string) => { user = id; hidden = false; set([]); };
+const begin = (id: string) => { user = id; hidden = isWipedAccount(id); set([]); };
 onDeviceWiped(() => { hidden = true; set(files.map(bare)); });
 
 const count = (n: number) => n === 1 ? '1 file you chose' : `${n} files you chose`;

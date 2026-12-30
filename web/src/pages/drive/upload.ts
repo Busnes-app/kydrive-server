@@ -85,16 +85,21 @@ export type Entry = { dirs: string[]; file: File };
 
 // fromDataTransfer must run inside the drop handler: the items are gone once it returns.
 // Without an entry (no directory support), a dropped item is taken as a plain file.
-export async function fromDataTransfer(dt: DataTransfer): Promise<{ dirs: string[][]; files: Entry[] }> {
+// unread hears the path of each file or folder that can't be read, and the rest goes on; without it
+// the first one ends the reading.
+export async function fromDataTransfer(dt: DataTransfer, unread?: (path: string) => void): Promise<{ dirs: string[][]; files: Entry[] }> {
   const items = Array.from(dt.items).filter(i => i.kind === 'file').map(i => ({ entry: i.webkitGetAsEntry(), file: i.getAsFile() }));
-  const tree = await walk(items.flatMap(i => i.entry ? [i.entry] : []));
+  const tree = await walk(items.flatMap(i => i.entry ? [i.entry] : []), unread);
   for (const i of items) if (!i.entry && i.file) tree.files.push({ dirs: [], file: i.file });
   return tree;
 }
 
-export async function walk(roots: FileSystemEntry[]): Promise<{ dirs: string[][]; files: Entry[] }> {
+export async function walk(roots: FileSystemEntry[], unread?: (path: string) => void): Promise<{ dirs: string[][]; files: Entry[] }> {
   const dirs: string[][] = [], files: Entry[] = [];
   const visit = async (entry: FileSystemEntry, path: string[]): Promise<void> => {
+    try { await read(entry, path); } catch (e) { if (!unread) throw e; unread([...path, entry.name].join('/')); }
+  };
+  const read = async (entry: FileSystemEntry, path: string[]): Promise<void> => {
     if (entry.isFile) {
       files.push({ dirs: path, file: await new Promise<File>((ok, fail) => (entry as FileSystemFileEntry).file(ok, fail)) });
       return;

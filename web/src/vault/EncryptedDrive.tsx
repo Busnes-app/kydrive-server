@@ -40,6 +40,7 @@ type Upload = { key: number; name: string; fraction: number; done: boolean; erro
 // off: its row is no longer on the screen, so if it is not saved, the notice above the page says so (unsaved.tsx).
 type Chosen = { name: string; where: string; active: boolean; off: boolean; maybe: boolean };
 type Choice = 'replace' | 'keep' | 'cancel' | 'left'; // left: the page went away before the person chose
+type Clash = { key: number; names: string[]; answer: (c: Choice) => void };
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
 type Visit = { workspace: string; vault?: string | null; visit: number };
 type Tree = { dirs: string[][]; files: Entry[] };
@@ -171,8 +172,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // ahead: how many others save before it, once it has waited a while for its turn.
   const [saving, setSaving] = useState(false);
   const [ahead, setAhead] = useState(0);
-  const [clash, setClash] = useState<{ names: string[]; answer: (c: Choice) => void } | null>(null);
-  const unanswered = useRef<((c: Choice) => void) | null>(null); // the answer that dialog still owes
+  const [clash, setClash] = useState<Clash | null>(null);
+  const clashes = useRef<Clash[]>([]); // that one and those behind it: files can be dropped while others wait
   const chosen = useRef(new Set<Chosen>());
   const [dragging, setDragging] = useState(false);
   const [everything, setEverything] = useState(false);
@@ -216,7 +217,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const dropUploads = useCallback(() => {
     for (const c of [...chosen.current]) { c.off = true; if (!c.active) settle(c, false); }
     giveUpStopped();
-    unanswered.current?.('left'); unanswered.current = null;
+    for (const c of clashes.current.splice(0)) c.answer('left');
     setClash(null); setUploads([]);
   }, [settle, giveUpStopped]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; dropUploads(); }; }, [dropUploads]);
@@ -744,12 +745,16 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
           }
           throw e;
         });
-        const clashes = taken.filter(x => x.existing);
-        const choice = clashes.length ? await new Promise<Choice>(done => {
-          const answer = (c: Choice) => { if (unanswered.current === answer) unanswered.current = null; setClash(null); done(c); };
+        const taking = taken.filter(x => x.existing);
+        const choice = taking.length ? await new Promise<Choice>(done => {
           if (!mounted.current || left()) { done('left'); return; }
-          unanswered.current = answer;
-          setClash({ names: clashes.map(x => x.e.file.name), answer });
+          const asks: Clash = { key: Math.random(), names: taking.map(x => x.e.file.name), answer: c => {
+            clashes.current = clashes.current.filter(x => x !== asks);
+            setClash(clashes.current[0] ?? null);
+            done(c);
+          } };
+          clashes.current.push(asks);
+          setClash(clashes.current[0]);
         }) : 'keep';
         if (choice === 'left') throw new VaultChanged();
         // The batch's own names are taken before the first file is sent, so none that is numbered gets
@@ -994,7 +999,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const filesPanel = <div className={dragging ? 'panel drive-files-panel drive-drop-active' : 'panel drive-files-panel'}
     onDragOver={e => { if (canDrop(e.dataTransfer)) { e.preventDefault(); setDragging(true); } }}
     onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
-    onDrop={e => { setDragging(false); if (!canDrop(e.dataTransfer)) return; e.preventDefault(); void upload(fromDataTransfer(e.dataTransfer)); }}>
+    onDrop={e => { setDragging(false); if (!canDrop(e.dataTransfer)) return; e.preventDefault(); const where = workspace.name; void upload(fromDataTransfer(e.dataTransfer, path => addUnsaved(user, where, path))); }}>
     {trash && <div className="drive-trash-banner"><p>Restore deleted items or delete them permanently.</p>
       <div className="drive-toolbar-actions"><button className="btn-secondary" onClick={leaveTrash}><ArrowLeft size={16} aria-hidden="true" />Back to files</button></div></div>}
     {saving && <p className="drive-saving" role="status">{ahead === 0 ? 'Still saving.' : ahead === 1 ? 'Someone else is saving in this folder. Yours is next in line.' : `Others are saving in this folder. ${ahead} come before you.`} Keep this page open until it finishes.</p>}
@@ -1155,7 +1160,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         {folders.map(f => <option key={f.id} value={f.id}>{folderPath(f.id)}</option>)}
       </select></label>
     </Dialog>}
-    {clash && <Dialog title={clash.names.length === 1 ? `${clash.names[0]} already exists` : `${clash.names.length} files already exist`}
+    {clash && <Dialog key={clash.key} title={clash.names.length === 1 ? `${clash.names[0]} already exists` : `${clash.names.length} files already exist`}
       onClose={() => { clash.answer('cancel'); }}
       footer={<>
         <button type="button" className="btn-ghost" onClick={() => { clash.answer('cancel'); }}>Cancel</button>

@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { FakeVault, installLocks, seal } from './fake.test-support';
 import { MAYBE_SAVED, FOLDER_LIMIT, KEY_CHANGE, KeyChange, UNMANAGED, Unconfirmed, VaultChanged, fingerprint, lockVaultSession, notChosen, otherKey, resetVaultSession, vaultSession } from './client';
 import type { Kept, PeopleFolder, VaultSession } from './client';
 import { toBase64 } from './bridge';
-import { UnsavedFiles } from './unsaved';
+import { UnsavedFiles, addUnsaved } from './unsaved';
 import type { SharedFolders } from '../pages/Drive';
 import type { Workspace } from '../pages/drive/client';
 
@@ -1148,6 +1148,30 @@ describe('people folders: the pages', () => {
       expect(await screen.findByText('“plan.txt” may not have been saved in “Budget”. The connection was lost before that could be checked.')).toBeTruthy();
     });
 
+    it('asks about each choice of files whose names are taken, and names all of them when the folder closes', async () => {
+      await budget();
+      choose('plan.txt', 'notes.txt');
+      expect(await screen.findByText('2 files uploaded')).toBeTruthy();
+      choose('plan.txt'); choose('notes.txt'); choose('plan.txt', 'notes.txt');
+      fireEvent.click(within(await screen.findByRole('dialog', { name: 'plan.txt already exists' })).getByRole('button', { name: 'Cancel' }));
+      await screen.findByRole('dialog', { name: 'notes.txt already exists' });
+      out(); poll();
+      await mine();
+      await told('notes.txt', 'plan.txt', 'notes.txt');
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    it('names what cannot be read of a dropped folder and uploads the rest', async () => {
+      await budget();
+      const file = (name: string, reads: boolean) => ({ isFile: true, name, file: (ok: (f: File) => void, fail: (e: Error) => void) => reads ? ok(new File([name], name)) : fail(new Error('NotReadableError')) });
+      const batches = [[file('a.txt', true), file('b.txt', false), file('c.txt', true)], []];
+      const dir = { isFile: false, name: 'papers', createReader: () => ({ readEntries: (ok: (e: unknown[]) => void) => ok(batches.shift()!) }) };
+      fireEvent.drop(document.querySelector('.drive-files-panel')!, { dataTransfer: { types: ['Files'], items: [{ kind: 'file', webkitGetAsEntry: () => dir, getAsFile: () => null }] } });
+      expect(await screen.findByText('“papers/b.txt” was not saved in “Budget”.')).toBeTruthy();
+      expect(await screen.findByText('2 files uploaded')).toBeTruthy();
+      expect(rows()).toEqual([['a.txt', false], ['c.txt', false]]);
+    });
+
     it('says nothing of files that were saved or left out', async () => {
       await budget();
       choose('plan.txt');
@@ -1169,6 +1193,11 @@ describe('people folders: the pages', () => {
       choose('secret.txt', 'notes.txt');
       expect(await screen.findByText('2 files you chose were not saved.')).toBeTruthy();
       expect(document.body.textContent).not.toMatch(/secret|notes\.txt|plan\.txt/);
+      // Nor in a new frame for the same account, for an upload that ends only then.
+      cleanup();
+      render(<UnsavedFiles user="u1" />);
+      act(() => addUnsaved('u1', 'Budget', 'late.txt'));
+      expect(screen.getByRole('alert').textContent).toBe('1 file you chose was not saved.Close');
     });
 
     for (const status of [401, 403, 404, 500, 503, 0]) for (const [where, which] of [['start', (u: string) => u.endsWith('/uploads')], ['part', (u: string) => u.startsWith('/api/vault-uploads/')], ['check', (u: string) => u.includes('/feed')]] as const)
