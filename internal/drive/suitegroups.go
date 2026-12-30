@@ -27,8 +27,11 @@ type SuiteReport struct {
 // actor system, one transaction per group, so a crash halfway repeats safely and one failing
 // group does not stop the rest. A group absent from groups is left alone. Nothing it made is
 // ever deleted. org is DefaultOrg on a single-tenant store, else the org KyIdentity listed
-// groups for.
-func (s *Store) ReconcileSuiteGroups(ctx context.Context, org string, groups []suitedir.Group) (SuiteReport, error) {
+// groups for. While the app is off for a person, KyIdentity lists them in no group, so their absence says
+// nothing: a member who is paused now stays, and so does one in keep, the accounts that were paused before
+// the caller asked for the list (PausedAccounts). They are refused everywhere as before (activePrincipal),
+// and the first list asked for after the pause decides.
+func (s *Store) ReconcileSuiteGroups(ctx context.Context, org string, groups []suitedir.Group, keep ...string) (SuiteReport, error) {
 	var total SuiteReport
 	if _, ok := ctx.Value(serviceAccessKey{}).(ServiceAccess); ok || narrowed(ctx) {
 		return total, ErrDenied
@@ -42,7 +45,7 @@ func (s *Store) ReconcileSuiteGroups(ctx context.Context, org string, groups []s
 		var r SuiteReport
 		err := s.transaction(ctx, func(tx *sql.Tx) error {
 			r = SuiteReport{}
-			return s.reconcileSuiteGroup(ctx, tx, org, g, &r)
+			return s.reconcileSuiteGroup(ctx, tx, org, g, &r, append([]string{}, keep...))
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("suite group %s: %w", g.ID, err))
@@ -57,7 +60,13 @@ func (s *Store) ReconcileSuiteGroups(ctx context.Context, org string, groups []s
 	return total, errors.Join(errs...)
 }
 
-func (s *Store) reconcileSuiteGroup(ctx context.Context, tx *sql.Tx, org string, g suitedir.Group, r *SuiteReport) error {
+// PausedAccounts are org's accounts for which the app is off now.
+func (s *Store) PausedAccounts(ctx context.Context, org string) ([]string, error) {
+	return column(ctx, s.db, `SELECT id FROM users WHERE org_id=? AND status='`+UserPaused+`'`, org)
+}
+
+// reconcileSuiteGroup is ReconcileSuiteGroups for one group. A nil keep keeps nobody, paused or not.
+func (s *Store) reconcileSuiteGroup(ctx context.Context, tx *sql.Tx, org string, g suitedir.Group, r *SuiteReport, keep []string) error {
 	if g.State != suitedir.GroupActive && g.State != suitedir.GroupArchived {
 		return nil
 	}
@@ -162,6 +171,26 @@ func (s *Store) reconcileSuiteGroup(ctx context.Context, tx *sql.Tx, org string,
 	members, err := suiteMembers(ctx, tx, org, resource, g.Members)
 	if err != nil {
 		return err
+	}
+	if keep != nil {
+		have, err := tx.QueryContext(ctx, `SELECT m.user_id,u.status FROM group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? AND u.org_id=? AND u.role='user' AND u.status IN ('active','`+UserPaused+`')`, grp, org)
+		if err != nil {
+			return err
+		}
+		defer have.Close()
+		for have.Next() {
+			var id, status string
+			if err := have.Scan(&id, &status); err != nil {
+				return err
+			}
+			if (status == UserPaused || slices.Contains(keep, id)) && !slices.Contains(members, id) {
+				members = append(members, id)
+			}
+		}
+		if err := have.Err(); err != nil {
+			return err
+		}
+		have.Close()
 	}
 	added, removed, err := setSuiteMembers(ctx, tx, grp, members)
 	if err != nil {

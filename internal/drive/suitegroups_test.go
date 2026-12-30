@@ -3,6 +3,7 @@ package drive_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -260,4 +261,94 @@ func mustGroup(t *testing.T, d *drive.Store, kyid string) string {
 		t.Fatal(err)
 	}
 	return g
+}
+
+// While the app is off, KyIdentity lists nobody in a group. The paused stay in it, are refused
+// everywhere, and the first list after the pause decides who is still in it.
+func TestSuiteGroupKeepsThePaused(t *testing.T) {
+	t.Parallel()
+	st, d, root := suiteFixture(t)
+	ctx := context.Background()
+	noErr(t, "user", st.Users().CreateUser(ctx, &store.User{ID: "cleo", Username: "cleo", Email: "cleo@local.test", Role: "user", Status: "active", SSOProvider: "kysignon", SSOSubject: "sub-cleo"}))
+	all := active("g1", "Sales", "sub-alice", "sub-bob", "sub-cleo")
+	reconcile(t, d, all)
+	ws, _, _ := suiteWorkspace(t, d, "g1")
+	f, err := d.Publish(ctx, "alice", drive.File{Workspace: ws, Name: "plan.txt"}, blob(t, root, "plan"), 0)
+	noErr(t, "file", err)
+	status := func(to string, ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			noErr(t, "status", drive.ExecSQL(ctx, d, `UPDATE users SET status=? WHERE id=?`, to, id))
+		}
+	}
+	in := func(want ...string) {
+		t.Helper()
+		for _, id := range []string{"alice", "bob", "cleo"} {
+			got := suiteCount(t, d, `SELECT COUNT(*) FROM group_members m JOIN drive_suite_groups s ON s.grp=m.group_id WHERE s.kyid='g1' AND m.user_id=?`, id) == 1
+			if got != slices.Contains(want, id) {
+				t.Fatalf("%s in the group: %v, want members %v", id, got, want)
+			}
+		}
+	}
+
+	// Off for alice and bob. cleo is really taken out: their app is on.
+	status(drive.UserPaused, "alice", "bob")
+	events := suiteCount(t, d, `SELECT COUNT(*) FROM drive_events`)
+	if r := reconcile(t, d, active("g1", "Sales")); r.MembersChanged != 1 {
+		t.Fatalf("pass while off: %+v", r)
+	}
+	in("alice", "bob")
+	if r := reconcile(t, d, active("g1", "Sales")); r != (drive.SuiteReport{}) || suiteCount(t, d, `SELECT COUNT(*) FROM drive_events`) != events+1 {
+		t.Fatalf("second pass while off: %+v", r)
+	}
+	for _, id := range []string{"alice", "bob"} {
+		if err := d.Authorize(ctx, id, ws, 1); err == nil {
+			t.Fatalf("%s reads the workspace while paused", id)
+		}
+		if _, err := d.File(ctx, id, f.ID, 1); err == nil {
+			t.Fatalf("%s reads a file while paused", id)
+		}
+		if list, err := d.Workspaces(ctx, id, false); err == nil && len(list) != 0 {
+			t.Fatalf("%s sees %v while paused", id, list)
+		}
+	}
+	if err := d.Authorize(ctx, "cleo", ws, 1); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("cleo: %v", err)
+	}
+
+	// The pause ends while an older list is on its way: that list still decides nothing about them.
+	paused, err := d.PausedAccounts(ctx, drive.DefaultOrg)
+	noErr(t, "paused", err)
+	if slices.Sort(paused); !slices.Equal(paused, []string{"alice", "bob"}) {
+		t.Fatalf("paused accounts %v", paused)
+	}
+	status("active", "alice", "bob")
+	_, err = d.ReconcileSuiteGroups(ctx, drive.DefaultOrg, []suitedir.Group{active("g1", "Sales")}, paused...)
+	noErr(t, "pass with the older list", err)
+	in("alice", "bob")
+
+	// On again. bob was taken out meanwhile and loses access.
+	reconcile(t, d, active("g1", "Sales", "sub-alice"))
+	in("alice")
+	if err := d.Authorize(ctx, "alice", ws, 2); err != nil {
+		t.Fatalf("alice after the pause: %v", err)
+	}
+	if err := d.Authorize(ctx, "bob", ws, 1); !errors.Is(err, drive.ErrDenied) {
+		t.Fatalf("bob after the pause: %v", err)
+	}
+
+	// Being paused keeps nobody whose own access ended, who became an administrator, or whose
+	// group is archived, and brings nobody in.
+	reconcile(t, d, all)
+	status("inactive", "alice")
+	status(drive.UserPaused, "bob")
+	noErr(t, "role", drive.ExecSQL(ctx, d, `UPDATE users SET role='admin' WHERE id='bob'`))
+	reconcile(t, d, active("g1", "Sales", "sub-cleo"))
+	in("cleo")
+	noErr(t, "role", drive.ExecSQL(ctx, d, `UPDATE users SET role='user' WHERE id='bob'`))
+	reconcile(t, d, all)
+	in("cleo")
+	status(drive.UserPaused, "cleo")
+	reconcile(t, d, archived("g1", "Sales"))
+	in()
 }

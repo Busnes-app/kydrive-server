@@ -117,3 +117,50 @@ func TestACallerThatLeftIsNoTimeout(t *testing.T) {
 		t.Fatalf("a caller that left: %v", err)
 	}
 }
+
+// The server closes a connection that idles too long; the next statement on it never ran.
+func TestStatementOnAConnectionClosedForIdling(t *testing.T) {
+	if !testdb.Postgres() {
+		t.Skip("PostgreSQL only")
+	}
+	db, err := qmark.Open(testdb.Config(t).DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE idled(n int)`); err != nil {
+		t.Fatal(err)
+	}
+	ways := map[string]func() error{
+		"a statement": func() error {
+			_, err := db.ExecContext(t.Context(), `INSERT INTO idled VALUES(1)`)
+			return err
+		},
+		"a query": func() error { return db.QueryRowContext(t.Context(), `SELECT 1`).Scan(new(int)) },
+		"a transaction": func() error {
+			tx, err := db.BeginTx(t.Context(), nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO idled VALUES(1)`); err != nil {
+				return err
+			}
+			return tx.Commit()
+		},
+	}
+	for name, run := range ways {
+		if _, err := db.ExecContext(t.Context(), `SET idle_session_timeout=50`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(300 * time.Millisecond) // under the second after which pgx looks first
+		if err := run(); !qmark.ClosedIdle(err) || qmark.Interrupted(err) != "" || qmark.TimedOut(err) {
+			t.Errorf("%s: %v", name, err)
+		}
+		var n int
+		if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM idled`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("after %s: %d rows, %v", name, n, err)
+		}
+	}
+}

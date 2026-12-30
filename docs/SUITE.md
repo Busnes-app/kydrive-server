@@ -31,7 +31,9 @@ slug:
   local group `suite-group:<id>` granted editor on it. The name follows renames. Members are
   exactly the listed subjects that have an active KyDrive account signed in through KyIdentity;
   others are added at a later poll after their first sign-in. KyDrive administrators and the
-  local recovery account are never members, and nobody is made manager.
+  local recovery account are never members, and nobody is made manager. Somebody for whom KyDrive is
+  turned off for the moment stays in the group and is refused like everywhere else; once it is on again,
+  the next poll takes out whoever left the group meanwhile.
 - `archived`: members removed, then the workspace is deleted recoverably (Workspaces > Deleted
   workspaces): links and service tokens are revoked, files kept. Turning the group
   on again restores the same workspace.

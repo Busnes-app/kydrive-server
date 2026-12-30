@@ -259,6 +259,7 @@ POST /api/sso/kysignon/start
 /api/sso/kysignon/sync
 POST /api/sso/route
 GET /api/staff/public-links
+GET /api/staff/public-links/{id}
 POST /api/staff/public-links/takedown
 GET /api/staff/public-strikes
 POST /api/staff/public-strikes
