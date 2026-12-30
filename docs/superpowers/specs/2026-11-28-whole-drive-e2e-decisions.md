@@ -71,6 +71,45 @@ below them is kept as the record of what was weighed.
   the app subkey KyIdentity hands over (`#kh=`), stored as `keyring_envelope` beside the copy, and
   the one `KYR1` Emergency Kit restores it on a new browser. Self-hosted installs keep this section
   as written. The chain and the copy are unchanged, so 12A and 12C stand.
+- **A new app subkey after a restore (30 Dec, hosted only):** when KyIdentity comes back from a
+  backup without a person's app subkey, it makes a new one, and neither `keyring_envelope` nor the
+  browser's own `keyring/1` envelope opens under it. A browser that still holds the earlier subkey
+  repairs both:
+  - The browser keeps the subkey of a sign-in that ran out, or that KyIdentity ended because it was
+    itself restored, for 7 days counted from that end and never renewed. The server says which it
+    was, and until when (`ended`: `expired` or `restored`, and `key_until`, in `GET /api/auth/me`).
+    Every other end, an unknown or missing reason, a sign-out, a wipe and another account delete it.
+  - KyIdentity says the second with the claim `ky_restored: true` in the signed logout token. Its
+    `ky_reason` can't: `sign_in_again` also covers a person's own sign-out. An absent claim, any
+    other value, or one beside `access_revoked` counts as no, and the logout applies as before.
+  - The server notes such an end in `session_ends`: the hash of the session token, the account, the
+    sign-in's `sid`, when it began, why and when it ended. No IP address and no user agent. The row
+    goes 7 days after the end, and at once with a sign-out, any logout without the claim, a
+    revocation, or this browser's next sign-in. A later `ky_restored` never brings a row back.
+  - The browser asks with the cookie `ky_session_end` (HttpOnly, the session cookie's flags, a MAC),
+    which outlasts the session by those 7 days. It opens no route. `/api/auth/me` answers it with the
+    reason and the time only, at most 60 times a minute on each server process.
+  - It is used only after the same account has signed in again, and only to open that account's own
+    envelopes and seal them again under the new subkey. The page never counts as signed in because
+    of it, and nothing is written with it.
+  - `PUT /api/vault-keyring-envelope` replaces the envelope of the newest recovery record and
+    nothing else: the account key, the recovery key, the chain and the copy stay. It needs the
+    session, the signature of that account's linked browser and a fresh confirmation at KyIdentity
+    for this action alone.
+
+  Limits:
+  - A closed browser can't delete the subkey. It goes at the next page load after the 7 days, and a
+    logout too reaches a closed browser only at its next page load.
+  - While servers of two versions run side by side during an update, a logout that an older one
+    handles deletes the session but not a row already in `session_ends`.
+  - Script on this origin in that browser profile could use the kept subkey, though it can't export
+    it, as with the subkey of a running sign-in.
+  - A sign-in that starts before this page has heard of the earlier end replaces the subkey without
+    keeping it. So does a sign-in that ended for another reason. Without the earlier subkey the
+    copy stays closed until a browser that still opens it, or the Emergency Kit, gives access.
+  - A sign-in that is only for the export doesn't use the earlier subkey.
+  - If KyIdentity is later put back to a state with the earlier subkey, the new envelopes no longer
+    open and the same repair is needed again.
 
 ### D13. Decrypting code never comes from a server the user has to trust
 

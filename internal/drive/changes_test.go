@@ -448,6 +448,7 @@ var noChange = map[string]string{
 	"LoadVaultNotices":           "operator restore notices; no file or folder changes",
 	"SettleVaultRestartReport":   "report outbox only",
 	"CommitVaultRecovery":        "vault identity",
+	"ResealVaultRecovery":        "vault identity",
 	"MakePeopleFolder":           "separate vault membership catalogue",
 	"PeopleFolders":              "read",
 	"PeopleFolderMembers":        "read",

@@ -591,6 +591,17 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 			s.logoutWaits(w, err)
 			return
 		}
+		// The sign-in may stay, but no logout leaves the key of one that is over.
+		if s.multi() && !claims.Restored {
+			sid, cutoff := claims.SessionID, claims.IssuedAt
+			if !claims.DevicesBefore.IsZero() {
+				sid, cutoff = "", claims.DevicesBefore
+			}
+			if err := s.store.Sessions().DropEnds(r.Context(), sid, claims.Subject, claims.OrgID, cutoff.Add(time.Second)); err != nil {
+				s.logoutWaits(w, err)
+				return
+			}
+		}
 		var done bool
 		if served, done = s.keepForOrg(w, r, claims); done {
 			return
@@ -598,7 +609,7 @@ func (s *Server) handleKySignOnBackchannelLogout(w http.ResponseWriter, r *http.
 	}
 	// A token acts once, spent with the revocation it carries: a replay answers like the first
 	// delivery and changes nothing, and a failed revocation leaves it for the retry.
-	token := store.LogoutToken{JTI: claims.JTI, Expires: claims.Expires}
+	token := store.LogoutToken{JTI: claims.JTI, Expires: claims.Expires, Restored: claims.Restored}
 	rec := &store.AuditRecord{Action: "auth.sso_backchannel_logout", Resource: "session"}
 	if !claims.DevicesBefore.IsZero() {
 		rec.Resource = "device"
@@ -705,7 +716,7 @@ func (s *Server) logoutOrg(claims *sso.LogoutClaims) string {
 // service tokens from before the logout end first, as expired.
 func (s *Server) endSignIn(ctx context.Context, claims *sso.LogoutClaims, linked bool, token store.LogoutToken) error {
 	if linked {
-		if _, err := s.store.Sessions().EndLinkedDevices(ctx, "kysignon", claims.Subject, s.logoutOrg(claims), claims.IssuedAt.Add(time.Second), drive.LinksExpired, store.LogoutToken{}); err != nil {
+		if _, err := s.store.Sessions().EndLinkedDevices(ctx, "kysignon", claims.Subject, s.logoutOrg(claims), claims.IssuedAt.Add(time.Second), drive.LinksExpired, store.LogoutToken{Restored: token.Restored}); err != nil {
 			return err
 		}
 	}

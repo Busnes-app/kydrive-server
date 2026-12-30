@@ -34,7 +34,7 @@ var (
 		// Vault routes require a signed device, which a KyPost peer never holds.
 		"LoginTokens", "SetLoginTokens", "RefreshLoginTokens",
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault", "GiveVaultKeys",
-		"CommitVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
+		"CommitVaultRecovery", "ResealVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "BindVaultEditor", "VaultEditorBinding", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
 		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault",
 		"MakePeopleFolder", "PeopleFolders", "PeopleFolderMembers", "RenamePeopleFolder", "LeavePeopleFolder", "SetPeopleFolderDeleted", "PurgePeopleFolders",

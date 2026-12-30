@@ -158,6 +158,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]bool{"logged_out": true})
 }
 
+// sessionEndLimit is how often a minute one browser may ask why its last sign-in ended.
+const sessionEndLimit = 60
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	user, sess, err := s.sessions.AuthenticateRequest(r)
 	if err != nil && !auth.SignedOut(err) {
@@ -166,7 +169,23 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+		out := map[string]any{"authenticated": false}
+		// Why the last sign-in of this browser ended, if that lets it keep its keyring key, and until
+		// when. Without this the page forgets the key.
+		if hash := s.sessions.EndHash(r); s.multi() && hash != "" {
+			if !s.allowLocal("session-end:"+hash, sessionEndLimit, time.Minute) { // no answer, so no sign-out
+				s.writeError(w, http.StatusTooManyRequests, "Too many attempts")
+				return
+			}
+			reason, at, err := s.store.Sessions().EndedSession(r.Context(), hash)
+			if err == nil {
+				out["ended"], out["key_until"] = reason, at.Add(store.KeptKeyTTL).Format(time.RFC3339)
+			} else if !errors.Is(err, store.ErrNotFound) {
+				s.writeUnavailable(w, err)
+				return
+			}
+		}
+		s.writeJSON(w, http.StatusOK, out)
 		return
 	}
 	s.sessions.RefreshCSRF(w, r, sess)

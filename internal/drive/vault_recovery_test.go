@@ -1,9 +1,11 @@
 package drive_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/Busnes-app/kydrive-server/internal/drive"
@@ -218,9 +220,38 @@ func TestRecoveryKeyringEnvelopeLivesOnTheNewestRow(t *testing.T) {
 	if err := d.CommitVaultRecovery(ctx, "enveloped", drive.VaultRecovery{Record: up.Record, Copy: up.Copy, Envelope: envelope}); err != nil {
 		t.Fatal(err)
 	}
+	// A reseal replaces the envelope and nothing beside it.
+	resealed := append([]byte{1}, bytes.Repeat([]byte{7}, 50)...)
+	head := up.Record.Hash()
+	for what, tc := range map[string]struct {
+		user, head string
+		envelope   []byte
+		want       error
+	}{
+		"no envelope":         {"enveloped", head, nil, vault.ErrInvalid},
+		"not an envelope":     {"enveloped", head, make([]byte, 40), vault.ErrInvalid},
+		"another record":      {"enveloped", strings.Repeat("0", 64), resealed, vault.ErrConflict},
+		"nobody's account":    {"nobody", head, resealed, vault.ErrDenied},
+		"the newest envelope": {"enveloped", head, resealed, nil},
+	} {
+		if err := d.ResealVaultRecovery(ctx, tc.user, tc.head, tc.envelope); !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", what, err, tc.want)
+		}
+	}
+	got, err := d.VaultRecoveryCopy(ctx, "enveloped")
+	if err != nil || !bytes.Equal(got.Envelope, resealed) || !bytes.Equal(got.Copy, up.Copy) || got.Record.Hash() != head {
+		t.Fatalf("after the reseal: %+v, %v", got, err)
+	}
 	rotated := recoveryMust(vaultclient.RotateRecovery(up.Record, identity, first, second))
 	if err := d.CommitVaultRecovery(ctx, "enveloped", drive.VaultRecovery{Record: rotated.Record, Copy: rotated.Copy}); err != nil {
 		t.Fatal(err)
+	}
+	// That rotation left no envelope: a reseal is no way to add one.
+	if err := d.ResealVaultRecovery(ctx, "enveloped", rotated.Record.Hash(), resealed); !errors.Is(err, vault.ErrConflict) {
+		t.Fatalf("an envelope where there was none: %v", err)
+	}
+	if err := d.ResealVaultRecovery(ctx, "enveloped", head, resealed); !errors.Is(err, vault.ErrConflict) {
+		t.Fatalf("an envelope of the older recovery identity: %v", err)
 	}
 	var kept int
 	if err := testdb.Open(t, cfg).QueryRow(`SELECT COUNT(*) FROM drive_vault_recovery WHERE keyring_envelope<>''`).Scan(&kept); err != nil || kept != 0 {

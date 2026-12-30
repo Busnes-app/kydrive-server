@@ -18,7 +18,7 @@ import { AckRequired, DeviceWiped, FeedRolledBack, KEY_CHANGE, KeyHere, NotRecor
 import { knownVault } from './known';
 import type { Assurance, Checked, RestoreOffer } from './client';
 import { sealLink, sharingStatus } from './links';
-import { currentKek, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
+import { currentKek, dropEarlierKey, earlierKey, isUndecryptable, keyringScope, restartDone, restartOnce, startSignIn, wrapFor } from './keyring';
 import type { KeyringErrorCode } from '../ky-ui/keyring.js';
 import { OtherVault } from './OtherVault';
 import { DownloadAll } from './DownloadAll';
@@ -33,6 +33,9 @@ import { isGone } from './client';
 import type { Entitled, FolderMember, Invite, Item, Kept, PeopleFolder, Undecided, Unplaced, VaultConfig, VaultKind, VaultSession, Version } from './client';
 
 // The notice every page that handles encrypted files shows (D13 as amended on 29 Nov).
+
+// RESEAL is set while KyIdentity confirms that the account's copy is sealed again (resealCopy).
+const RESEAL = 'ky-keyring-reseal';
 
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'relink' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<boolean> };
@@ -183,6 +186,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   historyNow.current = history;
   const [linksAllowed, setLinksAllowed] = useState(false);
   const [stepUp, stepUpNode] = useStepUp();
+  const [reseal, setReseal] = useState(false);
   const [confirm, confirmNode, withdraw] = useConfirm();
   const uploadInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
@@ -414,14 +418,18 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         const { kek, error } = await currentKek();
         if (!live) return;
         if (!kek) { setLockedBy(error ?? 'continued_without_key'); setPhase('locked'); return; }
-        s.useKeyring(wrapFor(kek));
+        s.useKeyring(wrapFor(kek), await earlierKey(kek));
         const approve = (body: Record<string, string>) => stepUp(() => change('/api/devices/approve', 'POST', body));
         // A device the server no longer knows or revoked without a wipe (a rebuilt server, expiry,
         // sign-out) is linked again once per page; the keyring restores the key, so nothing only
         // this browser held is lost.
         const relink = async (e: unknown) => { if (!staleDevice(e) || !s.relinkOnce()) throw e; await orTheirs(() => s.relinkHosted(approve)); };
         const openKey = async () => {
-          if (s.hasKey()) await s.unlockHosted();
+          if (s.hasKey()) try { await s.unlockHosted(); } catch (e) {
+            // Sealed under a key that is gone. The account's copy may be under this one since: link again and take that.
+            if (!isUndecryptable(e) || !s.relinkOnce()) throw e;
+            await s.relinkHosted(approve);
+          }
           else if (await s.link(approve) === 'new') await s.createKeyHosted();
           else await s.restoreHosted();
         };
@@ -445,6 +453,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         }
         if (!live) return;
         try { await openAll(); } catch (e) { if (await s.giveWay(e)) await openKey(); else await relink(e); if (live) await openAll(); }
+        if (live) await lookAtCopy(s, () => live);
         return;
       } else if (!s.isUnlocked()) { setPhase(s.hasKey() ? 'unlock' : 'link'); return; }
       try { await openAll(); } catch (e) { if (!await s.giveWay(e)) throw e; if (live) await takeTheirs(s); }
@@ -452,6 +461,28 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     return () => { live = false; };
     // Only a change of workspace or vault, or Try again, reopens; open reads the rest when it runs.
   }, [user, config, workspace.id, workspace.vault, workspace.role, tries]);
+
+  // The account's copy on the server may be sealed under the key of an earlier sign-in, which this
+  // browser alone still has (earlierKey): then the page offers to seal it under the present one.
+  const lookAtCopy = async (s: VaultSession, here: () => boolean) => {
+    let under: boolean;
+    try { under = await s.isUnderEarlierKey(); } catch { return; } // the next opening asks again
+    if (!under) await dropEarlierKey();
+    if (!here()) return;
+    setReseal(under);
+    const begun = sessionStorage.getItem(RESEAL) === user; // back from KyIdentity, which confirmed it
+    sessionStorage.removeItem(RESEAL);
+    if (under && begun) await resealCopy(s);
+  };
+  const resealCopy = async (s: VaultSession) => {
+    setBusy(true); setMessage('');
+    try {
+      // Another tab or browser may have done it.
+      if (await s.isUnderEarlierKey()) await stepUp(() => s.resealRecovery(), () => sessionStorage.setItem(RESEAL, user));
+      await dropEarlierKey();
+      setReseal(false);
+    } catch (e) { fail(e, now()); } finally { setBusy(false); }
+  };
 
   const signInAgain = () => signInAfresh().catch(e => setMessage(e instanceof Error ? e.message : 'Sign out failed. Try again.'));
   const signInPrompt = <div className="button-row"><button onClick={() => void signInAgain()}>Sign in again</button></div>;
@@ -1057,6 +1088,11 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     {assurance.signIn && <div className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}><p>{SIGN_IN_AGAIN}</p>{signInPrompt}</div>}
     {assurance.held && !assurance.notRecorded && !assurance.warning && !assurance.signIn && <p className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>An earlier change from this browser is still being checked, so changes wait. Refresh to check again.</p>}
     {assurance.warning && <div style={{ marginBottom: '1rem' }}><Alert>{say(assurance.warning)}</Alert></div>}
+    {reseal && session && <section className="panel" aria-labelledby="vault-reseal-heading" style={{ marginBottom: '1rem' }}>
+      <h2 id="vault-reseal-heading">Save your encryption key again</h2>
+      <p>The key that {names.account} keeps for you has changed since you last signed in here. Save your encryption key under the new one, or your other browsers and devices can't open your files. Your files and your encryption key stay the same. This browser can do it for 7 days after your last sign-in ended.</p>
+      <div className="button-row"><button disabled={busy} onClick={() => void resealCopy(session)}>Save key again</button></div>
+    </section>}
     {assurance.accountCap && <section className="panel" aria-labelledby="vault-reset-heading" style={{ marginBottom: '1rem' }}>
       <h2 id="vault-reset-heading">Reset your device record</h2>
       {resetLink ? <>

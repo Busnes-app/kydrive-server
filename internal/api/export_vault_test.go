@@ -490,12 +490,9 @@ func TestExportOnlyBrowserRoutes(t *testing.T) {
 
 var anyRoute = regexp.MustCompile(`(?:HandleFunc|Handle)\("([^"]+)"`)
 
-// TestExportOnlySignInReachesNothingElse asks for every registered route with an export-only
-// sign-in's cookie, and with the browser it linked. Each answer other than a refusal, and other
-// than what somebody not signed in gets, is listed here.
-func TestExportOnlySignInReachesNothingElse(t *testing.T) {
-	v := newExportVault(t)
-	v.stop("suspended", true)
+// everyRoute is every registered route, as "METHOD /path".
+func everyRoute(t *testing.T) []string {
+	t.Helper()
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -520,6 +517,16 @@ func TestExportOnlySignInReachesNothingElse(t *testing.T) {
 	if len(routes) < 170 {
 		t.Fatalf("only %d routes found", len(routes))
 	}
+	return routes
+}
+
+// TestExportOnlySignInReachesNothingElse asks for every registered route with an export-only
+// sign-in's cookie, and with the browser it linked. Each answer other than a refusal, and other
+// than what somebody not signed in gets, is listed here.
+func TestExportOnlySignInReachesNothingElse(t *testing.T) {
+	v := newExportVault(t)
+	v.stop("suspended", true)
+	routes := everyRoute(t)
 	fill := strings.NewReplacer("{id}", v.head.Vault, "{file}", v.file, "{item}", v.file, "{revision}", "1", "{user}", "usr_upmgr", "{log}", v.receipts[0].Log, "{$}", "")
 	param := regexp.MustCompile(`\{[^}]+\}`)
 	cookie := v.exporter("upmgr", 900)

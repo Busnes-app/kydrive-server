@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { FakeVault, RECOVERY, installLocks, seal, sealedFor } from './fake.test-support';
 import { lockVaultSession, resetVaultSession } from './client';
 import { toBase64 } from './bridge';
+import { signInAfresh } from './signin';
 import { askForHelp } from '../brand';
 import { encodeBytes, handoffTranscript, openEnvelope } from '../ky-ui/keyring.js';
 import type { CachedKek, HandoffBinding, KeyringStore, SeedRow } from '../ky-ui/keyring.js';
@@ -10,7 +11,8 @@ import type { Workspace } from '../pages/drive/client';
 import type { ReactNode } from 'react';
 
 // The in-memory store stands in for IndexedDB; every other keyring function is the real one.
-const mem = { seeds: new Map<string, SeedRow>(), kek: undefined as CachedKek | undefined };
+type Kept = CachedKek & { until: number };
+const mem = { seeds: new Map<string, SeedRow>(), kek: undefined as CachedKek | undefined, old: undefined as Kept | undefined };
 const store: KeyringStore = {
   putSeed: async row => { mem.seeds.set(row.keyring_pk, row); },
   getSeed: async pk => mem.seeds.get(pk),
@@ -20,7 +22,9 @@ const store: KeyringStore = {
   getKek: async () => mem.kek,
   deleteKek: async () => { mem.kek = undefined; },
 };
-vi.mock('../ky-ui/keyring.js', async original => ({ ...await original<typeof import('../ky-ui/keyring.js')>(), openKeyringStore: () => store }));
+// The key of a sign-in that ran out has a store of its own.
+const oldStore: KeyringStore = { ...store, putKek: async record => { mem.old = record as Kept; }, getKek: async () => mem.old, deleteKek: async () => { mem.old = undefined; } };
+vi.mock('../ky-ui/keyring.js', async original => ({ ...await original<typeof import('../ky-ui/keyring.js')>(), openKeyringStore: (app: string) => app === 'kydrive' ? store : oldStore }));
 
 let fake: FakeVault;
 vi.mock('./bridge', async original => ({ ...await original<typeof import('./bridge')>(), loadBridge: () => Promise.resolve(fake.bridge) }));
@@ -82,7 +86,7 @@ async function beginReturn(opts: { fragment?: boolean; kh_pk?: string; claim?: n
 beforeEach(() => {
   installLocks();
   fake = new FakeVault(); bridgeWithXWing();
-  spy = []; mem.seeds.clear(); mem.kek = undefined;
+  spy = []; mem.seeds.clear(); mem.kek = undefined; mem.old = undefined;
   localStorage.clear(); sessionStorage.clear(); resetVaultSession(); keyring.setKeyringScope(null); keyring.setLanding(null);
   history.replaceState(null, '', '/');
   vi.stubGlobal('fetch', fake.fetch);
@@ -1128,5 +1132,253 @@ describe('test fake', () => {
     expect(f.bridge.call('unlock', { Passphrase: 'the right secret', Sealed: sealedFor('the right secret') })).toBe('u1');
     expect(() => f.bridge.call('unlock', { Passphrase: 'a wrong secret', Sealed: sealedFor('the right secret') })).toThrow('Could not unlock the browser vault key');
     expect(() => f.bridge.call('unlock', { Passphrase: 'the right secret', Sealed: 'c29tZXRoaW5nIGVsc2U=' })).toThrow('Could not unlock the browser vault key');
+  });
+});
+
+// A sign-in that ran out leaves its key for seven days, to open the account's own copy with (keyring.ts endKeyring).
+describe('the key of a sign-in that ran out', () => {
+  const DAY = 86_400_000;
+  const in7 = () => new Date(Date.now() + 7 * DAY - 60_000).toISOString();
+  // The keyring came back and only this app's key was made again: the version numbers are the old ones.
+  const newKek = async (scope = SCOPE): Promise<CachedKek> => ({ scope, keyring_version: RING, key_version: 1, cachedAt: Date.now(),
+    kek: await crypto.subtle.importKey('raw', new Uint8Array(32).fill(9), 'HKDF', false, ['deriveKey', 'deriveBits']) });
+  const kept = async (until = Date.now() + DAY, over: Partial<CachedKek> = {}): Promise<Kept> => ({ ...await hostedKek(), ...over, until });
+  const envelope = async (kek: CachedKek, purpose: string, text: string) => toBase64(await keyring.wrapFor(kek).seal(purpose, new TextEncoder().encode(text)));
+  const opened = async (kek: CachedKek, purpose: string, b64: string) => new TextDecoder().decode(await keyring.wrapFor(kek).open(purpose, Uint8Array.from(atob(b64), c => c.charCodeAt(0))));
+  const show = async (me: Record<string, unknown>, settings: Record<string, unknown> = { keyring_issuer: ISSUER }) => {
+    const asked = vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).startsWith('/api/settings') ? { sso_required: true, sso_enabled: true, ...settings } : String(input) === '/api/auth/me' ? me : {}));
+    vi.stubGlobal('fetch', asked);
+    const { App } = await import('../App');
+    render(<App />);
+    await waitFor(() => expect(asked.mock.calls.some(([u]) => String(u).startsWith('/api/settings'))).toBe(true));
+  };
+  const signedOut = { authenticated: false };
+
+  it.each(['expired', 'restored'])('stays when the server says %s, until the server\'s time, and nothing takes the page for signed in', async ended => {
+    mem.kek = await hostedKek();
+    const was = mem.kek.kek, until = in7();
+    await show({ ...signedOut, ended, key_until: until });
+    await waitFor(() => expect(mem.kek).toBeUndefined());
+    expect(mem.old).toMatchObject({ scope: SCOPE, until: Date.parse(until) });
+    expect(mem.old!.kek).toBe(was);
+    expect(was.extractable).toBe(false);
+    keyring.setKeyringScope(SCOPE);
+    expect((await keyring.currentKek()).kek).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Upload files' })).toBeNull();
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['no reason', {}],
+    ['no time', { ended: 'expired' }],
+    ['a time that is over', { ended: 'expired', key_until: new Date(Date.now() - 1000).toISOString() }],
+    ['a time that is none', { ended: 'expired', key_until: 'soon' }],
+    ['an unknown reason', { ended: 'something_new', key_until: in7() }],
+    ['a reason that is no text', { ended: ['expired'], key_until: in7() }],
+    ...['sign_in_again', 'access_revoked', 'device_revoked', 'signed_out'].map((ended): [string, Record<string, unknown>] => [ended, { ended, key_until: in7() }]),
+  ])('is forgotten at once with %s, and one kept before too', async (_, answer) => {
+    mem.kek = await hostedKek(); mem.old = await kept();
+    await show({ ...signedOut, ...answer });
+    await waitFor(() => expect([mem.kek, mem.old]).toEqual([undefined, undefined]));
+  });
+
+  it('never stays longer than seven days, whatever the server says, and a second end does not renew it', async () => {
+    mem.kek = await hostedKek();
+    await keyring.endKeyring('expired', new Date(Date.now() + 90 * DAY).toISOString());
+    expect(mem.old!.until).toBeLessThanOrEqual(Date.now() + 7 * DAY);
+    mem.old = await kept(Date.now() + DAY);
+    const first = mem.old;
+    // The next sign-in had another key, and ran out as well: the older key is the one still needed.
+    mem.kek = await newKek();
+    await keyring.endKeyring('expired', in7());
+    expect(mem.old).toBe(first);
+    expect(mem.kek).toBeUndefined();
+    // Asked again, with nothing cached, nothing changes.
+    await keyring.endKeyring('expired', in7());
+    expect(mem.old).toBe(first);
+  });
+
+  it.each([
+    ['is over', async () => kept(Date.now() - 1)],
+    ['would last longer than it can, after the clock was set back', async () => kept(Date.now() + 8 * DAY)],
+    ['is another account\'s', async () => kept(undefined, { scope: [ISSUER, 'org-a', 'someone-else', 'client-1'] })],
+  ])('is removed at the next page load when it %s', async (_, make) => {
+    mem.kek = await newKek(); mem.old = await make();
+    await show({ authenticated: true, user: { id: 'u1', username: 'u1', display_name: 'U', role: 'user' }, keyring_scope: SCOPE });
+    await waitFor(() => expect(mem.old).toBeUndefined());
+    expect(mem.kek).toBeTruthy();
+  });
+
+  it('is removed when it is over although the page is signed out or the server is not there', async () => {
+    mem.old = await kept(Date.now() - 1);
+    await show({ ...signedOut, ended: 'expired', key_until: in7() });
+    await waitFor(() => expect(mem.old).toBeUndefined());
+    cleanup();
+    mem.old = await kept(Date.now() - 1); mem.kek = await hostedKek();
+    vi.stubGlobal('fetch', async () => Response.json({ error: 'unavailable' }, { status: 503 }));
+    const { App } = await import('../App');
+    render(<App />);
+    await waitFor(() => expect(mem.old).toBeUndefined());
+    expect(mem.kek).toBeTruthy();
+  });
+
+  it('is never looked for on a self-hosted server', async () => {
+    const asked = [vi.spyOn(oldStore, 'getKek'), vi.spyOn(oldStore, 'putKek'), vi.spyOn(oldStore, 'deleteKek')];
+    await show({ ...signedOut, ended: 'expired', key_until: in7() }, {});
+    cleanup();
+    await show({ authenticated: true, user: { id: 'u1', username: 'u1', display_name: 'U', role: 'user' } }, {});
+    await new Promise(r => setTimeout(r, 50));
+    for (const a of asked) expect(a).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['at sign-out', async () => { keyring.setKeyringScope(SCOPE); await signInAfresh(() => {}); }],
+    ['when the account changes or signs out in the menu', async () => keyring.clearKeyring()],
+  ])('goes %s', async (_, end) => {
+    mem.kek = await newKek(); mem.old = await kept();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => Response.json(String(input) === '/api/auth/me' ? { authenticated: true } : {}));
+    await end();
+    expect([mem.kek, mem.old]).toEqual([undefined, undefined]);
+  });
+
+  it('stays when the page offers to sign in again after the sign-in ran out', async () => {
+    mem.kek = await hostedKek(); keyring.setKeyringScope(SCOPE);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => Response.json(String(input) === '/api/auth/me' ? { ...signedOut, ended: 'expired', key_until: in7() } : {}));
+    await signInAfresh(() => {});
+    expect(mem.kek).toBeUndefined();
+    expect(mem.old).toBeTruthy();
+  });
+
+  it('goes when the server orders this browser wiped', async () => {
+    const { view } = await ready();
+    const { App } = await import('../App');
+    const page = vi.fn(async (input: RequestInfo | URL) => Response.json(String(input) === '/api/auth/me' ? { authenticated: true, user: { id: 'u1', username: 'u1', display_name: 'U', role: 'user' }, keyring_scope: SCOPE } : {}));
+    vi.stubGlobal('fetch', page);
+    render(<App />);
+    await screen.findAllByRole('button');
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => /^\/api\/(vaults|vault-keys|vault-recovery|vault-witness)/.test(String(input)) ? Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }) : fake.fetch(input, init));
+    view();
+    await waitFor(() => expect([mem.kek, mem.old]).toEqual([undefined, undefined]));
+  });
+
+  it('serves only the account that is signed in, beside another key, and not once it is over', async () => {
+    const now = await newKek();
+    mem.old = await kept();
+    expect(await keyring.earlierKey(now)).toBeNull(); // nobody is signed in
+    expect(mem.old).toBeTruthy();
+    keyring.setKeyringScope(SCOPE);
+    const old = (await keyring.earlierKey(now))!;
+    expect(Object.keys(old).sort()).toEqual(['open', 'until']); // it seals nothing
+    const text = Uint8Array.from(atob(await envelope(mem.old, 'recovery', 'x')), c => c.charCodeAt(0));
+    expect(new TextDecoder().decode(await old.open('recovery', text))).toBe('x');
+    vi.spyOn(Date, 'now').mockReturnValue(old.until);
+    await expect(old.open('recovery', text)).rejects.toMatchObject({ code: 'decrypt_failed' });
+    vi.restoreAllMocks();
+    // The same key again, as after most sign-ins: there is nothing to do with it.
+    expect(await keyring.earlierKey(await hostedKek())).toBeNull();
+    expect(mem.old).toBeUndefined();
+  });
+
+  // ready is a browser and a server whose envelopes are under the key before, and a sign-in with a new one.
+  const ready = async () => {
+    const first = await hostedKek(), next = await newKek();
+    keyring.setKeyringScope(SCOPE); keyring.setLanding({ kek: first, error: null });
+    const w: Workspace = { ...ws(), id: crypto.randomUUID() };
+    const view = () => render(<EncryptedDrive workspace={w} user="u1" config={config} onBound={() => {}} onPlaintext={() => {}} />);
+    const bound = vi.fn();
+    render(<EncryptedDrive workspace={w} user="u1" config={config} onBound={bound} onPlaintext={() => {}} />);
+    await waitFor(() => expect(bound).toHaveBeenCalled());
+    w.vault = [...fake.records.keys()].at(-1)!;
+    cleanup(); resetVaultSession(); fake.locked = true;
+    keyring.setLanding(null); mem.kek = next; mem.old = { ...first, until: Date.now() + DAY };
+    return { first, next, view };
+  };
+  const button = () => screen.findByRole('button', { name: 'Save key again' });
+
+  it('opens the files, seals this browser\'s secret anew at once, and offers to replace the account\'s copy', async () => {
+    const { next, view } = await ready();
+    const before = fake.recoveryBody!;
+    view();
+    const save = await button();
+    const secret = await opened(next, 'local', localStorage.getItem('kydrive-vault-local:u1')!);
+    expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(fake.recoveryBody).toBe(before); // nothing on the server changes unasked
+    fireEvent.click(save);
+    // It takes a confirmation at KyIdentity for this alone.
+    expect(await screen.findByRole('button', { name: /Continue to/ })).toBeTruthy();
+    expect(fake.recoveryBody).toBe(before);
+    expect(mem.old).toBeTruthy();
+    cleanup(); resetVaultSession(); fake.locked = true;
+    // Back from there the page finishes by itself, once.
+    sessionStorage.setItem('ky-keyring-reseal', 'u1'); fake.confirmedReseal = true;
+    view();
+    await waitFor(() => expect(mem.old).toBeUndefined());
+    expect(sessionStorage.getItem('ky-keyring-reseal')).toBeNull();
+    expect(await opened(next, 'recovery', fake.recoveryBody!.keyring_envelope!)).toBe(RECOVERY);
+    const { keyring_envelope: _a, ...rest } = fake.recoveryBody!, { keyring_envelope: _b, ...was } = before;
+    expect(rest).toEqual(was); // only the wrapped key
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save key again' })).toBeNull());
+    const put = fake.requests.filter(r => r.url === '/api/vault-keyring-envelope');
+    expect(put.length).toBeGreaterThan(0);
+    for (const r of put) expect(new Headers(r.headers).get('KyDrive-Signature')).toBe('sig');
+    expect(JSON.stringify(fake.requests.map(r => new TextDecoder().decode(r.body)))).not.toContain(RECOVERY);
+  });
+
+  it('is dropped without a word when the account\'s copy opens with the present key', async () => {
+    const { next, view } = await ready();
+    fake.recoveryBody!.keyring_envelope = await envelope(next, 'recovery', RECOVERY);
+    view();
+    await waitFor(() => expect(mem.old).toBeUndefined());
+    expect(screen.queryByRole('button', { name: 'Save key again' })).toBeNull();
+    expect(await opened(next, 'local', localStorage.getItem('kydrive-vault-local:u1')!)).toBeTruthy();
+  });
+
+  it('is dropped when the copy opens with neither, and stays when the server cannot say', async () => {
+    const { view } = await ready();
+    const real = fake.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => String(input) === '/api/vault-recovery' ? Response.json({ error: 'unavailable' }, { status: 500 }) : real(input, init));
+    view();
+    await screen.findByRole('button', { name: 'Refresh' });
+    expect(mem.old).toBeTruthy();
+    cleanup(); resetVaultSession(); fake.locked = true; vi.stubGlobal('fetch', real);
+    fake.recoveryBody!.keyring_envelope = await envelope({ ...await newKek(), kek: await crypto.subtle.importKey('raw', new Uint8Array(32).fill(3), 'HKDF', false, ['deriveKey']) }, 'recovery', RECOVERY);
+    view();
+    await waitFor(() => expect(mem.old).toBeUndefined());
+    expect(screen.queryByRole('button', { name: 'Save key again' })).toBeNull();
+  });
+
+  it('a second tab that still offers it finds it done and asks for nothing', async () => {
+    const { next, view } = await ready();
+    view();
+    const save = await button();
+    fake.recoveryBody!.keyring_envelope = await envelope(next, 'recovery', RECOVERY); mem.old = undefined; // the first tab
+    fireEvent.click(save);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save key again' })).toBeNull());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(fake.requests.some(r => r.url === '/api/vault-keyring-envelope')).toBe(false);
+  });
+
+  it('another browser, whose key is gone, opens the account again from the copy sealed anew', async () => {
+    const { next, view } = await ready();
+    mem.old = undefined;
+    fake.recoveryBody!.keyring_envelope = await envelope(next, 'recovery', RECOVERY);
+    view();
+    await screen.findByRole('button', { name: 'Refresh' });
+    expect(await opened(next, 'local', localStorage.getItem('kydrive-vault-local:u1')!)).toBeTruthy();
+  });
+
+  it('without the earlier key a browser whose own envelope is under the present one still opens its files', async () => {
+    const { next, view } = await ready();
+    view();
+    await button();
+    cleanup(); resetVaultSession(); fake.locked = true; mem.old = undefined;
+    // The browser's link ended with the sign-in, and the account's copy opens with no key KyIdentity has.
+    let linked = false;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/vault-browser/token') linked = true;
+      return !linked && /^\/api\/(vaults|vault-keys|vault-recovery|vault-witness)/.test(String(input)) ? Response.json({ error: 'Invalid device credential' }, { status: 401 }) : fake.fetch(input, init);
+    });
+    view();
+    await screen.findByRole('button', { name: 'Refresh' });
+    expect(await opened(next, 'local', localStorage.getItem('kydrive-vault-local:u1')!)).toBeTruthy();
   });
 });

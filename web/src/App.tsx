@@ -28,7 +28,7 @@ import { secureFetch } from './api';
 import { dropUploads, lockVaultSession, onDeviceWiped } from './vault/client';
 import { UnsavedFiles } from './vault/unsaved';
 import { finishForgetting } from './vault/stored';
-import { clearKeyring, keyringScope, setKeyringScope } from './vault/keyring';
+import { clearKeyring, endKeyring, keyringScope, purgeEarlierKey, setKeyringScope } from './vault/keyring';
 import { forgetDone } from './vault/export';
 import { Alert } from './components/Alert';
 import { names, profile } from './brand';
@@ -86,6 +86,7 @@ export const App: React.FC = () => {
     try {
       const authResp = await fetch('/api/auth/me');
       if (!authResp.ok) {
+        await purgeEarlierKey(); // an outage makes no key last longer
         // Neither an outage nor an organization that is not active is a sign-out: keep the
         // session and the cached key, and offer a retry.
         const refusal: unknown = authResp.status === 403 ? await authResp.json().catch(() => null) : null;
@@ -102,6 +103,7 @@ export const App: React.FC = () => {
         forgetSignedOut(mark);
         const scope = a.keyring_scope;
         setKeyringScope(Array.isArray(scope) && scope.length === 4 && scope.every(v => typeof v === 'string') ? scope as string[] : null);
+        if (keyringScope()) await purgeEarlierKey();
         setExportOnly(a.export_only === true);
         setExportUntil(typeof a.export_until === 'string' ? a.export_until : '');
         setUser(a.user);
@@ -110,10 +112,10 @@ export const App: React.FC = () => {
         await loadSettings();
       } else if (isRecord(a) && a.authenticated === false) {
         // A session that ended elsewhere (back-channel logout) takes the cached key with it, and what
-        // this browser noted of unfinished uploads.
+        // this browser noted of unfinished uploads. Of one that ran out, or ended with a KyIdentity restore, the key stays a week (endKeyring).
         dropUploads();
         const open = await loadSettings(true);
-        if (typeof open?.keyring_issuer === 'string') await clearKeyring();
+        if (typeof open?.keyring_issuer === 'string') { await endKeyring(a.ended, a.key_until); await purgeEarlierKey(); }
       }
     } catch (err) {
       console.error('Initialization error:', err);
@@ -123,6 +125,9 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => { void finishForgetting(); void loadSession(); }, []);
+
+  // A wiped browser keeps no key of the account.
+  useEffect(() => onDeviceWiped(() => { if (keyringScope()) void clearKeyring(); }), []);
 
   // A wiped browser keeps no folder's name in the sidebar either, also while the drive is not shown.
   useEffect(() => onDeviceWiped(() => { setMakingFolder(false); setPeople(p => p && { make: false, folders: p.folders.map(f => ({ ...f, name: '' })) }); }), []);

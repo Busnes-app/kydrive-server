@@ -17,6 +17,10 @@ const RETRIED = 'ky-keyring-retried';
 
 let store: KeyringStore | undefined;
 const keyringStore = () => store ??= openKeyringStore(APP);
+// The key of a sign-in that ran out lies in a store of its own: nothing that asks for the account's
+// key finds it there (earlierKey).
+let earlier: KeyringStore | undefined;
+const earlierStore = () => earlier ??= openKeyringStore('kydrive-old');
 
 export type Scope = string[]; // [issuer, org_id, user_id, client_id], from /api/auth/me
 export type Landing = { kek: CachedKek | null; error: KeyringErrorCode | null };
@@ -104,12 +108,70 @@ export function wrapFor(record: CachedKek): Wrap {
   };
 }
 
-// clearKeyring forgets the cached key: at sign-out, on back-channel logout and when the account changes.
+// clearKeyring forgets the cached key and the earlier one: at sign-out, on back-channel logout and when the account changes.
 export async function clearKeyring(): Promise<void> {
   landing = null;
   sessionStorage.removeItem(PENDING);
   await clearCachedKek(keyringStore()).catch(() => {});
+  await dropEarlierKey();
 }
+
+// The earlier key. KyIdentity may answer the next sign-in with another key than the one this
+// account's copy was sealed under, when its own copy of that was lost. So a key whose sign-in ran out is
+// kept for seven days from that end, and serves one purpose: after the same account signed in
+// again, it opens the account's own envelopes, to seal them under the new key.
+const KEEP = 7 * 24 * 60 * 60_000;
+type Earlier = CachedKek & { until: number };
+export type EarlierWrap = Pick<Wrap, 'open'> & { until: number };
+const same = (a: Scope, b: Scope) => a.length === b.length && a.every((v, i) => v === b[i]);
+// Only what a key opens tells it apart: an app key made again in the same keyring has the same version numbers.
+async function sameKey(a: CachedKek, b: CachedKek): Promise<boolean> {
+  const probe = await wrapFor(a).seal('compare', new Uint8Array(1));
+  try { await wrapFor(b).open('compare', probe); return true; } catch (e) { if (isUndecryptable(e)) return false; throw e; }
+}
+// A clock that was set back makes the rest longer than it can be: that is over too.
+const lasts = (until: number) => until > Date.now() && until - Date.now() <= KEEP;
+
+export async function dropEarlierKey(): Promise<void> { await earlierStore().deleteKek().catch(() => {}); }
+
+async function readEarlier(): Promise<Earlier | null> {
+  const found = await earlierStore().getKek() as Earlier | undefined;
+  if (!found) return null;
+  if (lasts(found.until) && found.kek instanceof CryptoKey && !found.kek.extractable && (!scope || same(found.scope, scope))) return found;
+  await earlierStore().deleteKek();
+  return null;
+}
+
+// purgeEarlierKey removes one that is over, or another account's, at every page load.
+export async function purgeEarlierKey(): Promise<void> { await readEarlier().catch(() => {}); }
+
+// endKeyring takes the cached key out of use when the page is signed out. ended and until are the
+// server's word that the sign-in ran out, or ended because KyIdentity was restored, and how long its key may stay; without both it is forgotten at once.
+// The time is counted from that end and never starts again: a key kept before stays the one, with its own time.
+export async function endKeyring(ended: unknown, until: unknown): Promise<void> {
+  const end = typeof until === 'string' ? Math.min(Date.parse(until), Date.now() + KEEP) : NaN;
+  if ((ended !== 'expired' && ended !== 'restored') || !lasts(end)) return clearKeyring();
+  landing = null;
+  sessionStorage.removeItem(PENDING);
+  try {
+    const key = await keyringStore().getKek(), had = await readEarlier();
+    if (key && !(had && same(had.scope, key.scope) && !await sameKey(had, key))) await earlierStore().putKek({ ...key, until: end } as Earlier);
+    await clearCachedKek(keyringStore());
+  } catch { await clearKeyring(); }
+}
+
+// earlierKey is what is kept beside current, the key of this sign-in; null when that is the same one.
+export async function earlierKey(current: CachedKek): Promise<EarlierWrap | null> {
+  try {
+    const found = scope && await readEarlier();
+    if (!found) return null;
+    if (!same(found.scope, current.scope) || await sameKey(found, current)) { await dropEarlierKey(); return null; }
+    return { until: found.until, open: async (purpose, envelope) => { if (!lasts(found.until)) throw new KeyringError('decrypt_failed'); return wrapFor(found).open(purpose, envelope); } };
+  } catch { return null; }
+}
+
+// isUndecryptable: the envelope was sealed under another key.
+export const isUndecryptable = (e: unknown) => e instanceof KeyringError && e.code === 'decrypt_failed';
 
 // restartOnce sends a failed first write back through sign-in a single time, then stays on the retry screen.
 export function restartOnce(): boolean {

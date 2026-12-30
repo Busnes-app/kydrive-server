@@ -13,11 +13,13 @@ import (
 // stepUpWindow is how long a re-proof of identity stays usable.
 const stepUpWindow = 5 * time.Minute
 
-// Two actions take a step-up of their own, proved for that action alone and spent by it: a
-// wipe (per device) and the approval of a linked device, which can enrol a first vault key.
+// Three actions take a step-up of their own, proved for that action alone and spent by it: a
+// wipe (per device), the approval of a linked device, which can enrol a first vault key, and
+// replacing the keyring envelope of the recovery copy.
 // Every other guarded route takes the general step-up, action "", good for stepUpWindow.
 const (
 	stepUpApprove = "approve"
+	stepUpReseal  = "reseal"
 	wipePrefix    = "wipe:"
 
 	hostedStepUpError = "Password step-up is not available on a hosted deployment; confirm with KyIdentity and a second factor"
@@ -25,11 +27,11 @@ const (
 
 func stepUpWipe(deviceID string) string { return wipePrefix + deviceID }
 
-// validStepUpAction accepts the general step-up or one of the two bound actions.
+// validStepUpAction accepts the general step-up or one of the bound actions.
 // Device IDs allow only ASCII identifier characters so an action cannot split the
 // "|"-delimited step-up cookie or inject spaces into audit details.
 func validStepUpAction(a string) bool {
-	if a == "" || a == stepUpApprove {
+	if a == "" || a == stepUpApprove || a == stepUpReseal {
 		return true
 	}
 	id, wipe := strings.CutPrefix(a, wipePrefix)

@@ -127,6 +127,7 @@ func source(t *testing.T) (string, string) {
 		`INSERT INTO drive_links(id,workspace,resource_kind,resource_id,role,scope,token_hash,created_by,created) VALUES('link','` + w.ID + `','file','` + f.ID + `','reader','org','link-hash','member','now')`,
 		`INSERT INTO drive_link_users VALUES('link','owner','now')`,
 		`INSERT INTO drive_service_tokens(id,user_id,workspace,name,role,token_hash,expires,revoked) VALUES('service','owner','` + w.ID + `','Service','reader','service-hash',1,true)`,
+		`INSERT INTO session_ends(token_hash,user_id,created_at,reason,ended_at) VALUES('ended','member',CURRENT_TIMESTAMP,'expired',CURRENT_TIMESTAMP)`,
 		`INSERT INTO drive_editor_sessions(id,file_id,revision,user_id,token_hash,expires,editable) VALUES('editor','` + f.ID + `',1,'member','editor-hash',1,false)`,
 		`INSERT INTO drive_editor_documents(key,file_id,base_revision,current_revision) VALUES('document','` + f.ID + `',1,1)`,
 		`INSERT INTO drive_editor_saves(key,digest,revision) VALUES('document','digest',1)`,

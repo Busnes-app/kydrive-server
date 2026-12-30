@@ -2,7 +2,8 @@ import { HttpError, ORG_PAUSE, orgStopped, record, response } from '../pages/dri
 import { knownVault, placeName } from './known';
 import { ClockWrong, clockError, fromBase64, heardDate, jsonHeader, loadBridge, toBase64 } from './bridge';
 import type { Bridge, Transport } from './bridge';
-import type { Wrap } from './keyring';
+import { secureFetch } from '../api';
+import type { EarlierWrap, Wrap } from './keyring';
 import { histories } from './history';
 import type { Histories, History } from './history';
 import { fitName, freeName } from '../pages/drive/upload';
@@ -527,7 +528,9 @@ export class VaultSession {
   // keys is the keyring wrap of a hosted account: its recovery identity and the secret that seals
   // this browser's key are wrapped under it, so no passphrase or recovery key is typed.
   private keys?: Wrap;
-  useKeyring(keys: Wrap) { this.keys = keys; }
+  // earlier opens what was sealed under the key of the sign-in before, if that was another one.
+  private earlier: EarlierWrap | null = null;
+  useKeyring(keys: Wrap, earlier: EarlierWrap | null = null) { this.keys = keys; this.earlier = earlier; }
 
   hasKey(): boolean { return localStorage.getItem(keyName(this.user)) !== null; }
   assurance(): Assurance { return this.assured; }
@@ -871,6 +874,41 @@ export class VaultSession {
     localStorage.setItem(localName(this.user), toBase64(await this.wrap().seal('local', new TextEncoder().encode(secret))));
     return secret;
   }
+  // unseal opens an envelope of this account with the keyring key, or else with the earlier one.
+  private async unseal(purpose: string, envelope: Uint8Array): Promise<{ text: string; earlier: boolean }> {
+    const read = (b: Uint8Array) => new TextDecoder().decode(b);
+    try { return { text: read(await this.wrap().open(purpose, envelope)), earlier: false }; } catch (e) {
+      if (!this.earlier) throw e;
+      try { return { text: read(await this.earlier.open(purpose, envelope)), earlier: true }; } catch { throw e; }
+    }
+  }
+  // sealLocal puts the secret of this browser's key under the keyring key, unless another tab replaced it.
+  private async sealLocal(secret: string, was: string) {
+    const envelope = toBase64(await this.wrap().seal('local', new TextEncoder().encode(secret)));
+    if (localStorage.getItem(localName(this.user)) === was) localStorage.setItem(localName(this.user), envelope);
+  }
+
+  // isUnderEarlierKey: the account's copy on the server opens only with the earlier key, so another
+  // browser could not open it. false: the earlier key has no use any more. It throws when the server can't say.
+  async isUnderEarlierKey(): Promise<boolean> {
+    if (!this.earlier) return false;
+    const copy = await this.api('GET', '/api/vault-recovery').catch(e => { if (e instanceof HttpError && e.status === 404) return null; throw e; });
+    const under = record(copy) && typeof copy.keyring_envelope === 'string' && await this.unseal('recovery', fromBase64(copy.keyring_envelope)).then(o => o.earlier, () => false);
+    if (!under) this.earlier = null;
+    return under;
+  }
+  // resealRecovery seals the account's recovery identity under the keyring key and puts it in the
+  // place of the envelope on the server. Nothing else changes there. The server takes it from this page's sign-in and
+  // this linked browser together, after a confirmation (step-up). Its record's hash says which copy it is for.
+  async resealRecovery(): Promise<void> {
+    const path = '/api/vault-keyring-envelope', copy = await this.api('GET', '/api/vault-recovery');
+    const secret = await this.keyringRecovery(copy);
+    const head = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify((copy as { record: unknown }).record))));
+    const body = JSON.stringify({ head: Array.from(head, b => b.toString(16).padStart(2, '0')).join(''), keyring_envelope: toBase64(await this.wrap().seal('recovery', new TextEncoder().encode(secret))) });
+    const signed = this.b.call<Record<string, string>>('sign', { Origin: this.origin, Method: 'PUT', Path: path, Body: toBase64(new TextEncoder().encode(body)), Headers: {} });
+    await response(await secureFetch(path, { method: 'PUT', headers: { ...signed, ...FORMAT, 'Content-Type': 'application/json' }, body, cache: 'no-store', redirect: 'error' }));
+    this.earlier = null;
+  }
   private wrap(): Wrap { if (!this.keys) throw new Error('The keyring key is not available.'); return this.keys; }
 
   // createKeyHosted makes the account's key and registers its recovery identity under the keyring key,
@@ -905,7 +943,9 @@ export class VaultSession {
     // Read together: another tab may put a new pair in their place (replaceDevice).
     const env = localStorage.getItem(localName(this.user)), sealed = localStorage.getItem(keyName(this.user));
     if (!env) throw new Error('This browser has no encryption key.');
-    this.openKey(new TextDecoder().decode(await this.wrap().open('local', fromBase64(env))), sealed);
+    const secret = await this.unseal('local', fromBase64(env));
+    this.openKey(secret.text, sealed);
+    if (secret.earlier) await this.sealLocal(secret.text, env);
   }
 
   // restoreHosted opens the recovery identity from the server's copy with the keyring key alone.
@@ -942,7 +982,7 @@ export class VaultSession {
   private async keyringRecovery(copy: unknown): Promise<string> {
     const env = record(copy) && typeof copy.keyring_envelope === 'string' ? fromBase64(copy.keyring_envelope) : null;
     if (!env) throw new Error('This account\'s recovery key was not saved under your account key, so it cannot be restored here.');
-    return new TextDecoder().decode(await this.wrap().open('recovery', env));
+    return (await this.unseal('recovery', env)).text;
   }
 
   // relinkKept links this browser again after the server forgot it (a restore), and keeps the
@@ -999,15 +1039,25 @@ export class VaultSession {
       const kept = await this.keptHosted();
       if (kept) { await this.keep('existing', kept, copy === null); return; }
     }
-    await this.restoreStaged(copy, await this.keyringRecovery(copy));
+    let recovery: string;
+    try { recovery = await this.keyringRecovery(copy); } catch (e) {
+      // It is sealed under a key KyIdentity no longer has. This browser's own opens and is the same key (keep).
+      const kept = await this.keptHosted();
+      if (!kept) throw e;
+      await this.keep('existing', kept);
+      return;
+    }
+    await this.restoreStaged(copy, recovery);
   }
   // keptHosted is this browser's key sealed again for its new link, or null when it does not open.
   private async keptHosted(): Promise<string | null> {
     const sealed = localStorage.getItem(keyName(this.user)), env = localStorage.getItem(localName(this.user));
     if (!sealed || !env) return null;
     try {
-      const secret = new TextDecoder().decode(await this.wrap().open('local', fromBase64(env)));
-      return this.b.call<string>('keepKey', { Passphrase: secret, Sealed: sealed });
+      const secret = await this.unseal('local', fromBase64(env));
+      const kept = this.b.call<string>('keepKey', { Passphrase: secret.text, Sealed: sealed });
+      if (secret.earlier) await this.sealLocal(secret.text, env);
+      return kept;
     } catch { return null; }
   }
   private hasArchive(): boolean { return Object.keys(localStorage).some(k => k.startsWith(archives(this.user))); }
