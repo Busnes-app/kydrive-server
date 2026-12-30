@@ -210,7 +210,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const settle = useCallback((c: Chosen, saved: boolean) => {
     c.active = false;
     if (saved) chosen.current.delete(c);
-    else if ((c.off || !mounted.current) && chosen.current.delete(c)) addUnsaved(user, c.where, c.name, c.maybe);
+    else if ((c.off || !mounted.current) && chosen.current.delete(c)) addUnsaved(user, c.where, c.name, c.maybe ? 'maybe' : 'file');
   }, [user]);
   const giveUpStopped = useCallback(() => { for (const s of stopped.current.splice(0)) s.giveUp(); }, []);
   // dropUploads takes the rows off the screen. What is still under way is told of once it ends.
@@ -999,7 +999,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const filesPanel = <div className={dragging ? 'panel drive-files-panel drive-drop-active' : 'panel drive-files-panel'}
     onDragOver={e => { if (canDrop(e.dataTransfer)) { e.preventDefault(); setDragging(true); } }}
     onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); }}
-    onDrop={e => { setDragging(false); if (!canDrop(e.dataTransfer)) return; e.preventDefault(); const where = workspace.name; void upload(fromDataTransfer(e.dataTransfer, path => addUnsaved(user, where, path))); }}>
+    onDrop={e => { setDragging(false); if (!canDrop(e.dataTransfer)) return; e.preventDefault(); const where = workspace.name; void upload(fromDataTransfer(e.dataTransfer, (path, folder) => addUnsaved(user, where, path, folder ? 'folder' : 'file'))); }}>
     {trash && <div className="drive-trash-banner"><p>Restore deleted items or delete them permanently.</p>
       <div className="drive-toolbar-actions"><button className="btn-secondary" onClick={leaveTrash}><ArrowLeft size={16} aria-hidden="true" />Back to files</button></div></div>}
     {saving && <p className="drive-saving" role="status">{ahead === 0 ? 'Still saving.' : ahead === 1 ? 'Someone else is saving in this folder. Yours is next in line.' : `Others are saving in this folder. ${ahead} come before you.`} Keep this page open until it finishes.</p>}
