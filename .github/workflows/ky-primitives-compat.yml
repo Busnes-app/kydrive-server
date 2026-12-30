@@ -52,9 +52,11 @@ jobs:
         working-directory: consumer
         run: go build ./...
 
+      # TestStoredRulesVersion holds a digest of the sources that go.mod names, Go's own included.
+      # It differs here by design, and ci.yml runs it when a bump changes them.
       - name: Test
         working-directory: consumer
-        run: go test -count=1 ./...
+        run: go test -count=1 -skip '^TestStoredRulesVersion$' ./...
 
       - name: Explain the failure
         if: failure()
