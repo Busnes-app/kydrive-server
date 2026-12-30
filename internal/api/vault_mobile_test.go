@@ -572,6 +572,191 @@ func TestPhoneMemberKeyChanged(t *testing.T) {
 	p.check(p.client(), vaulttest.OK)
 }
 
+// ownDevice is another device of the phone's account, which made its workspaces.
+func (p *phoneFixture) ownDevice() *signer {
+	p.t.Helper()
+	stepUpSession(p.t, p.st, p.seenRelay.user, "")
+	return linkSigned(p.t, p.srv, p.seenRelay.user, p.app)
+}
+
+// own makes a workspace with the account's present key.
+func (p *phoneFixture) own(d *signer) string {
+	p.t.Helper()
+	create := must(must(vaultclient.NewSession(p.user, drive.DefaultOrg, p.identity)).CreateVault(vault.Workspace))
+	p.r.do(d, "POST", "/api/vaults/"+create.Vault+"/records", create, 200)
+	return create.Vault
+}
+
+func (p *phoneFixture) checkOwn(c *vaultmobile.Client, id, want string, reduced bool) {
+	p.t.Helper()
+	checked, err := c.CheckOwn(id, nil)
+	if err != nil {
+		p.t.Fatalf("check: %v (KyIdentity refused %q)", err, p.record.refused)
+	}
+	var out struct {
+		Code    string
+		Reduced bool
+	}
+	raw := must(checked.Outcome())
+	if err := json.Unmarshal(raw, &out); err != nil {
+		p.t.Fatal(err)
+	}
+	if out.Code != want || out.Reduced != reduced || (checked.Vault() != nil) != (want == vaulttest.OK) {
+		p.t.Fatalf("outcome %s, workspace shown %v; want %s, reduced %v", raw, checked.Vault() != nil, want, reduced)
+	}
+}
+
+// unpinned fails if the floors hold anything about a workspace or a member but the mark of an unfinished opening.
+func (p *phoneFixture) unpinned() {
+	p.t.Helper()
+	for _, name := range []string{"kydrive-mobile-founder:", "kydrive-mobile-key:", "kydrive-vault-head:", "kydrive-vault-feed:"} {
+		if bytes.Contains(p.floors.data, []byte(name)) {
+			p.t.Fatalf("a refused workspace left %s in %s", name, p.floors.data)
+		}
+	}
+}
+
+// What the server calls the account's own workspace is shown only when the account made it, and the first time
+// only as a question.
+func TestPhoneOwnWorkspace(t *testing.T) {
+	p := newPhoneFixture(t)
+	d := p.ownDevice()
+
+	p.checkOwn(p.client(), p.vault, "not_own_workspace", false) // made by the manager, with this account in it
+	// A server that signs whatever it serves, so that only the first record's own signature is wrong.
+	made := p.own(d)
+	feed := false // whether the check came as far as the feed
+	serveAs := func(kind vault.Kind, key *hybridsig.PrivateKey) {
+		var receipt vault.Receipt
+		feed = false
+		p.host.after = func(method, path string, a *vaultmobile.Answer) {
+			if method == "POST" && path == "/api/vault-witness/"+receipt.Link.Hash() {
+				a.Status, a.Body = 200, must(json.Marshal(must(p.r.witness.Advance(t.Context(), receipt.Log, []vault.Receipt{receipt}))))
+			}
+			feed = feed || strings.HasPrefix(path, "/api/vaults/"+made+"/feed")
+			if path != "/api/vaults/"+made+"/records" {
+				return
+			}
+			var page struct {
+				Records  []vault.Record  `json:"records"`
+				Receipts []vault.Receipt `json:"receipts"`
+				Head     vault.Head      `json:"head"`
+			}
+			if err := json.Unmarshal(a.Body, &page); err != nil {
+				t.Fatalf("records: %v %s", err, a.Body)
+			}
+			page.Records[0] = must(kind.Sign(page.Records[0], key))
+			link := page.Records[0].Link()
+			receipt = must(vault.SignReceipt(p.cfg.Vault.Publisher, link.Hash(), link))
+			page.Receipts[0] = receipt
+			page.Head = vault.Head{Log: link.Hash(), Sequence: 1, Hash: link.Hash()}
+			a.Body = must(json.Marshal(page))
+		}
+	}
+	serveAs(vault.Workspace, signingKey(t, p.mgrID)) // in this account's name
+	p.checkOwn(p.client(), made, "refused", false)
+	serveAs(vault.People, signingKey(t, p.identity)) // a people folder of this account
+	p.checkOwn(p.client(), made, "refused", false)
+	p.unpinned()
+	if feed {
+		t.Fatal("the feed of a refused workspace was read")
+	}
+	// Nothing else was wrong with it: as this account's workspace it is believed, and the check goes on to the
+	// feed, whose receipts are for the log of the first record this server really has.
+	serveAs(vault.Workspace, signingKey(t, p.identity))
+	if checked, err := p.client().CheckOwn(made, nil); err == nil || !feed {
+		t.Fatalf("a workspace signed by its owner: %v %v, feed read %v", checked, err, feed)
+	}
+	p.host.after = nil
+
+	mine, other := p.own(d), p.own(d)
+	p.checkOwn(p.client(), mine, vaulttest.OK, true)
+	c := p.client()
+	p.checkOwn(c, mine, vaulttest.OK, true) // the question stays until it is answered
+	pinned := func(name string) bool { return bytes.Contains(p.floors.data, []byte(name)) }
+	if pinned("kydrive-mobile-founder:") || pinned("kydrive-mobile-key:") || pinned("kydrive-mobile-own") {
+		t.Fatalf("pinned before the answer: %s", p.floors.data)
+	}
+	if err := c.ConfirmReduced(mine); err != nil {
+		t.Fatal(err)
+	}
+	if !pinned("kydrive-mobile-founder:"+mine) || !pinned("kydrive-mobile-key:"+p.user) || pinned("kydrive-mobile-asked:") {
+		t.Fatalf("not pinned by the answer: %s", p.floors.data)
+	}
+	p.checkOwn(p.client(), mine, vaulttest.OK, false)
+	// The records don't say which workspace a vault belongs to, so another one of this person is a question again.
+	c = p.client()
+	p.checkOwn(c, other, vaulttest.OK, true)
+	// The word about it as a shared one doesn't answer that question.
+	if checked, err := c.Check(other, string(vault.Workspace), nil); err != nil || checked.Vault() == nil {
+		t.Fatalf("as a shared workspace: %v %v", checked, err)
+	}
+	if err := c.ConfirmReduced(other); err != nil {
+		t.Fatal(err)
+	}
+	p.checkOwn(p.client(), other, vaulttest.OK, true)
+	p.checkOwn(p.client(), mine, vaulttest.OK, false)
+	p.checkOwn(p.client(), p.vault, "not_own_workspace", false)
+	p.check(p.client(), vaulttest.OK) // as the shared workspace it is
+	p.checkOwn(p.client(), p.vault, "not_own_workspace", false)
+}
+
+// A workspace made with an earlier key of the account is its own only through a recovery chain that ends at the
+// key this phone holds.
+func TestPhoneOwnWorkspaceEarlierKey(t *testing.T) {
+	p := newPhoneFixture(t)
+	d := p.ownDevice()
+	old, next, recovery := p.identity, must(vaultclient.GenerateIdentity()), must(vaultclient.GenerateRecoveryKey())
+	p.r.do(d, "POST", "/api/vault-recovery", must(vaultclient.RegisterRecovery(drive.DefaultOrg, p.user, old, recovery)), 204)
+	id := p.own(d)
+	// The manager takes the old key out and puts the new one in, so that no record of the workspace itself needs the
+	// chain: only the check of who made it does.
+	open := func(d *signer, user string, identity *vaultclient.Identity) *vaultclient.Session {
+		t.Helper()
+		s := must(vaultclient.NewSession(user, drive.DefaultOrg, identity))
+		if err := p.r.open(s, d, id, pin(p.user, old.PublicKey()), p.keys, p.chains); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	change := func(d *signer, s *vaultclient.Session, in vaultclient.MembershipChange) {
+		t.Helper()
+		p.r.do(d, "POST", "/api/vaults/"+id+"/records", must(s.ChangeMembership(in)), 200)
+	}
+	manager := pin(phoneManager, p.mgrID.PublicKey())
+	change(d, open(d, p.user, old), vaultclient.MembershipChange{Action: "add", Target: manager, Key: p.mgrID.PublicKey(), Role: vault.Manager})
+	p.r.do(d, "POST", "/api/vault-recovery", must(vaultclient.ReplaceIdentity(p.r.head(d, p.user), recovery, next)), 204)
+	var chain struct{ Records []vaultclient.RecoveryRecord }
+	p.r.decode(p.r.do(p.mgr, "GET", "/api/vault-recovery/"+p.user+"/records", nil, 200), &chain)
+	p.identity, p.keys[p.user], p.chains[p.user] = next, next.PublicKey(), chain.Records
+	change(p.mgr, open(p.mgr, phoneManager, p.mgrID), vaultclient.MembershipChange{Action: "remove", Target: pin(p.user, old.PublicKey())})
+	change(p.mgr, open(p.mgr, phoneManager, p.mgrID), vaultclient.MembershipChange{Action: "add", Target: pin(p.user, next.PublicKey()), Key: next.PublicKey()})
+
+	serveChain := func(records []vaultclient.RecoveryRecord) {
+		p.host.after = func(_, path string, a *vaultmobile.Answer) {
+			if strings.HasPrefix(path, "/api/vault-recovery/"+p.user+"/records") {
+				a.Body = must(json.Marshal(map[string]any{"records": records, "more": false}))
+			}
+		}
+	}
+	if len(chain.Records) != 2 {
+		t.Fatalf("%d records in the chain", len(chain.Records))
+	}
+	// Only the earlier key's own record: anybody can make one like it for a key of theirs.
+	serveChain(chain.Records[:1])
+	p.checkOwn(p.client(), id, "own_key_unproven", false)
+	p.unpinned()
+	broken := slices.Clone(chain.Records)
+	broken[1].Previous = strings.Repeat("0", 64)
+	for _, records := range [][]vaultclient.RecoveryRecord{broken, {chain.Records[1], chain.Records[0]}, chain.Records[1:], {}} {
+		serveChain(records)
+		p.checkOwn(p.client(), id, "refused", false)
+		p.unpinned()
+	}
+	p.host.after = nil
+	p.checkOwn(p.client(), id, vaulttest.OK, true)
+}
+
 // What the server's refusals become. None of them touches what the phone stored.
 func TestPhoneRefusals(t *testing.T) {
 	p := newPhoneFixture(t)

@@ -91,6 +91,7 @@ func newVaultOn(t *testing.T, st store.Store, cfg *config.Config, kind vault.Kin
 	v := &uploadVault{t: t, kind: kind, org: st.Drive().LocalOrg(), st: st, cfg: cfg}
 	v.configure()
 	v.srv = api.NewServer(cfg, st)
+	drive.AdmitOlderProgramsForTest(st.Drive(), true) // full links stand in for pages on a hosted server
 	v.found(loginAs(t, v.srv, st, "upmgr", "user"), loginAs(t, v.srv, st, "upzed", "user"))
 	return v
 }
@@ -1059,6 +1060,7 @@ func newPoolVault(t *testing.T) *poolVault {
 	t.Helper()
 	const org = "10000000-0000-4000-8000-00000000000a"
 	m := setupEmptyMultiServer(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	recordOrgs(t, m.st.Drive(), m.db, org)
 	for _, q := range []string{
 		`INSERT INTO server_settings(key,value,updated_at) VALUES('orgs_fresh_until',CAST(unixepoch()+86400 AS TEXT),CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,

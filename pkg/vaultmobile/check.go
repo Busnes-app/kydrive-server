@@ -15,14 +15,16 @@ import (
 
 // Codes of an Outcome besides vaulttest's and those of an ended link (host.go).
 const (
-	codeNotListed      = "not_listed"      // the workspace is not shared with the account any more
-	codeRestoreClosed  = "restore_closed"  // closed until a manager settles a restore
-	codeKeyLost        = "key_lost"        // the server has no key of a member
-	codeMembersChanged = "members_changed" // the members kept changing during the check
-	codeFounderChanged = "founder_changed" // not the workspace this phone first opened
-	codeKeyChanged     = "key_changed"     // a member has another key than this phone knows (Outcome.Change)
-	codeSignInAgain    = "sign_in_again"   // KyDrive or the record needs a new sign-in
-	codeBusy           = "busy"            // the workspace kept moving; try again
+	codeNotListed      = "not_listed"        // the workspace is not shared with the account any more
+	codeRestoreClosed  = "restore_closed"    // closed until a manager settles a restore
+	codeKeyLost        = "key_lost"          // the server has no key of a member
+	codeMembersChanged = "members_changed"   // the members kept changing during the check
+	codeFounderChanged = "founder_changed"   // not the workspace this phone first opened
+	codeKeyChanged     = "key_changed"       // a member has another key than this phone knows (Outcome.Change)
+	codeSignInAgain    = "sign_in_again"     // KyDrive or the record needs a new sign-in
+	codeBusy           = "busy"              // the workspace kept moving; try again
+	codeNotOwn         = "not_own_workspace" // CheckOwn: somebody else signed the first record
+	codeOwnKeyUnproven = "own_key_unproven"  // CheckOwn: an earlier key signed it, and no recovery chain leads from it to this phone's
 )
 
 // shownCodes are the codes that come with a workspace to show, all but OK with a warning.
@@ -120,6 +122,8 @@ func (c *Client) requests() *client {
 func (c *Client) founderName(id string) string { return "kydrive-mobile-founder:" + id }
 func (c *Client) keyName(user string) string   { return "kydrive-mobile-key:" + user }
 func (c *Client) reducedName(id string) string { return "kydrive-mobile-reduced:" + id }
+func (c *Client) ownName() string              { return "kydrive-mobile-own" }
+func (c *Client) askedName(id string) string   { return "kydrive-mobile-asked:" + id }
 func (c *Client) counterName() string          { return "kydrive-mobile-pin-counter" }
 
 // Check reads a workspace from the server and verifies all of it. kind is what the list showed it as
@@ -129,6 +133,21 @@ func (c *Client) counterName() string          { return "kydrive-mobile-pin-coun
 // that KyDrive is still deciding, and the app deletes nothing for it.
 func (c *Client) Check(id, kind string, acks []byte) (_ *Checked, err error) {
 	defer caught(&err)
+	return c.check(id, vaultclient.Kind(kind), false, acks)
+}
+
+// CheckOwn is Check for the workspace the server calls the account's own ("My files"). It is refused unless
+// this account signed its first record, with the key this phone holds or an earlier one from which a verified
+// recovery chain leads to it. The record names the organisation, the vault and its kind, not which workspace
+// the vault belongs to: another workspace this person founded would pass. So it is Outcome.Reduced until
+// ConfirmReduced, also when the account's record or this phone knows the vault already: the person says whether
+// these are their files. Only then are its founder and members' keys held to.
+func (c *Client) CheckOwn(id string, acks []byte) (_ *Checked, err error) {
+	defer caught(&err)
+	return c.check(id, vault.Workspace, true, acks)
+}
+
+func (c *Client) check(id string, kind vaultclient.Kind, own bool, acks []byte) (*Checked, error) {
 	if err := c.account.begin(); err != nil {
 		return nil, err
 	}
@@ -136,11 +155,11 @@ func (c *Client) Check(id, kind string, acks []byte) (_ *Checked, err error) {
 	c.account.ops.Lock()
 	defer c.account.ops.Unlock()
 	var hashes []string
-	if len(acks) > 0 && json.Unmarshal(acks, &hashes) != nil || !vault.ID(id) || !vaultclient.Kind(kind).Valid() {
+	if len(acks) > 0 && json.Unmarshal(acks, &hashes) != nil || !vault.ID(id) || !kind.Valid() {
 		return nil, errors.New("Invalid vault check")
 	}
 	requests := c.requests()
-	out, v, err := c.settled(requests, id, vaultclient.Kind(kind), hashes)
+	out, v, err := c.settled(requests, id, kind, own, hashes)
 	if c.account.closed.Load() {
 		return nil, errClosed
 	}
@@ -192,12 +211,12 @@ func (c *client) checked(out Outcome, v *Vault) (*Checked, error) {
 
 // settled runs the check over the floors as they are stored now, and again when another Account over the
 // same store changed them meanwhile: its floors may be higher than those the check compared with.
-func (c *Client) settled(requests *client, id string, kind vaultclient.Kind, acks []string) (Outcome, *Vault, error) {
+func (c *Client) settled(requests *client, id string, kind vaultclient.Kind, own bool, acks []string) (Outcome, *Vault, error) {
 	for range 3 {
 		if err := c.account.floors.refresh(); err != nil {
 			return Outcome{}, nil, err
 		}
-		out, v, err := c.run(requests, id, kind, acks)
+		out, v, err := c.run(requests, id, kind, own, acks)
 		if requests.ended != nil {
 			return out, v, err
 		}
@@ -213,10 +232,18 @@ func (c *Client) settled(requests *client, id string, kind vaultclient.Kind, ack
 }
 
 // run repeats the check while what it compares moves.
-func (c *Client) run(requests *client, id string, kind vaultclient.Kind, acks []string) (Outcome, *Vault, error) {
+func (c *Client) run(requests *client, id string, kind vaultclient.Kind, own bool, acks []string) (Outcome, *Vault, error) {
 	first, err := c.markFirst(id)
 	if err != nil {
 		return Outcome{}, nil, err
+	}
+	ask := false
+	if own {
+		confirmed, _, err := c.account.floors.Get(c.ownName())
+		if err != nil {
+			return Outcome{}, nil, err
+		}
+		ask = string(confirmed) != id
 	}
 	var h *history
 	members, behind, moved := 0, 0, 0
@@ -231,7 +258,7 @@ func (c *Client) run(requests *client, id string, kind vaultclient.Kind, acks []
 			return Outcome{}, nil, err
 		}
 		t := newTransport(requests, rec, id, h)
-		out, v, pins, err := c.once(t, kind, acks)
+		out, v, pins, err := c.once(t, kind, own, acks)
 		switch {
 		case errors.Is(err, errMembersMoved) && members < 2:
 			members++
@@ -252,6 +279,7 @@ func (c *Client) run(requests *client, id string, kind vaultclient.Kind, acks []
 			out.Full = rec.full
 			return out, nil, nil
 		}
+		out.Reduced = out.Reduced || ask
 		still, err := t.unmoved(v, *out.Shown)
 		if err != nil {
 			return Outcome{}, nil, err
@@ -267,6 +295,14 @@ func (c *Client) run(requests *client, id string, kind vaultclient.Kind, acks []
 			}
 			h = nil // the members may be what moved
 			continue
+		}
+		if ask {
+			// The pins wait for the person's word (ConfirmReduced).
+			asked, err := json.Marshal(pins)
+			if err != nil {
+				return Outcome{}, nil, err
+			}
+			pins = map[string][]byte{c.askedName(id): asked}
 		}
 		if out.Reduced, err = c.settleMark(id, first, out.Reduced, pins); err != nil {
 			return Outcome{}, nil, err
@@ -294,7 +330,7 @@ func (c *Client) record(requests *client) (*record, error) {
 }
 
 // once is one run of the device. pins are the founder and members to remember once the result is shown.
-func (c *Client) once(t *transport, kind vaultclient.Kind, acks []string) (Outcome, *Vault, map[string][]byte, error) {
+func (c *Client) once(t *transport, kind vaultclient.Kind, own bool, acks []string) (Outcome, *Vault, map[string][]byte, error) {
 	h, stop := t.history, func(code string) (Outcome, *Vault, map[string][]byte, error) {
 		return Outcome{Result: vaulttest.Result{Code: code}}, nil, nil, nil
 	}
@@ -334,6 +370,11 @@ func (c *Client) once(t *transport, kind vaultclient.Kind, acks []string) (Outco
 	if head, ok := session.Head(); !ok || head != h.head {
 		return stop(vaulttest.Refused)
 	}
+	if own {
+		if code, err := c.ownFounder(h, founder); err != nil || code != "" {
+			return Outcome{Result: vaulttest.Result{Code: code}}, nil, nil, err
+		}
+	}
 	for user, now := range h.members() {
 		known, ok, err := c.account.floors.Get(c.keyName(user))
 		if err != nil {
@@ -347,6 +388,27 @@ func (c *Client) once(t *transport, kind vaultclient.Kind, acks []string) (Outco
 	}
 	out, v, err := c.account.check(config, t, acks)
 	return out, v, pins, err
+}
+
+// ownFounder is the code that refuses founder, who signed a history that verified, as this account; "" when it
+// is. An earlier key counts only when the chain ends at the key this phone holds: that key signed the chain's
+// last record, and each record holds the hash of the one before, so a server can't put a key of its own in front.
+func (c *Client) ownFounder(h *history, founder vaultclient.MemberPin) (string, error) {
+	if founder.User != c.account.id.User {
+		return codeNotOwn, nil
+	}
+	id, err := c.account.secrets().Identity()
+	if err != nil {
+		return "", err
+	}
+	held := id.PublicKey().Fingerprint()
+	if founder.Fingerprint == held {
+		return "", nil
+	}
+	if last, err := vaultclient.VerifyRecoveryChain(h.recovery[founder.User], founder); err != nil || last.Fingerprint() != held {
+		return codeOwnKeyUnproven, nil
+	}
+	return "", nil
 }
 
 // unmoved asks every witness again what the device compared, so that nothing is shown which was
@@ -408,11 +470,19 @@ func (c *Client) settleMark(id string, first, reduced bool, pins map[string][]by
 		return false, err
 	}
 	var remove []string
+	// A question of CheckOwn is not answered by the word about what Check showed since.
+	if _, own := pins[c.askedName(id)]; !own {
+		if _, asked, err := c.account.floors.Get(c.askedName(id)); err != nil {
+			return false, err
+		} else if asked {
+			remove = append(remove, c.askedName(id))
+		}
+	}
 	switch {
 	case reduced:
 		pins[name], ok = []byte("reduced"), true
 	case ok && first && string(mark) == "first":
-		remove, ok = []string{name}, false
+		remove, ok = append(remove, name), false
 	}
 	if len(pins) == 0 && len(remove) == 0 {
 		return ok, nil
@@ -448,10 +518,33 @@ func (c *Client) change(write func(*floors) error) error {
 	return err
 }
 
-// ConfirmReduced is the person's word that the workspace shows what they expect after Outcome.Reduced.
+// ConfirmReduced is the person's word that the workspace shows what they expect after Outcome.Reduced. After
+// CheckOwn it says that these are the account's own files, and stores what that check held back.
 func (c *Client) ConfirmReduced(id string) (err error) {
 	defer caught(&err)
-	return c.change(func(f *floors) error { return f.Update(nil, []string{c.reducedName(id)}) })
+	return c.change(func(f *floors) error {
+		asked, ok, err := f.Get(c.askedName(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return f.Update(nil, []string{c.reducedName(id)})
+		}
+		var held map[string][]byte
+		if err := json.Unmarshal(asked, &held); err != nil {
+			return err
+		}
+		set := map[string][]byte{c.ownName(): []byte(id)}
+		for name, value := range held {
+			// What was stored meanwhile stays: the next check compares with it.
+			if _, ok, err := f.Get(name); err != nil {
+				return err
+			} else if !ok {
+				set[name] = value
+			}
+		}
+		return f.Update(set, []string{c.askedName(id), c.reducedName(id)})
+	})
 }
 
 // Recheck forgets this phone's place in the account's record, and no floor: the next Check reads the record

@@ -27,6 +27,17 @@ function server(policy: { wipe_default: boolean; wipe_locked: boolean }) {
 }
 
 describe('Devices', () => {
+  it('hosted: links nothing, and still lists and revokes', async () => {
+    const calls = server({ wipe_default: true, wipe_locked: false });
+    render(<Devices hosted />);
+    expect(await screen.findByText(/Work laptop/)).toBeTruthy();
+    expect(screen.getByText(/can't be linked with this service/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Link a phone' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Revoke computer' }));
+    await waitFor(() => expect(calls).toContain('DELETE /api/devices/d1?wipe=true'));
+  });
+
   it('lists computers and revokes with the wipe flag the user chose', async () => {
     const calls = server({ wipe_default: true, wipe_locked: false });
     render(<Devices />);

@@ -87,6 +87,27 @@ describe('LinkDevice', () => {
     expect(hasLinkRequest()).toBe(true);
   });
 
+  it('hosted: offers no approval for a computer and forgets the request', async () => {
+    open(request());
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) => json({ clientIp: '203.0.113.7' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const onClose = vi.fn();
+    render(<LinkDevice hosted onClose={onClose} />);
+    expect((await screen.findByRole('alert')).textContent).toContain("can't be linked with this service");
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenCalled();
+    expect(hasLinkRequest()).toBe(false);
+    expect(fetchMock.mock.calls.every(c => String(c[0]) === '/healthz')).toBe(true);
+  });
+
+  it('hosted: still approves the vault browser', async () => {
+    open(request({ platform: 'vault-browser', redirect: 'https://editor.example/' }));
+    vi.stubGlobal('fetch', vi.fn(async () => json({ clientIp: '203.0.113.7' })));
+    render(<LinkDevice hosted onClose={() => {}} />);
+    expect(await screen.findByRole('button', { name: 'Approve' })).toBeTruthy();
+  });
+
   it('cancels without posting', async () => {
     open(request());
     const fetchMock = vi.fn(async (_input: RequestInfo | URL) => json({ clientIp: '203.0.113.7' }));

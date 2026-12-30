@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
 	"github.com/Busnes-app/kydrive-server/internal/store"
 )
 
@@ -184,6 +185,7 @@ func TestEmptyCellGetsItsAdministratorFromKyIdentity(t *testing.T) { // not para
 		t.Fatalf("step-up: %d %s", w.Code, w.Body)
 	}
 	// Fresh: a route that needs the confirmation passes it now.
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true)
 	if w := send(t, m.srv, "POST", "/api/devices/phone-code", `{}`, session, ""); w.Code != http.StatusOK {
 		t.Fatalf("after the step-up: %d %s", w.Code, w.Body)
 	}

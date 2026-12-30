@@ -21,7 +21,7 @@ export const addUnsaved = (of: string, where: string, name: string, kind: Kind =
 const begin = (id: string) => { user = id; hidden = isWipedAccount(id); set([]); };
 onDeviceWiped(() => { hidden = true; set(files.map(bare)); });
 
-const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'} you chose`;
+const count = (n: number, folder: boolean) => `${n} ${folder ? 'folder' : 'file'}${n === 1 ? '' : 's'}${folder ? '' : ' you chose'}`;
 
 export function UnsavedFiles({ user }: { user: string }) {
   useEffect(() => { begin(user); return () => begin(''); }, [user]);
@@ -36,7 +36,7 @@ export function UnsavedFiles({ user }: { user: string }) {
         : kind === 'folder' ? `could not be read completely. Files missing from ${one ? 'it' : 'them'} were not saved${place}.`
         : `${one ? 'was' : 'were'} not saved${place}.`;
       return <div key={key}>
-        <p>{one && name ? `${kind === 'folder' ? 'The folder ' : ''}“${name}”` : count(of.length, kind === 'folder' ? 'folder' : 'file')} {said}</p>
+        <p>{one && name ? `${kind === 'folder' ? 'The folder ' : ''}“${name}”` : count(of.length, kind === 'folder')} {said}</p>
         {!one && name && <ul className="unsaved-files">{of.map((f, i) => <li key={i}>{f.name}</li>)}</ul>}
       </div>;
     })}

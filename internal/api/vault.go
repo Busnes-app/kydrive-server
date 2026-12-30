@@ -97,7 +97,8 @@ type vaultOrgContextKey struct{}
 // requests. A request over a device's or org's budget still costs its device's lookup and signature
 // check, about 0.4 ms, because a wipe is told before anything else: at most a sixth of one core for
 // an address at its ceiling. One over the address's is refused before both, so a
-// device there hears of its wipe with its next request within that budget.
+// device there hears of its wipe, or that hosted doesn't admit it, with its next request within that
+// budget. Hosted plaintext routes count a device token against the address's budget too (deviceRefused).
 type VaultBudget struct{ IP, Device, Org int }
 
 var defaultVaultBudget = VaultBudget{IP: 24000, Device: 4800, Org: 30000}

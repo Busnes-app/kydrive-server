@@ -23,6 +23,7 @@ import (
 func TestCellHoldEndsNothing(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	ctx := context.Background()
 	user, staff := m.session["a1"], m.session["staff"]
 	stepUpSession(t, m.st, user, "approve")
@@ -204,6 +205,7 @@ func TestCellHoldIsNeverARefusalInTheStore(t *testing.T) {
 func TestCellHoldKeepsWhatIsInUse(t *testing.T) {
 	t.Parallel()
 	m := setupMultiServer(t)
+	drive.AdmitOlderProgramsForTest(m.st.Drive(), true) // full links are what this tests
 	user := m.session["a1"]
 	stepUpSession(t, m.st, user, "approve")
 	device := linkSigned(t, m.srv, user, strings.ToLower(strings.TrimRight(m.cfg.Server.AppURL, "/")))

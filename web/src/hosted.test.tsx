@@ -73,6 +73,24 @@ describe('hosted (e2e_only) web client', () => {
     expect(urls.filter(isRefused)).toEqual([]);
   });
 
+  it('app: links no program on hosted, from the settings or from a link request', async () => {
+    server(true);
+    history.replaceState(null, '', '/#/settings/devices');
+    const { App } = await import('./App');
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Devices' })).toBeTruthy();
+    await settle();
+    expect(screen.queryByRole('button', { name: 'Link a phone' })).toBeNull();
+    cleanup();
+    const link = { redirect: 'http://127.0.0.1:53682/cb', challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM', state: 'xyz', name: 'Work laptop', platform: 'windows' };
+    sessionStorage.setItem('ky-pending-device-link', '?' + new URLSearchParams(link).toString());
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Link a computer' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(sessionStorage.getItem('ky-pending-device-link')).toBeNull();
+  });
+
   it('app: Shared with me knows whose browser it is', async () => {
     server(false);
     localStorage.setItem('kydrive-vault-workspace:u1:w1', 'v');
