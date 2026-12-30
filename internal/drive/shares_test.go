@@ -286,7 +286,7 @@ func TestPeopleSearch(t *testing.T) {
 	if fmt.Sprint(people) != fmt.Sprint([]drive.Person{{ID: "ann", Name: "Ann Lee", Username: "ann.lee"}, {ID: "anna", Name: "anna", Username: "anna"}}) {
 		t.Fatalf("people %+v", people)
 	}
-	for _, q := range []string{"a", "%%", "__", "andy"} { // andy is inactive
+	for _, q := range []string{"a", "%%", "__", "andy", "local.test"} { // andy is inactive, and no address is shown here
 		if got, err := d.People(ctx, "worker", q); q == "a" && !errors.Is(err, drive.ErrInvalid) || q != "a" && (err != nil || len(got) != 0) {
 			t.Errorf("%q: %+v %v", q, got, err)
 		}

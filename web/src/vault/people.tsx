@@ -86,7 +86,7 @@ function Choose({ session, without, first = [], onFound, warn, action }: { sessi
   const shown = found?.filter(f => !without.has(f.person.id));
   return <>
     <p>Names and addresses come from our server. To be sure it is really them, compare safety numbers first.</p>
-    <label className="field">Find a person<input type="search" value={q} placeholder="Name or username" onKeyDown={e => { if (e.key === 'Enter') e.preventDefault(); }} onChange={e => setQ(e.target.value)} /></label>
+    <label className="field">Find a person<input type="search" value={q} placeholder="Name or email address" onKeyDown={e => { if (e.key === 'Enter') e.preventDefault(); }} onChange={e => setQ(e.target.value)} /></label>
     {error && <Alert>{error}</Alert>}
     {shown && !error && !shown.length && <p className="empty-note">{q.trim() ? 'Nobody found.' : 'There is nobody else to add.'}</p>}
     {!!shown?.length && <ul className="item-list" aria-label="People you can add">{shown.map(({ person: p, who }) =>

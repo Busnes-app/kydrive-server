@@ -281,7 +281,8 @@ func (s *Store) SharedWithMe(ctx context.Context, user string) ([]SharedItem, er
 }
 
 // People finds active accounts in the user's org by name or username, for an active principal
-// to share with: 2–100 characters, at most 20 results, never the caller, never an email address.
+// to share with: 2–100 characters, at most 20 results, never the caller. With people folders each
+// comes with an address, and is found by it too; without them nothing tells of an email address.
 func (s *Store) People(ctx context.Context, user, q string) ([]Person, error) {
 	if _, service := ctx.Value(serviceAccessKey{}).(ServiceAccess); service || isPeer(ctx) {
 		return nil, ErrDenied
@@ -292,11 +293,15 @@ func (s *Store) People(ctx context.Context, user, q string) ([]Person, error) {
 		return nil, ErrInvalid
 	}
 	like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+	addresses := 0
+	if s.tenancy.PeopleFolders {
+		addresses = 1
+	}
 	var out []Person
 	// The matches and the bar from one snapshot: a barred caller's empty answer is its error.
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		out = []Person{}
-		rows, err := tx.QueryContext(ctx, `SELECT u.id,COALESCE(NULLIF(u.display_name,''),u.username),u.username,COALESCE(NULLIF(u.email,''),u.username),EXISTS(SELECT 1 FROM drive_vault_user_keys k WHERE k.org_id=u.org_id AND k.user_id=u.id) FROM (SELECT CAST(? AS TEXT) AS u) q JOIN users u ON u.status='active' AND u.id!=q.u AND u.org_id=(SELECT org_id FROM users WHERE id=q.u) WHERE (lower(u.username) LIKE ? ESCAPE '\' OR lower(u.display_name) LIKE ? ESCAPE '\') AND `+activePrincipal("q.u")+` ORDER BY 2 LIMIT 20`, user, like, like)
+		rows, err := tx.QueryContext(ctx, `SELECT u.id,COALESCE(NULLIF(u.display_name,''),u.username),u.username,COALESCE(NULLIF(u.email,''),u.username),EXISTS(SELECT 1 FROM drive_vault_user_keys k WHERE k.org_id=u.org_id AND k.user_id=u.id) FROM (SELECT CAST(? AS TEXT) AS u,CAST(? AS INTEGER) AS addresses) q JOIN users u ON u.status='active' AND u.id!=q.u AND u.org_id=(SELECT org_id FROM users WHERE id=q.u) WHERE (lower(u.username) LIKE ? ESCAPE '\' OR lower(u.display_name) LIKE ? ESCAPE '\' OR (q.addresses=1 AND lower(u.email) LIKE ? ESCAPE '\')) AND `+activePrincipal("q.u")+` ORDER BY 2 LIMIT 20`, user, addresses, like, like, like)
 		if err != nil {
 			return err
 		}

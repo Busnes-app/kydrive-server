@@ -26,6 +26,7 @@ import './ky-ui/appearance-themes.css';
 import './ky-ui/shell.css';
 import { secureFetch } from './api';
 import { dropUploads, lockVaultSession, onDeviceWiped } from './vault/client';
+import { UnsavedFiles } from './vault/unsaved';
 import { finishForgetting } from './vault/stored';
 import { clearKeyring, keyringScope, setKeyringScope } from './vault/keyring';
 import { forgetDone } from './vault/export';
@@ -294,6 +295,7 @@ export const App: React.FC = () => {
       apps={apps}
     >
       {notice && <div className="app-notice"><Alert>{notice}</Alert></div>}
+      <UnsavedFiles user={user.id} />
       {activeTab === 'drive' && (selectedWorkspace === SHARED_WITH_ME ? <SharedView user={user.id} openInNewTab={openInNewTab} hosted={hosted} /> : <Drive hosted={hosted} admin={admin} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selectedWorkspace} onSelectWorkspace={setSelectedWorkspace} openInNewTab={openInNewTab} userId={user.id}
         people={people} onPeopleChange={setPeople} makingFolder={makingFolder} onMakingFolder={setMakingFolder} />)}
 

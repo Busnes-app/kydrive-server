@@ -663,7 +663,7 @@ export class FakeVault {
     }
     if (path === '/api/vault/config') return json({ enabled: true, witness_key: 'd2l0bmVzcw==', origin: 'http://localhost:3000', steward: false, ...this.peopleOn && { identity_origin: 'https://id.example', people_folders: true } });
     if (path.startsWith('/api/drive/people-folders')) return this.peopleRoutes(method, path, text);
-    if (path === '/api/drive/people') { const q = new URL(url, 'http://x').searchParams.get('q')!.toLowerCase(); return json(this.directory.filter(d => d.id !== this.user && d.name.toLowerCase().includes(q)).map(({ state: _, ...d }) => d)); }
+    if (path === '/api/drive/people') { const q = new URL(url, 'http://x').searchParams.get('q')!.toLowerCase(); return json(this.directory.filter(d => d.id !== this.user && [d.name, d.username, d.address].some(x => x.toLowerCase().includes(q))).map(({ state: _, ...d }) => d)); }
     if (path === '/api/drive/personal-workspace') return json({}, 201);
     if (path === '/api/drive/workspaces') return json(this.workspaces);
     if (/^\/api\/drive\/workspaces\/[^/]+\/(files|folders|grants)$/.test(path)) return json([]);

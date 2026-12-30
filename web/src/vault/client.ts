@@ -416,6 +416,7 @@ const NO_VAULT = '00000000-0000-4000-8000-000000000000';
 // wipedAccounts are the accounts wiped on this page: terminal until the page reloads, whatever
 // session, sign-out or remount comes after, so nothing links or signs for them again.
 const wipedAccounts = new Set<string>();
+export const isWipedAccount = (user: string): boolean => wipedAccounts.has(user);
 
 export const REMOVED = 'This browser was removed from your account, so it cannot open encrypted files.';
 export class DeviceWiped extends Error { constructor() { super(REMOVED); } }
