@@ -165,19 +165,24 @@ func setupMultiServer(t *testing.T) *multiAPI {
 		exec(`UPDATE drive_workspaces SET deleted_at='2026-11-01T00:00:00Z',deleted_by=? WHERE id=?`, member, ids["deleted"])
 	}
 	// The authorization matrix needs stepped-up sessions independently of any sign-in route.
-	sessions := auth.NewSessionManager(st, m.cfg.Security)
 	for _, id := range []string{"staff", "a1", "b1"} {
-		u, err := st.Users().GetUserByID(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := httptest.NewRecorder()
-		if _, _, err := sessions.IssueSession(ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), u); err != nil {
-			t.Fatal(err)
-		}
-		m.session[id] = sessionCookie(w)
+		m.signIn(t, id)
 	}
 	return m
+}
+
+// signIn gives user a session without a sign-in route.
+func (m *multiAPI) signIn(t *testing.T, user string) {
+	t.Helper()
+	u, err := m.st.Users().GetUserByID(t.Context(), user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	if _, _, err := auth.NewSessionManager(m.st, m.cfg.Security).IssueSession(t.Context(), w, httptest.NewRequest(http.MethodGet, "/", nil), u); err != nil {
+		t.Fatal(err)
+	}
+	m.session[user] = sessionCookie(w)
 }
 
 // call sends method path as user's session, with org in X-Ky-Org when set, and a JSON body
@@ -413,6 +418,7 @@ var adminClass = map[string]string{
 	"GET /api/staff/public-links":              "orgAdmin", "GET /api/staff/public-strikes": "orgAdmin",
 	"POST /api/staff/public-links/takedown": "orgAdmin", "POST /api/staff/public-strikes": "orgAdmin",
 	"POST /api/staff/public-strikes/{id}/restore": "orgAdmin",
+	"GET /api/staff/vault-releases":               "orgAdmin", "POST /api/staff/vault-releases": "orgAdmin", "POST /api/staff/vault-releases/{id}/revoke": "orgAdmin",
 }
 
 var adminRoute = regexp.MustCompile(`HandleFunc\("([^"]+)",[^\n]*?s\.(platformAdmin|capsuleAdmin|orgAdmin|singleTenantAdmin|requireAdmin)\(`)

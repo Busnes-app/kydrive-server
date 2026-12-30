@@ -268,6 +268,10 @@ func (s *SQLStore) resetRestored(ctx context.Context, tx *sql.Tx) error {
 	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE drive_vaults SET restored=?,feed_restored=?,feed_read=0`), reset, reset); err != nil {
 		return err
 	}
+	// The backup may hold a release that was open then (drive/vault_releases.go).
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE drive_vault_releases SET ended=?,why='restored' WHERE ended=0`), reset); err != nil {
+		return err
+	}
 	// A restored copy must not deposit over the history of the server still in service: scheduled
 	// deposits stay off (a stored 0 overrides KY_BACKUP_DEPOSIT_INTERVAL) until an admin turns them on.
 	now := time.Now().UTC()

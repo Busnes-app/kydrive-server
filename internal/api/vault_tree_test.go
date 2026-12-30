@@ -79,8 +79,14 @@ func (v *uploadVault) state(kind, item, action string, want int) {
 	v.post(v.mgrA, v.op("usr_upmgr", v.mgrKey, vault.Deletion{Action: action, Kind: kind}, item), want)
 }
 
-// demote makes the editor a reader, rotating the key as every role change does.
+// demote makes the editor a reader.
 func (v *uploadVault) demote() {
+	v.t.Helper()
+	v.setRole(vault.Reader)
+}
+
+// setRole gives the editor a role, rotating the key as every role change does.
+func (v *uploadVault) setRole(role string) {
 	v.t.Helper()
 	next := mustAge(v.t)
 	r := v.head
@@ -89,7 +95,7 @@ func (v *uploadVault) demote() {
 		Previous: v.wrap(next, v.gen.String()), NameIndex: v.wrap(next, "index3"),
 		Members: []vault.Member{
 			{User: "usr_upmgr", Fingerprint: v.mgrPrint, Role: vault.Manager, Wrap: v.wrap(v.mgrAge, next.String())},
-			{User: "usr_upzed", Fingerprint: v.edPrint, Role: vault.Reader, Wrap: v.wrap(v.edAge, next.String())},
+			{User: "usr_upzed", Fingerprint: v.edPrint, Role: role, Wrap: v.wrap(v.edAge, next.String())},
 		}}
 	v.commit(r)
 	v.gen = next

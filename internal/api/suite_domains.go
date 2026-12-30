@@ -3,10 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/netip"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -43,37 +39,12 @@ func (s *Server) signInDomains(ctx context.Context) []string {
 	return c.list
 }
 
-// suitedir v0.13.1 has no email-domains method; match its issuer and no-redirect rules.
 func readSuiteDomains(ctx context.Context, dir suitedir.Client) []string {
-	base, err := url.Parse(dir.Issuer)
-	if err != nil || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
-		return nil
-	}
-	ip, _ := netip.ParseAddr(base.Hostname())
-	if base.Scheme != "https" && !(base.Scheme == "http" && ip.IsLoopback()) {
-		return nil
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.JoinPath("api", "suite", "email-domains").String(), nil)
-	if err != nil {
-		return nil
-	}
-	req.SetBasicAuth(dir.ClientID, dir.ClientSecret)
-	req.Header.Set("Accept", "application/json")
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	const limit = 16 << 10 // 50 DNS names of at most 253 bytes, plus JSON framing.
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	raw, err := suiteGet(ctx, dir, "email-domains", nil, 16<<10) // 50 DNS names of at most 253 bytes, plus JSON framing
 	var answer struct {
 		Domains []string `json:"domains"`
 	}
-	if err != nil || len(raw) > limit || json.Unmarshal(raw, &answer) != nil || len(answer.Domains) > 50 {
+	if err != nil || json.Unmarshal(raw, &answer) != nil || len(answer.Domains) > 50 {
 		return nil
 	}
 	return slices.DeleteFunc(answer.Domains, func(domain string) bool {

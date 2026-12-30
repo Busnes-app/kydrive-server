@@ -264,6 +264,9 @@ POST /api/staff/public-links/takedown
 GET /api/staff/public-strikes
 POST /api/staff/public-strikes
 POST /api/staff/public-strikes/{id}/restore
+GET /api/staff/vault-releases
+POST /api/staff/vault-releases
+POST /api/staff/vault-releases/{id}/revoke
 GET /api/suite/apps
 POST /api/suite/kypost/status
 POST /api/vault-browser/token

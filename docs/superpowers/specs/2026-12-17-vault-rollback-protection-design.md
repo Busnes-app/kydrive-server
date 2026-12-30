@@ -788,6 +788,84 @@ witness) is unavailable, the vault stays closed (§4.4).
   - The old vault stays read-only, with its floors and records unchanged.
   - Rollback protection for the new vault starts at its own first witnessed head.
 
+### 5.4 Release of a workspace that stays closed (hosted)
+
+On a hosted server a restored workspace is closed for reading until a device has shown that nothing is
+lost, or has given back what was. If no browser saw the later changes of the members, no device can:
+the witness names a head that nobody holds, and the workspace would stay closed for good. A
+**release** lets one manager save the files of the restored state, so that they can go into a new
+workspace with new keys. It opens nothing for anybody else and repairs nothing.
+
+**Who opens it.** KyDrive's staff, after an administrator of the organisation has confirmed the
+person, and after staff have told the organisation's administrators (fixed text in `docs/RESTORE.md`,
+no names of files or folders). The route takes one workspace, one person, the administrator's KyIdentity
+subject, a reason, and the word that the administrators were told. It needs an administrator of the
+staff organisation and a confirmation at KyIdentity from the last five minutes. All of these must hold:
+
+- KyIdentity says **now**, in a complete answer: the organisation is active and not held after a
+  restore, the named administrator is active and an administrator of this organisation, and the person is active and
+  may open KyDrive. No answer, a missing or an unknown field means no release. KyDrive's own restored
+  list of administrators counts for nothing.
+- In KyDrive's data the workspace is closed, and the person has access to it and is a manager of it.
+
+There is one open release per workspace. It ends after 24 hours by the database's clock, when staff
+revoke it, with the next restore, and as soon as the workspace's restore marks change (somebody repaired it).
+The audit entries hold IDs only; the reason stays in the release's row, which goes 90 days after the
+end, or with the person or the organisation.
+
+**What it opens.** Two routes, for a browser of that person's only:
+
+| Route | Answer |
+|---|---|
+| `GET /api/vaults/{id}/release` | whether a release is open and until when; another manager of the workspace hears that too, with the person's ID |
+| `GET /api/vaults/{id}/release/files/{file}/versions/{revision}` | one version's ciphertext and manifest |
+
+The records and the feed come through the routes that serve a closed workspace's managers already. Every other
+route keeps refusing, for that person too: the ordinary version routes, the tree, editors, relays, links and linked
+devices. Nothing can be written.
+
+**Checked on every request.** KyDrive's own conditions each time. KyIdentity's answer for the person
+is reused for at most 5 seconds, counted from when the question was **sent**; requests at the same time share
+one question. The administrator is asked about when the release opens, not again.
+
+- A loss that a check sees (no access, no longer a manager, a complete "no" from KyIdentity) **ends the
+  release for good**. The end is stored in the database, so it holds on every replica.
+- An error, a timeout or an incomplete answer **pauses** it: 503 `release_paused`, no content. The
+  same goes for KyDrive's own database, and for a cell or organisation that KyDrive serves nothing for at the moment.
+- An answer under way is **cut**. Before each piece of at most 32 KiB the server checks again if
+  the last check is older than a second, or KyIdentity's answer is used up. If the check fails or can't be
+  made, the connection is closed without the rest. The piece being sent, and what buffers and proxies
+  hold, can still arrive. The browser never takes a short file for a whole one (each is verified to its end).
+
+**What the browser accepts.** The release page opens the workspace in an object of its own that can
+read and nothing else, after the person has read the warning and confirmed it. It checks every signature, hash and
+chain as the ordinary page does. The one difference: the served members and feed may be **older** than what this
+browser, the account's record or the witness knows. A contradiction is still refused:
+
+- the same log and sequence with another hash, against a pin, the record or the witness's checkpoint;
+- records this browser still holds that the served ones don't lead to;
+- a feed that names a cancelled write.
+
+Nothing of it is stored: no pin, floor, record entry, receipt or key. The ordinary page refuses the workspace
+afterwards as before.
+
+**Limits, accepted:**
+
+- If the administrator confirms the wrong person, that person can read what they could read at the time of the
+  backup.
+- Somebody who was removed as a manager after the backup is a manager in the restored data. Nothing in KyDrive shows
+  the removal; the administrator's confirmation is what stands against it.
+- A dishonest server can claim a release and show an old state to somebody who already had access to it.
+- A witness checkpoint names one head. If it is further than the served state, the browser can't tell from it alone whether
+  that history leads through the served state, unless it holds the records between.
+- The person needs their own key. Without it nothing can be read.
+- That the administrators were told is the word of the staff member, kept in the audit entry.
+
+**Afterwards.** The page says before it starts that the files will lie unencrypted on this computer, how much space they
+need, that only the newest versions come along, and that old links won't work. It lists what couldn't be saved. The
+manager then makes a new workspace, picks its members and adds the files. The old workspace stays
+stored, closed, and counts towards the storage until the organisation is deleted.
+
 ## 6. Deployment and detection
 
 ### 6.1 Deployment contract (private runbook, drilled on staging)
@@ -1011,6 +1089,13 @@ app is in the second row (owner decision, 17 Dec; §11).
   - a manager's later-epoch floor covered on the server and the client;
   - exactly 64 epochs accepted and 65 refused;
   - the 256 lifetime cap.
+- **Release of a closed workspace (§5.4):**
+  - every class of route stays closed for the released person, their linked devices, and others;
+  - refused without KyIdentity's complete and good answer, for the administrator and for the person;
+  - ended by staff, by time, by a lost role, by a complete "no", by a changed mark and by a restore;
+    paused by an error; the 5 seconds count from the question;
+  - ended or paused in the middle of a download: the connection is cut;
+  - in the browser: a fork is refused, an older state is not; nothing is kept; the ordinary page still refuses.
 - **Self-check:** a restore to epoch E while the witness knows E+1; a missing checkpoint; a poll
   failure; no per-vault labels.
 - **Mutation checks:** removing any floor check, the floor rule, the evidence check, the

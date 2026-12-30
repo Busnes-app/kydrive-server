@@ -164,6 +164,9 @@ func (s *Server) RunRetention(ctx context.Context) {
 		if err := s.store.Drive().PruneVaultIntents(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			log.Printf("vault intent prune: %s", qmark.LogText(err))
 		}
+		if err := s.store.Drive().SweepVaultReleases(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("vault release sweep: %s", qmark.LogText(err))
+		}
 		if keep := s.config.Drive.AuditRetention; keep > 0 {
 			if n, err := s.store.Drive().PruneAudit(ctx, time.Now().Add(-keep)); err != nil && ctx.Err() == nil {
 				log.Printf("audit prune: %s", qmark.LogText(err))
