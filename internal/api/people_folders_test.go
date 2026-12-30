@@ -223,6 +223,72 @@ func TestANewKeyEndsUploads(t *testing.T) {
 	v.complete(v.mgrA, u.ID, 404)
 }
 
+// Whoever a manager took out writes nothing more: not what was under way, not a new version of a file
+// that was theirs, and no change to any item, whichever list of members they sign for.
+func TestRemovedMemberWritesNothing(t *testing.T) {
+	t.Parallel()
+	v := newHostedVault(t, vault.People)
+	at := "/api/vaults/" + v.head.Vault
+	file, folder := uuid.NewString(), uuid.NewString()
+	v.place(file)
+	v.put(v.ed, "usr_upzed", v.edKey, file, 1, v.seal([]byte("theirs")))
+	v.create(vault.FolderItem, folder, "", "f", 204)
+	body := v.seal([]byte("late"))
+	draftOf := func(item string, number int64) vault.Revision {
+		return v.revision("usr_upzed", v.edKey, item, number, vault.Digest(body), int64(len(body)))
+	}
+	// One upload has all its parts, one only some.
+	added, replaced := v.open(v.ed, draftOf(uuid.NewString(), 1), 201), v.open(v.ed, draftOf(file, 2), 201)
+	v.chunk(v.ed, added.ID, 0, body, added.Size, 204)
+	v.chunk(v.ed, replaced.ID, 0, body[:8], replaced.Size, 204)
+	changes := func() map[string]vault.Deletion {
+		op := func(d vault.Deletion, item string) vault.Deletion { return v.op("usr_upzed", v.edKey, d, item) }
+		return map[string]vault.Deletion{
+			"new folder": op(vault.Deletion{Action: vault.Create, Kind: vault.FolderItem}, uuid.NewString()),
+			"rename":     op(vault.Deletion{Action: vault.Move, Kind: vault.FileItem}, file),
+			"move":       op(vault.Deletion{Action: vault.Move, Kind: vault.FileItem, Parent: folder}, file),
+			"trash":      op(vault.Deletion{Action: vault.Trash, Kind: vault.FileItem}, file),
+			"purge":      op(vault.Deletion{Action: vault.Purge, Kind: vault.FileItem}, file),
+		}
+	}
+	before, old := changes(), v.cp
+	stored := func() [4]int {
+		return [4]int{v.count(`SELECT COUNT(*) FROM drive_vault_versions`), v.count(`SELECT COUNT(*) FROM drive_vault_feed`),
+			v.count(`SELECT COUNT(*) FROM drive_vault_file_states`), v.count(`SELECT COUNT(*) FROM drive_vault_uploads`)}
+	}
+	v.remove()
+	was := stored()
+	for when, signed := range map[string]map[string]vault.Deletion{"signed before": before, "signed after": changes()} {
+		for what, d := range signed {
+			for list, cp := range map[string]vault.Checkpoint{"the old list": old, "the new list": v.cp} {
+				paths := map[string]any{"/items/" + d.File: map[string]any{"op": d, "checkpoint": cp}}
+				if d.Action == vault.Trash || d.Action == vault.Purge {
+					paths["/files/"+d.File+"/deletions"] = map[string]any{"deletion": d, "checkpoint": cp}
+				}
+				for path, in := range paths {
+					if w := serve(v.srv, v.ed.request("POST", at+path, vaultJSON(in))); w.Code != 404 {
+						t.Errorf("%s, %s, %s, %s: %d %s", what, when, list, path, w.Code, w.Body)
+					}
+				}
+			}
+		}
+	}
+	for what, r := range map[string]vault.Revision{"a new file": draftOf(uuid.NewString(), 1), "a new version": draftOf(file, 2)} {
+		if w := serve(v.srv, v.ed.request("POST", at+"/files/"+r.File+"/uploads", draft(r))); w.Code != 404 {
+			t.Errorf("%s: %d %s", what, w.Code, w.Body)
+		}
+	}
+	v.chunk(v.ed, replaced.ID, 8, body[8:], replaced.Size, 404)
+	for _, u := range []drive.VaultUpload{added, replaced} {
+		for _, cp := range []vault.Checkpoint{old, v.cp} {
+			v.call(v.ed, "POST", "/api/vault-uploads/"+u.ID+"/complete", nil, 404, "KyDrive-Vault-Revision", header(v.signed(u.ID)), "KyDrive-Vault-Checkpoint", header(cp))
+		}
+	}
+	if now := stored(); now != was {
+		t.Errorf("stored %v, was %v", now, was)
+	}
+}
+
 // Two managers cannot both leave: the second one is the last.
 func TestTheLastManagerStays(t *testing.T) {
 	t.Parallel()
@@ -824,6 +890,15 @@ func TestPeopleToChooseFrom(t *testing.T) {
 	if got := addresses(v.st, "usr_upmgr", ""); got["usr_upzed"] != name("usr_upzed") {
 		t.Errorf("without a mail address: %v", got)
 	}
+	// Found by the address the list shows, whatever its case, and by nobody of another organization.
+	loginAs(t, v.srv, v.st, "upgone", "user")
+	execSQL(t, v, `INSERT INTO drive_orgs(id,status) VALUES('org_far','active')`,
+		`INSERT INTO users(id,username,email,display_name,password_hash,role,status,sso_provider,recovery_codes_hash,created_at,updated_at,org_id) VALUES('usr_upfar','upfar','far@acme.example','','','user','active','local','[]',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'org_far')`, `UPDATE users SET email='gone@acme.example',status='inactive' WHERE id='usr_upgone'`)
+	for _, q := range []string{"MGR@acme.example", "@acme"} {
+		if got := addresses(v.st, "usr_upzed", q); len(got) != 1 || got["usr_upmgr"] != "mgr@acme.example" {
+			t.Errorf("by address %q: %v", q, got)
+		}
+	}
 	if _, err := v.st.Drive().People(t.Context(), "usr_upmgr", "a"); !errors.Is(err, drive.ErrInvalid) {
 		t.Errorf("one letter: %v", err)
 	}
@@ -845,6 +920,9 @@ func TestPeopleToChooseFrom(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	if _, err := st.Drive().People(t.Context(), "usr_upzed", ""); !errors.Is(err, drive.ErrInvalid) {
 		t.Errorf("switched off, without typing: %v", err)
+	}
+	if got := addresses(st, "usr_upzed", "mgr@acme"); len(got) != 0 {
+		t.Errorf("switched off, by address: %v", got)
 	}
 	if got := addresses(st, "usr_upzed", name("usr_upmgr")); len(got) != 1 || got["usr_upmgr"] != "" {
 		t.Errorf("switched off: %v", got)

@@ -110,6 +110,7 @@ summary:focus-visible { outline-offset: 4px; }
 .storage-bar-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .app-preference { display: flex; align-items: center; gap: .55rem; font-size: .82rem; color: var(--ink); cursor: pointer; }
 .app-notice { margin-bottom: 1rem; }
+.unsaved-files { max-height: 12rem; overflow-y: auto; margin: .25rem 0 .25rem 1.25rem; overflow-wrap: anywhere; }
 
 /* ---------- Pages ---------- */
 .page-narrow { max-width: 52rem; }

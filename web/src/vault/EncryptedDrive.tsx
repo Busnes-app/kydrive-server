@@ -27,6 +27,7 @@ import { signInAfresh } from './signin';
 import { PublicLinkDialog } from './PublicLinkDialog';
 import { Notices, People, Restored, isLastManager, removedNews } from './people';
 import { serial } from './serial';
+import { addUnsaved } from './unsaved';
 import { VersionList } from './VersionList';
 import { isGone } from './client';
 import type { Entitled, FolderMember, Invite, Item, Kept, PeopleFolder, Undecided, Unplaced, VaultConfig, VaultKind, VaultSession, Version } from './client';
@@ -35,9 +36,15 @@ import type { Entitled, FolderMember, Invite, Item, Kept, PeopleFolder, Undecide
 
 type Phase = 'loading' | 'locked' | 'needs-manager' | 'link' | 'new-key' | 'restore' | 'unlock' | 'relink' | 'recovery' | 'opening' | 'reduced' | 'declined' | 'ready';
 type Upload = { key: number; name: string; fraction: number; done: boolean; error: string; waiting?: string; run: () => Promise<boolean> };
+// Chosen is a file somebody chose, until it is saved or they leave it out. active: something works on it.
+// off: its row is no longer on the screen, so if it is not saved, the notice above the page says so (unsaved.tsx).
+type Chosen = { name: string; where: string; active: boolean; off: boolean; maybe: boolean };
+type Choice = 'replace' | 'keep' | 'cancel' | 'left'; // left: the page went away before the person chose
 type Edit = { mode: 'rename' | 'move'; item: Item; name: string; parent: string };
 type Visit = { workspace: string; vault?: string | null; visit: number };
 type Tree = { dirs: string[][]; files: Entry[] };
+
+const FOLDER_THERE = 'A folder here has this name, so the file was not saved.';
 
 const title = (role: string) => role[0].toUpperCase() + role.slice(1);
 
@@ -129,7 +136,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const [tries, setTries] = useState(0);
   const tried = useRef(0);
   const visited = useRef('');
-  const stopped = useRef<(() => Promise<unknown>)[]>([]);
+  const stopped = useRef<{ go: () => Promise<unknown>; giveUp: () => void }[]>([]);
   const [assurance, setAssurance] = useState<Assurance>(NONE);
   const [notice, setNotice] = useState('');
   const [late, setLate] = useState(''); // a change that is saved after all (VaultSession.takeLate)
@@ -164,7 +171,9 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // ahead: how many others save before it, once it has waited a while for its turn.
   const [saving, setSaving] = useState(false);
   const [ahead, setAhead] = useState(0);
-  const [clash, setClash] = useState<{ names: string[]; answer: (c: 'replace' | 'keep' | 'cancel') => void } | null>(null);
+  const [clash, setClash] = useState<{ names: string[]; answer: (c: Choice) => void } | null>(null);
+  const unanswered = useRef<((c: Choice) => void) | null>(null); // the answer that dialog still owes
+  const chosen = useRef(new Set<Chosen>());
   const [dragging, setDragging] = useState(false);
   const [everything, setEverything] = useState(false);
   const [sharing, setSharing] = useState<{ item: Item; vault: string } | null>(null);
@@ -196,7 +205,21 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // visit counts how often the workspace on the screen changed: back in the same one is another visit.
   const visit = useRef(0);
   const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // settle ends the work on a chosen file. One that is not saved stays in its row, or in the notice.
+  const settle = useCallback((c: Chosen, saved: boolean) => {
+    c.active = false;
+    if (saved) chosen.current.delete(c);
+    else if ((c.off || !mounted.current) && chosen.current.delete(c)) addUnsaved(user, c.where, c.name, c.maybe);
+  }, [user]);
+  const giveUpStopped = useCallback(() => { for (const s of stopped.current.splice(0)) s.giveUp(); }, []);
+  // dropUploads takes the rows off the screen. What is still under way is told of once it ends.
+  const dropUploads = useCallback(() => {
+    for (const c of [...chosen.current]) { c.off = true; if (!c.active) settle(c, false); }
+    giveUpStopped();
+    unanswered.current?.('left'); unanswered.current = null;
+    setClash(null); setUploads([]);
+  }, [settle, giveUpStopped]);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; dropUploads(); }; }, [dropUploads]);
   // now is the visit on the screen, for what is begun in it; gone says that it was left since.
   const now = () => ({ ...shown.current, visit: visit.current });
   const gone = useCallback((at: Visit) => at.workspace !== shown.current.workspace || at.vault !== shown.current.vault || at.visit !== visit.current, []);
@@ -243,7 +266,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (!(e instanceof DeviceWiped)) void listAgain.current?.().catch(() => {}); // is this account still in the folder?
     if (e instanceof ClockWrong) { setClock(e.message); return; }
     // Something else is wrong, and the server looks at a device only once its clock is right.
-    if (closes(e) || deviceMessage(e)) { setClock(''); stopped.current = []; }
+    if (closes(e) || deviceMessage(e)) { setClock(''); giveUpStopped(); }
     // What closes the workspace (on open, or on a later refresh or write) takes it off the screen:
     // its files are no longer vouched for, so the view drops them, the folder's name with them, and
     // shows only why. A check that got no answer (a lost connection, NotRecorded, a workspace that
@@ -251,9 +274,8 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     // the message.
     if (closes(e) && !(e instanceof DeviceWiped)) {
       setItems([]); setFolders([]); setPeople([]); setWaiting([]); setUnplaced([]);
-      setParent(''); setPath([]); setTrash(false); setUploads([]);
+      setParent(''); setPath([]); setTrash(false); dropUploads();
       setNewFolder(null); setEdit(null); setPlaceIn(null); setSharing(null); setHistory(null); withdraw();
-      setClash(c => { c?.answer('cancel'); return null; });
       setPeopleOpen(false); setRenaming(null); setNews('');
       setPhase('opening');
       if (e instanceof PinChanged) setPin(e);
@@ -271,9 +293,9 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       unlocked.current?.(null);
       setInside({ members: [] }); setInvited([]); setNews(''); setTakenOut([]); setPeopleOpen(false); setRenaming(null);
       setItems([]); setFolders([]); setPeople([]); setWaiting([]); setUnplaced([]);
-      setParent(''); setPath([]); setTrash(false); setView('files'); setUploads([]);
+      setParent(''); setPath([]); setTrash(false); setView('files'); dropUploads();
       setNewFolder(null); setEdit(null); setPlaceIn(null); setSharing(null); setHistory(null); withdraw(); setPin(null);
-      setClash(c => { c?.answer('cancel'); return null; }); setRolled(null); setRefused(null); setOther(null); setNotice(''); setLate('');
+      setRolled(null); setRefused(null); setOther(null); setNotice(''); setLate('');
       setOffer(null); setDiscard(null); setAck(null); setAssurance(NONE);
       setPhase('loading'); setMessage(e.message);
       return;
@@ -287,7 +309,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     // What was left behind never takes the place of what is wrong with the workspace on the screen.
     if (e instanceof VaultChanged) { setMessage(m => m || e.message); return; }
     setMessage(deviceMessage(e) ?? (e instanceof Error ? e.message : 'Encrypted files are unavailable'));
-  }, [gone, withdraw]);
+  }, [gone, withdraw, dropUploads, giveUpStopped]);
   // Whatever asked, on this page or beside it: a wipe takes everything off the screen.
   useEffect(() => onDeviceWiped(() => fail(new DeviceWiped(), now())), [fail]);
 
@@ -361,7 +383,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     setInside({ members: [] }); setInvited([]); setPeopleOpen(false); setRenaming(null); setTakenOut([]); tidied.current = ''; const joined = shared?.joined(); setNews(joined?.names.length ? joinedNews(joined.names) : ''); if (joined?.missing) setMessage(joined.missing);
     // Try again keeps the uploads; another workspace does not.
     const place = `${workspace.id}/${workspace.vault ?? ''}`;
-    if (tried.current === tries || visited.current !== place) { visit.current++; setUploads([]); stopped.current = []; }
+    if (tried.current === tries || visited.current !== place) { visit.current++; dropUploads(); }
     tried.current = tries; visited.current = place;
     const at = now();
     if (!workspace.vault && workspace.role !== 'manager') {
@@ -453,7 +475,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     if (!s.isChecked(shown.current.vault)) return;
     setClock('');
     if (s.assurance().reduced) return;
-    void stopped.current.splice(0).reduce<Promise<unknown>>((before, go) => before.then(go), Promise.resolve());
+    void stopped.current.splice(0).reduce<Promise<unknown>>((before, s) => before.then(s.go), Promise.resolve());
   }
   // The list of workspaces may be older than what another tab kept: it is read once more, and only
   // once until another workspace is chosen, or a server that alternates would keep the page reading.
@@ -655,6 +677,15 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     return session && vault && run(async left => saveAs(await session.again(() => serial(() => session.download(vault, item)), left), item.name_error ? 'download' : item.name));
   };
 
+  // pick opens the browser's file dialog. The page may go away while it is open, and nothing here
+  // hears of the files chosen then but the input itself.
+  const pick = (input: HTMLInputElement | null) => {
+    if (!input) return;
+    const where = workspace.name;
+    input.onchange = () => { if (!input.isConnected) for (const f of Array.from(input.files ?? [])) addUnsaved(user, where, f.webkitRelativePath || f.name); };
+    input.click();
+  };
+
   // Uploads run one file at a time, each sealed in this browser before any byte is sent. A
   // batch belongs to the vault shown when it started: every queued step and retry names that
   // vault, the session refuses it once another is open, and a batch stops when its workspace
@@ -662,78 +693,123 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   // that visit only.
   function upload(tree: Tree | Promise<Tree>, target = parent, at = shown.current, during = visit.current): Promise<unknown> {
     const s = session, { workspace: id, vault: dest } = at, here = () => shown.current.workspace === id && shown.current.vault === dest, left = () => !here() || visit.current !== during;
-    if (!s || !dest || left()) return Promise.resolve();
+    const where = workspace.name, nameOf = (e: Entry) => [...e.dirs, e.file.name].join('/');
+    if (!s || !dest || left()) return Promise.resolve(tree).then(({ files }) => { for (const e of files) addUnsaved(user, where, nameOf(e)); }, () => {});
     // keyless: a file waits for a key that only a manager can make. That ends with the page it is on.
     let keyless = false;
     // Listed in the session's turn: during another's check the tree is empty.
     const list = () => { if (here()) showNow.current(s); };
     return run(async () => {
       const { dirs, files } = await tree;
-      if (left()) return;
-      const ids = new Map<string, string>([['', target]]), names = new Map<string, Set<string>>();
-      const taken = await serial(async () => {
-        if (left()) return [];
-        // A list needs a check that passed.
-        if (!s.isChecked(dest)) await s.renew(id, dest, kind);
-        for (const dir of [...dirs].sort((a, b) => a.length - b.length)) {
-          const under = ids.get(dir.slice(0, -1).join('/')) ?? target, name = dir[dir.length - 1];
-          let found = s.list(under).find(i => i.kind === 'folder' && i.state === 'live' && i.name === name)?.id;
-          if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }, dest); }
-          ids.set(dir.join('/'), found);
-        }
-        if (dirs.length) list();
-        return files.map(e => {
-          const under = ids.get(e.dirs.join('/')) ?? target, there = s.list(under);
-          names.set(under, new Set(there.map(i => i.name)));
-          return { e, under, existing: there.find(i => i.state === 'live' && i.name === e.file.name) };
-        });
-      }).catch(e => { if (e instanceof ClockWrong && !left()) stopped.current.push(() => upload(tree, target, at, during)); throw e; });
-      const clashes = taken.filter(x => x.existing);
-      const choice = clashes.length ? await new Promise<'replace' | 'keep' | 'cancel'>(answer => setClash({ names: clashes.map(x => x.e.file.name), answer })) : 'keep';
-      // The batch's own names are taken before the first file is sent, so none that is numbered gets
-      // one that a later file brings. twice: an earlier file of the batch brought the same one.
-      const plan = taken.map((x, i) => ({ ...x, twice: taken.slice(0, i).some(y => y.under === x.under && y.e.file.name === x.e.file.name) }));
-      for (const { e, under } of taken) names.get(under)!.add(e.file.name);
-      // clocked: this device's clock stopped one file, so the rest wait for Retry with it.
-      let clocked: ClockWrong | null = null;
-      for (const { e, under, existing, twice } of plan) {
-        if (existing && (choice === 'cancel' || existing.kind === 'folder' && choice === 'replace')) continue;
-        if (left()) throw new VaultChanged();
-        const replace = existing && choice === 'replace' && !twice ? existing : undefined, number = twice || existing && !replace;
-        // names are those the folder had, and those given since: after a file that failed there may be
-        // no list to ask.
-        const used = names.get(under)!;
-        if (number && s.isChecked(dest)) for (const i of s.list(under)) used.add(i.name);
-        const name = number ? freeName(e.file.name, used) : e.file.name;
-        used.add(name);
-        const key = Math.random(), kept: Kept = {}; // what Retry goes on with
-        const work = async () => {
-          setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
-          try {
-            if (left()) throw new VaultChanged();
-            await s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace, (paused, why = PAUSED) => {
-              // Paused, it holds nothing up: the page's other actions are free.
-              if (paused) setBusy(false);
-              keyless = paused && why === KEY_CHANGE;
-              setUploads(us => us.map(u => u.key === key ? { ...u, waiting: paused ? why : '' } : u));
-            }, work => serial(async () => { if (!here() || keyless && !mounted.current) throw new VaultChanged(); await work(); list(); }), kept);
-            setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
-            return true;
-          } catch (err) {
-            // A wipe or a refusal stops the whole batch: fail takes the vault off the screen. So does
-            // leaving the workspace, which took the row away too.
-            if (closes(err) || err instanceof VaultChanged) throw err;
-            setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u));
-            if (err instanceof ClockWrong) throw err;
-            return false;
+      const mine = new Map(files.map(e => [e, { name: nameOf(e), where, active: true, off: left(), maybe: false } as Chosen]));
+      for (const c of mine.values()) chosen.current.add(c);
+      // rest are those without a row yet: whatever ends the batch gives them one, or the notice.
+      const rest = new Map(mine);
+      const failed = (e: Entry, error: string) => {
+        const c = rest.get(e)!, key = Math.random();
+        rest.delete(e);
+        settle(c, false);
+        // Retry is an upload of this file alone, from its folders on.
+        setUploads(us => [...us, { key, name: e.file.name, fraction: 0, done: false, error, run: async () => {
+          chosen.current.delete(c);
+          setUploads(us => us.filter(u => u.key !== key));
+          await upload({ dirs: e.dirs.map((_, i) => e.dirs.slice(0, i + 1)), files: [e] }, target, at, during);
+          return false;
+        } }]);
+      };
+      let waits = false; // the clock stopped it before it began: goOn begins it again
+      try {
+        if (left()) return;
+        const ids = new Map<string, string>([['', target]]), names = new Map<string, Set<string>>();
+        const taken = await serial(async () => {
+          if (left()) return [];
+          // A list needs a check that passed.
+          if (!s.isChecked(dest)) await s.renew(id, dest, kind);
+          for (const dir of [...dirs].sort((a, b) => a.length - b.length)) {
+            const under = ids.get(dir.slice(0, -1).join('/')) ?? target, name = dir[dir.length - 1];
+            let found = s.list(under).find(i => i.kind === 'folder' && i.state === 'live' && i.name === name)?.id;
+            if (!found) { found = crypto.randomUUID(); await s.change({ Action: 'create', Kind: 'folder', Item: found, Parent: under, Name: name }, dest); }
+            ids.set(dir.join('/'), found);
           }
-        };
-        const waits: string = clocked ? (clocked as ClockWrong).message : '';
-        setUploads(us => [...us, { key, name, fraction: 0, done: false, error: waits, run: work }]);
-        if (!waits) await work().catch(err => { if (!(err instanceof ClockWrong)) throw err; clocked = err; });
-      }
-      if (clocked) throw clocked as ClockWrong;
-      await serial(async () => { if (s.isChecked(dest)) list(); });
+          if (dirs.length) list();
+          return files.map(e => {
+            const under = ids.get(e.dirs.join('/')) ?? target, there = s.list(under);
+            names.set(under, new Set(there.map(i => i.name)));
+            return { e, under, existing: there.find(i => i.state === 'live' && i.name === e.file.name) };
+          });
+        }).catch(e => {
+          if (e instanceof ClockWrong && !left() && mounted.current) {
+            waits = true;
+            stopped.current.push({ go: () => { for (const c of mine.values()) chosen.current.delete(c); return upload(tree, target, at, during); }, giveUp: () => { for (const c of mine.values()) { c.off = true; settle(c, false); } } });
+          }
+          throw e;
+        });
+        const clashes = taken.filter(x => x.existing);
+        const choice = clashes.length ? await new Promise<Choice>(done => {
+          const answer = (c: Choice) => { if (unanswered.current === answer) unanswered.current = null; setClash(null); done(c); };
+          if (!mounted.current || left()) { done('left'); return; }
+          unanswered.current = answer;
+          setClash({ names: clashes.map(x => x.e.file.name), answer });
+        }) : 'keep';
+        if (choice === 'left') throw new VaultChanged();
+        // The batch's own names are taken before the first file is sent, so none that is numbered gets
+        // one that a later file brings. twice: an earlier file of the batch brought the same one.
+        const plan = taken.map((x, i) => ({ ...x, twice: taken.slice(0, i).some(y => y.under === x.under && y.e.file.name === x.e.file.name) }));
+        for (const { e, under } of taken) names.get(under)!.add(e.file.name);
+        // clocked: this device's clock stopped one file, so the rest wait for Retry with it.
+        let clocked: ClockWrong | null = null;
+        for (const { e, under, existing, twice } of plan) {
+          const file = mine.get(e)!;
+          if (existing && choice === 'cancel') { rest.delete(e); settle(file, true); continue; }
+          if (existing?.kind === 'folder' && choice === 'replace') { failed(e, FOLDER_THERE); continue; }
+          if (left()) throw new VaultChanged();
+          const replace = existing && choice === 'replace' && !twice ? existing : undefined, number = twice || existing && !replace;
+          // names are those the folder had, and those given since: after a file that failed there may be
+          // no list to ask.
+          const used = names.get(under)!;
+          if (number && s.isChecked(dest)) for (const i of s.list(under)) used.add(i.name);
+          const name = number ? freeName(e.file.name, used) : e.file.name;
+          used.add(name);
+          const key = Math.random(), kept: Kept = {}; // what Retry goes on with
+          const work = async () => {
+            file.active = true; file.maybe = false;
+            setUploads(us => us.map(u => u.key === key ? { ...u, error: '', fraction: 0 } : u));
+            try {
+              if (left()) throw new VaultChanged();
+              await s.upload(dest, under, e.file, name, fraction => setUploads(us => us.map(u => u.key === key ? { ...u, fraction } : u)), replace, (paused, why = PAUSED) => {
+                // Paused, it holds nothing up: the page's other actions are free.
+                if (paused) setBusy(false);
+                keyless = paused && why === KEY_CHANGE;
+                setUploads(us => us.map(u => u.key === key ? { ...u, waiting: paused ? why : '' } : u));
+              }, work => serial(async () => { if (!here() || keyless && !mounted.current) throw new VaultChanged(); await work(); list(); }), kept);
+              setUploads(us => us.map(u => u.key === key ? { ...u, done: true, fraction: 1 } : u));
+              settle(file, true);
+              return true;
+            } catch (err) {
+              file.maybe = !!(kept.sending?.asked || kept.sending?.saved);
+              settle(file, false);
+              // A wipe or a refusal stops the whole batch: fail takes the vault off the screen. So does
+              // leaving the workspace, which took the row away too.
+              if (closes(err)) throw err;
+              setUploads(us => us.map(u => u.key === key ? { ...u, error: err instanceof Error ? err.message : 'Upload failed' } : u));
+              if (err instanceof ClockWrong || err instanceof VaultChanged) throw err;
+              // Refused, it may be that this account is no longer in the folder.
+              if (err instanceof HttpError) void listAgain.current?.().catch(() => {});
+              return false;
+            }
+          };
+          const held: string = clocked ? (clocked as ClockWrong).message : '';
+          setUploads(us => [...us, { key, name, fraction: 0, done: false, error: held, run: work }]);
+          rest.delete(e);
+          if (held) settle(file, false);
+          else await work().catch(err => { if (!(err instanceof ClockWrong)) throw err; clocked = err; });
+        }
+        if (clocked) throw clocked as ClockWrong;
+        await serial(async () => { if (s.isChecked(dest)) list(); });
+      } catch (err) {
+        if (!waits && !closes(err)) for (const e of [...rest.keys()]) if (!rest.get(e)!.off && mounted.current) failed(e, err instanceof Error ? err.message : 'Upload failed');
+        throw err;
+      } finally { for (const c of rest.values()) settle(c, false); }
     });
   }
 
@@ -816,7 +892,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
   const newMenu: MenuEntry[] = [
     { label: 'New folder', icon: <FolderPlus size={16} />, onSelect: () => setNewFolder('') },
     'separator',
-    { label: 'Upload folder', icon: <FolderUp size={16} />, onSelect: () => folderInput.current?.click() },
+    { label: 'Upload folder', icon: <FolderUp size={16} />, onSelect: () => pick(folderInput.current) },
   ];
   const finished = uploads.filter(u => u.done).length;
   const canDrop = (dt: DataTransfer) => ready && canEdit && !trash && view === 'files' && dt.types.includes('Files');
@@ -874,7 +950,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
         <p>{say("There is no earlier record of this workspace to compare with yet, so we can't check whether these are the newest files. From now on this browser will notice if older ones are shown.")}</p>
         <p>{say('This is normal the first time you open a workspace in this browser, or after its data was cleared.')}</p>
       </>}
-      <div className="button-row"><button className="btn-secondary" onClick={() => { stopped.current = []; setPhase('declined'); }}>Cancel</button><button onClick={start}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
+      <div className="button-row"><button className="btn-secondary" onClick={() => { giveUpStopped(); setPhase('declined'); }}>Cancel</button><button onClick={start}>{assurance.fresh ? 'Start' : 'Open'}</button></div>
     </section>
     : phase === 'declined' ? <div className="panel drive-empty"><Lock size={32} aria-hidden="true" /><h3>Not opened</h3><p>{say('This workspace was not opened on this device. Open it again from the workspace list when you are ready.')}</p></div>
     : phase === 'loading' || phase === 'opening' ? (message ? null : <Opening key={workspace.id}>{phase === 'opening' ? 'Opening encrypted files…' : 'Loading encryption…'}</Opening>)
@@ -948,7 +1024,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       : <div className="drive-empty">{trash ? <Trash2 size={32} aria-hidden="true" /> : <FolderOpen size={32} aria-hidden="true" />}
         <h3>{trash ? 'Trash is empty' : parent ? 'This folder is empty' : 'No files here yet'}</h3>
         <p>{trash ? 'Deleted items appear here until restored or deleted permanently.' : canEdit ? 'Drop files here or upload them. They are encrypted in this browser first.' : say('Files shared with this workspace will appear here.')}</p>
-        {!trash && canEdit && <div className="button-row"><button className="btn-secondary" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button></div>}</div>}
+        {!trash && canEdit && <div className="button-row"><button className="btn-secondary" disabled={busy} onClick={() => pick(uploadInput.current)}><Upload size={16} aria-hidden="true" />Upload files</button></div>}</div>}
   </div>;
 
   // verify marks a member verified once the user says they compared the number shown.
@@ -997,7 +1073,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
     {waiting.length > 0 && <div style={{ marginBottom: '1rem' }}><Alert tone="info">Waiting to set up encryption: {waiting.map(w => w.name || w.user_id).join(', ')}. They can open these files once they set up encryption and a manager opens this workspace again.</Alert></div>}
     {unplaced.filter(u => u.again).map(u => <div key={u.note} className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>
       <p>{folderGone(u) ? `Please choose ${u.name} again. Its upload did not finish, and its folder is gone, so it goes to ${workspace.name}.` : `Please choose ${u.name} again. Its upload to ${u.parent ? folderPath(u.parent) : workspace.name} did not finish.`}</p>
-      <div className="button-row">{canEdit && <button className="btn-secondary" disabled={busy} aria-label={`Choose ${u.name} again`} onClick={() => { chooseFor.current = u; againInput.current?.click(); }}>Choose file</button>}<button className="btn-ghost" aria-label={`Forget ${u.name}`} onClick={() => forget(u)}>Leave it</button></div>
+      <div className="button-row">{canEdit && <button className="btn-secondary" disabled={busy} aria-label={`Choose ${u.name} again`} onClick={() => { chooseFor.current = u; pick(againInput.current); }}>Choose file</button>}<button className="btn-ghost" aria-label={`Forget ${u.name}`} onClick={() => forget(u)}>Leave it</button></div>
     </div>)}
     {unplaced.filter(u => !u.again).map(u => <div key={u.note} className="alert alert-warn" role="status" style={{ marginBottom: '1rem' }}>
       <p>{u.gone ? `${u.name} was uploaded, but the server no longer has it. Upload it again if you still need it.`
@@ -1031,7 +1107,7 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
           ...(role === 'manager' ? [{ label: 'Delete folder', icon: <Trash2 size={16} />, danger: true, disabled: busy, onSelect: () => void deleteFolder() }] : [])]} />
       </div>}
       {ready && canEdit && !trash && view === 'files' && <div className="page-actions">
-        <button className="btn-secondary drive-upload-button" disabled={busy} onClick={() => uploadInput.current?.click()}><Upload size={16} aria-hidden="true" />Upload files</button>
+        <button className="btn-secondary drive-upload-button" disabled={busy} onClick={() => pick(uploadInput.current)}><Upload size={16} aria-hidden="true" />Upload files</button>
         <Menu label="New" trigger="primary" items={newMenu} />
       </div>}
       {rolled?.canAccept && <div className="page-actions"><Menu label="Manage" trigger="primary" items={[{ label: 'Discard newer changes…', icon: <Trash2 size={16} />, danger: true, onSelect: () => void startDiscard() }]} /></div>}
@@ -1080,11 +1156,11 @@ export function EncryptedDrive({ workspace, workspaces = [workspace], user, conf
       </select></label>
     </Dialog>}
     {clash && <Dialog title={clash.names.length === 1 ? `${clash.names[0]} already exists` : `${clash.names.length} files already exist`}
-      onClose={() => { clash.answer('cancel'); setClash(null); }}
+      onClose={() => { clash.answer('cancel'); }}
       footer={<>
-        <button type="button" className="btn-ghost" onClick={() => { clash.answer('cancel'); setClash(null); }}>Cancel</button>
-        <button type="button" className="btn-secondary" onClick={() => { clash.answer('keep'); setClash(null); }}>Keep both</button>
-        <button type="button" autoFocus onClick={() => { clash.answer('replace'); setClash(null); }}>Replace (new version)</button>
+        <button type="button" className="btn-ghost" onClick={() => { clash.answer('cancel'); }}>Cancel</button>
+        <button type="button" className="btn-secondary" onClick={() => { clash.answer('keep'); }}>Keep both</button>
+        <button type="button" autoFocus onClick={() => { clash.answer('replace'); }}>Replace (new version)</button>
       </>}>
       <p>{clash.names.length === 1 ? 'A file with this name is already in the folder.' : 'Files with these names are already in their folders.'} Replace uploads {clash.names.length === 1 ? 'it' : 'each'} as a new version. Keep both uploads {clash.names.length === 1 ? 'it' : 'them'} under a numbered name. Cancel skips {clash.names.length === 1 ? 'it' : 'these files'}.</p>
     </Dialog>}

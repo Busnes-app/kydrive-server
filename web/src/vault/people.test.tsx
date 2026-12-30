@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { FakeVault, installLocks, seal } from './fake.test-support';
-import { FOLDER_LIMIT, KEY_CHANGE, KeyChange, UNMANAGED, Unconfirmed, VaultChanged, fingerprint, lockVaultSession, notChosen, otherKey, resetVaultSession, vaultSession } from './client';
+import { MAYBE_SAVED, FOLDER_LIMIT, KEY_CHANGE, KeyChange, UNMANAGED, Unconfirmed, VaultChanged, fingerprint, lockVaultSession, notChosen, otherKey, resetVaultSession, vaultSession } from './client';
 import type { Kept, PeopleFolder, VaultSession } from './client';
 import { toBase64 } from './bridge';
+import { UnsavedFiles } from './unsaved';
 import type { SharedFolders } from '../pages/Drive';
 import type { Workspace } from '../pages/drive/client';
 
@@ -557,6 +558,7 @@ function Page() {
   const [people, setPeople] = useState<SharedFolders | null>(null);
   const [making, setMaking] = useState(false);
   return <>
+    <UnsavedFiles user="u1" />
     <nav aria-label="Main">{people?.folders.map(f => <button key={f.id} onClick={() => setSelected(f.id)}>{(f.name || 'Shared folder') + (f.deleted ? ' (deleted)' : '')}</button>)}
       {people?.make && <button onClick={() => setMaking(true)}>New shared folder</button>}</nav>
     <Drive hosted admin={false} userId="u1" openInNewTab={false} workspaces={workspaces} onWorkspacesChange={setWorkspaces} selected={selected} onSelectWorkspace={setSelected}
@@ -753,6 +755,16 @@ describe('people folders: the pages', () => {
     expect((await manages()).checked).toBe(false);
     fireEvent.click(await button('Add Cleo'));
     await waitFor(() => expect(who([...fake.folders.keys()][0])).toEqual(['ben:manager', 'cleo:editor', 'u1:manager']));
+  });
+
+  it('finds a person by the address the list shows', async () => {
+    await page();
+    await click('New shared folder');
+    const box = within(await screen.findByRole('dialog', { name: 'New shared folder' }));
+    await box.findByRole('checkbox', { name: 'Add Ben' });
+    fireEvent.change(box.getByLabelText('Find a person'), { target: { value: fake.directory.find(d => d.id === 'cleo')!.address } });
+    await waitFor(() => expect(box.queryByRole('checkbox', { name: 'Add Ben' })).toBeNull());
+    expect(box.getByRole('checkbox', { name: 'Add Cleo' })).toBeTruthy();
   });
 
   it('keeps a tick taken away when another key is shown', async () => {
@@ -1033,6 +1045,146 @@ describe('people folders: the pages', () => {
     expect(await screen.findByText(/You are no longer in “Budget”\./)).toBeTruthy();
     expect(await screen.findByRole('heading', { name: 'My files', level: 1 })).toBeTruthy();
     expect(nav().queryByRole('button', { name: 'Budget' })).toBeNull();
+  });
+
+  // Every file somebody chose is saved, or named on the page with what became of it.
+  describe('files chosen as the folder closes', () => {
+    const choose = (...names: string[]) => fireEvent.change(screen.getByLabelText('Choose files to upload'), { target: { files: names.map(n => new File([n], n)) } });
+    const out = () => fake.sign(T, 'ben', [member('ben', 'manager')]);
+    const rows = () => within(screen.getByRole('region', { name: 'Uploads' })).getAllByRole('listitem').map(li => [li.firstElementChild!.textContent, !!within(li).queryByRole('alert')]);
+    const told = async (...names: string[]) => {
+      const alert = (await screen.findByText(names.length === 1 ? `“${names[0]}” was not saved in “Budget”.` : `${names.length} files you chose were not saved in “Budget”.`)).closest('[role=alert]') as HTMLElement;
+      if (names.length > 1) expect(within(alert).getAllByRole('listitem').map(li => li.textContent)).toEqual(names);
+    };
+    const quiet = () => expect(screen.queryByText(/not saved in|may not have been saved/)).toBeNull();
+    let poll: () => void;
+    const budget = async () => {
+      fake.addFolder(T, 'Budget', [member('ben', 'manager'), member('u1')]);
+      const every: (() => void)[] = [];
+      vi.spyOn(window, 'setInterval').mockImplementation(((f: () => void, ms: number) => { if (ms === 60_000) every.push(f); return 0; }) as never);
+      poll = () => every.at(-1)!();
+      return page('Budget');
+    };
+    const mine = () => screen.findByRole('heading', { name: 'My files', level: 1 });
+    // held answers what matches only once it is let go.
+    const held = (which: (url: string, method: string) => boolean) => {
+      let go = () => {}, asked = false;
+      const wait = new Promise<void>(r => { go = r; });
+      vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => { if (which(String(i), o?.method ?? 'GET')) { asked = true; await wait; } return fake.fetch(i, o); });
+      return { go, asked: () => waitFor(() => expect(asked).toBe(true)) };
+    };
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('names those that were refused, also once the page has left the folder', async () => {
+      await budget();
+      out();
+      choose('plan.txt', 'notes.txt');
+      await mine(); // the refusal has the list read again, without the minute
+      await told('plan.txt', 'notes.txt');
+      expect(screen.getByText(/You are no longer in “Budget”/)).toBeTruthy();
+      fireEvent.click(within(screen.getByText(/2 files you chose/).closest('[role=alert]') as HTMLElement).getByRole('button', { name: 'Close' }));
+      quiet();
+    });
+
+    it('names the one being sent and those behind it when the folder closes meanwhile', async () => {
+      await budget();
+      const start = held(url => url.endsWith('/uploads'));
+      choose('plan.txt', 'notes.txt');
+      await start.asked();
+      out(); poll();
+      await mine();
+      start.go();
+      await told('plan.txt', 'notes.txt');
+    });
+
+    it('names files chosen in a file dialog that was open as the folder closed', async () => {
+      await budget();
+      const input = screen.getByLabelText<HTMLInputElement>('Choose files to upload');
+      vi.spyOn(input, 'click').mockImplementation(() => {});
+      fireEvent.click(screen.getAllByRole('button', { name: 'Upload files' })[0]);
+      out(); poll();
+      await mine();
+      expect(input.isConnected).toBe(false);
+      fireEvent.change(input, { target: { files: [new File(['x'], 'plan.txt')] } });
+      await told('plan.txt');
+    });
+
+    it('names files that waited for an answer about a name that is taken', async () => {
+      await budget();
+      choose('plan.txt');
+      expect(await screen.findByText('1 file uploaded')).toBeTruthy();
+      choose('plan.txt', 'notes.txt');
+      await screen.findByRole('dialog', { name: 'plan.txt already exists' });
+      out(); poll();
+      await mine();
+      await told('plan.txt', 'notes.txt');
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    it('names files that this computer\'s clock stopped, with and without a row', async () => {
+      await budget();
+      fake.clock = 180_000;
+      choose('plan.txt');
+      await waitFor(() => expect(rows()).toEqual([['plan.txt', true]]));
+      choose('notes.txt'); // the folder is unchecked now, so this one waits for the clock without a row
+      await waitFor(() => expect(screen.getAllByRole<HTMLButtonElement>('button', { name: 'Try again' })[0].disabled).toBe(false));
+      expect(rows()).toHaveLength(1);
+      out(); poll();
+      await mine();
+      await waitFor(() => expect(screen.getByText('2 files you chose were not saved in “Budget”.')).toBeTruthy());
+      expect(screen.getAllByText(/^(plan|notes)\.txt$/).map(e => e.textContent).sort()).toEqual(['notes.txt', 'plan.txt']);
+    });
+
+    it('says of a file whose last answer was lost that it may not be saved', async () => {
+      await budget();
+      const later = window.setTimeout;
+      vi.spyOn(window, 'setTimeout').mockImplementation(((f: () => void, ms?: number) => later(f, [2_000, 4_000, 5_000, 8_000, 15_000].includes(ms ?? 0) ? 1 : ms)) as never);
+      let lost = false;
+      answering(u => (lost ||= u.endsWith('/complete')) && u.startsWith('/api/vault'), () => { throw new TypeError('Failed to fetch'); });
+      choose('plan.txt');
+      expect(await screen.findByText(MAYBE_SAVED)).toBeTruthy();
+      out(); poll();
+      await mine();
+      expect(await screen.findByText('“plan.txt” may not have been saved in “Budget”. The connection was lost before that could be checked.')).toBeTruthy();
+    });
+
+    it('says nothing of files that were saved or left out', async () => {
+      await budget();
+      choose('plan.txt');
+      expect(await screen.findByText('1 file uploaded')).toBeTruthy();
+      choose('plan.txt');
+      fireEvent.click(within(await screen.findByRole('dialog', { name: 'plan.txt already exists' })).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.getAllByRole<HTMLButtonElement>('button', { name: 'Upload files' })[0].disabled).toBe(false));
+      out(); poll();
+      await mine();
+      quiet();
+    });
+
+    it('keeps no name in a browser that was wiped', async () => {
+      const s = await budget();
+      s.useKeyring({} as never); // only a hosted server wipes
+      choose('plan.txt');
+      expect(await screen.findByText('1 file uploaded')).toBeTruthy();
+      vi.stubGlobal('fetch', async (i: RequestInfo | URL, o?: RequestInit) => String(i).startsWith('/api/vault') ? Response.json({ error: 'device_revoked', wipe: true }, { status: 401 }) : fake.fetch(i, o));
+      choose('secret.txt', 'notes.txt');
+      expect(await screen.findByText('2 files you chose were not saved.')).toBeTruthy();
+      expect(document.body.textContent).not.toMatch(/secret|notes\.txt|plan\.txt/);
+    });
+
+    for (const status of [401, 403, 404, 500, 503, 0]) for (const [where, which] of [['start', (u: string) => u.endsWith('/uploads')], ['part', (u: string) => u.startsWith('/api/vault-uploads/')], ['check', (u: string) => u.includes('/feed')]] as const)
+      it(`names each file after ${status || 'no answer'} at the ${where}`, async () => {
+        await budget();
+        // The waits before another try are short here.
+        const later = window.setTimeout;
+        vi.spyOn(window, 'setTimeout').mockImplementation(((f: () => void, ms?: number) => later(f, [2_000, 4_000, 5_000, 8_000, 15_000].includes(ms ?? 0) ? 1 : ms)) as never);
+        answering(which, () => { if (!status) throw new TypeError('Failed to fetch'); return Response.json({ error: 'refused' }, { status }); });
+        choose('plan.txt', 'notes.txt');
+        await waitFor(() => expect(rows()).toEqual([['plan.txt', true], ['notes.txt', true]]));
+        // Refused before there was a row, as when the last check failed too: named all the same.
+        if (where !== 'check') return;
+        choose('late.txt', 'later.txt');
+        await waitFor(() => expect(rows().slice(2)).toEqual([['late.txt', true], ['later.txt', true]]));
+      });
   });
 
   it('notices within a minute, while the folder is open, that it is out or that somebody is gone', async () => {
