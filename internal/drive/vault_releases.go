@@ -442,7 +442,7 @@ func (s *Store) StaffVaultReleases(ctx context.Context, staff string) (closed []
 				switch err := closedManager(ctx, tx, m.User, id); {
 				case err == nil:
 					v.Managers = append(v.Managers, m.User)
-				case !errors.Is(err, vault.ErrDenied) && !errors.Is(err, vault.ErrMissing):
+				case !errors.Is(err, vault.ErrDenied) && !errors.Is(err, vault.ErrMissing) && !errors.Is(err, ErrOrgNotActive): // paused: nobody to name now
 					return err
 				}
 			}

@@ -667,6 +667,32 @@ func (s *releaseScene) ended(id string) bool {
 }
 
 // A self-hosted workspace stays readable after a restore, so there is nothing to release there.
+// A manager whose app is turned off can't be named, and must not hide the rest from staff, least of
+// all an open release.
+func TestPausedManagerLeavesTheStaffListWhole(t *testing.T) { // not parallel: newFakeKySignOn
+	s := newReleaseScene(t)
+	rel := s.release()
+	list := func() (managers []string, open bool) {
+		t.Helper()
+		var got struct {
+			Closed   []drive.ClosedVault  `json:"closed"`
+			Releases []drive.VaultRelease `json:"releases"`
+		}
+		if err := json.Unmarshal(s.staff("GET", "", "", 200).Body.Bytes(), &got); err != nil || len(got.Closed) != 1 {
+			t.Fatalf("%d closed workspaces, %v", len(got.Closed), err)
+		}
+		return got.Closed[0].Managers, len(got.Releases) == 1 && got.Releases[0].ID == rel.ID && got.Releases[0].Ended == 0
+	}
+	if managers, open := list(); !slices.Contains(managers, "usr_upmgr") || !open {
+		t.Fatalf("managers %v, release open %t", managers, open)
+	}
+	s.sql(`UPDATE users SET status=? WHERE id='usr_upmgr'`, drive.UserPaused)
+	if managers, open := list(); slices.Contains(managers, "usr_upmgr") || !open {
+		t.Fatalf("with a paused manager: managers %v, release open %t", managers, open)
+	}
+	s.staff("POST", "/"+rel.ID+"/revoke", `{}`, 204)
+}
+
 func TestReleaseIsForHostedOnly(t *testing.T) {
 	singleTenantOnly(t)
 	srv, st, _ := setupTestServer(t)
