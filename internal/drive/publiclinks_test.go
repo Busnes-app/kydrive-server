@@ -224,7 +224,9 @@ func TestPublicLinkMonthlyBandwidth(t *testing.T) {
 	e := newPublicEnv(t, st.Drive())
 	l := e.link("worker", "abc", 7, 100)
 	now := time.Now().UTC()
-	e.exec(`INSERT INTO drive_public_link_usage(owner,month,bytes) VALUES('worker',?,?)`, now.AddDate(0, -1, 0).Format("2006-01"), drive.PublicMonthlyBytes)
+	// From the first: a month back from the 31st can land in the same month.
+	lastMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0)
+	e.exec(`INSERT INTO drive_public_link_usage(owner,month,bytes) VALUES('worker',?,?)`, lastMonth.Format("2006-01"), drive.PublicMonthlyBytes)
 	e.exec(`INSERT INTO drive_public_link_usage(owner,month,bytes) VALUES('worker',?,?)`, now.Format("2006-01"), drive.PublicMonthlyBytes-3)
 	if got, err := e.download(l.ID); err != nil || got != "abc" {
 		t.Fatalf("download up to the cap: %q %v", got, err)
