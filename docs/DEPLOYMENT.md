@@ -73,9 +73,10 @@ List only networks you control. Everyone behind a listed address loses the per-a
 
 Audit records and the activity log are kept for good by default. `KYDRIVE_AUDIT_RETENTION` (a duration
 of at least `1h`, such as `8760h` for a year) has the server delete older ones, at start and then
-hourly, so a record can stay up to an hour longer. The newest activity entry and requests to close an
-account (`account.close_required`) stay, and so do copyright strikes, the erasure list and the records
-of access that ended, which are not part of either log. Deleted records come back only from a backup, and a
+hourly, so a record can stay up to an hour longer. Requests to close an account
+(`account.close_required`) stay for a year (365 days) if the period is shorter. The newest activity entry stays,
+and so do copyright strikes, the erasure list and the records of access that ended, which are not part
+of either log. Deleted records come back only from a backup, and a
 backup keeps the records it was made with. With several replicas, one of them does this: set
 the same value on all.
 
@@ -310,7 +311,8 @@ unreadable when the org key is destroyed.
   any more. After a restore it waits until every encrypted workspace of the organisation has its history
   back or is deleted;
 - the erasure list: KyIdentity's ID for the account, the organisation and the times;
-- the activity log, with the account ID, for as long as `KYDRIVE_AUDIT_RETENTION` keeps it.
+- the activity log, with the account ID, for as long as `KYDRIVE_AUDIT_RETENTION` keeps it, and a request to
+  close the account for at least a year.
 
 The encrypted copy of their keys for the recovery key goes as soon as KyIdentity reports the erasure,
 before the rest of their data.

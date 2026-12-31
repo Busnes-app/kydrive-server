@@ -168,7 +168,7 @@ func (s *Server) RunRetention(ctx context.Context) {
 			log.Printf("vault release sweep: %s", qmark.LogText(err))
 		}
 		if keep := s.config.Drive.AuditRetention; keep > 0 {
-			if n, err := s.store.Drive().PruneAudit(ctx, time.Now().Add(-keep)); err != nil && ctx.Err() == nil {
+			if n, err := s.store.Drive().PruneAudit(ctx, time.Now(), keep); err != nil && ctx.Err() == nil {
 				log.Printf("audit prune: %s", qmark.LogText(err))
 			} else if n > 0 {
 				log.Printf("audit prune: removed %d records", n)
