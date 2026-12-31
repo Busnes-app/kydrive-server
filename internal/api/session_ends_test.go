@@ -83,6 +83,16 @@ func TestOnlyTwoEndsLetTheKeyStay(t *testing.T) { // not parallel: newFakeKySign
 		"restored, then the org is stopped":   {"logout:sign_in_again+true,logout:org_not_active", false, false},
 		"restored, then a stopped account":    {"logout:sign_in_again+true,account:org_not_active", false, false},
 		"ran out, then restored":              {"logout:sign_in_again+true", true, true},
+		"logout, then account restored":       {"logout:,account:sign_in_again+true", false, false},
+		"revoked, then account restored":      {"logout:access_revoked,account:sign_in_again+true", false, false},
+		"account revoked, then restored":      {"account:access_revoked,account:sign_in_again+true", false, false},
+		"account stopped, then restored":      {"account:org_not_active,account:sign_in_again+true", false, false},
+		"account restored, then a logout":     {"account:sign_in_again+true,logout:", false, false},
+		"account restored, then revoked":      {"account:sign_in_again+true,account:access_revoked", false, false},
+		"account restored, access revoked":    {"account:access_revoked+true", false, false},
+		"account restored twice":              {"account:sign_in_again+true,account:sign_in_again+true", false, true},
+		"ran out, then account restored":      {"account:sign_in_again+true", true, true},
+		"ran out, a logout, then restored":    {"logout:,account:sign_in_again+true", true, false},
 		"ran out, then a logout and restored": {"logout:,logout:sign_in_again+true", true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
