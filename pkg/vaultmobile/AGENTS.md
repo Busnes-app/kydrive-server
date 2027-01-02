@@ -14,6 +14,7 @@ opened files.
   account record.
 - `host.go` — signed requests, waiting after `429`, and the answers that end a link.
 - `vault.go` — a confirmed workspace: lists, versions, open files.
+- `write.go` — personal encrypted workspace writes: folders, rename, move, trash/restore and streaming resumable file uploads under durable write intents and vault turns.
 
 ## Local Contracts
 
@@ -41,6 +42,12 @@ opened files.
   stops reading a body at `limit`; the library checks it again.
 - A `Vault` exists only after a check that passed, and `Vault.OpenFile` takes a version only from its
   confirmed feed. Never export an opener without that.
+- Personal encrypted writes (`CreateFolder`, `RenameItem`, `MoveItem`, `SetTrashed`, `UploadFile`) always
+  check the vault as the account's own (`CheckOwn`), refuse while `Reduced`, `Held`, or non-`OK`, acquire a
+  vault turn, durably record a `WriteIntent` in `Floors` before sending any feed write, never sign or expose
+  `Purge`, and re-verify via `CheckOwn` after the write (`HoldsOp` / `Holds`). `UploadFile` streams plaintext
+  to a temporary ciphertext file in bounded memory (`64 KiB` seal buffer, `8 MiB` chunks) and always removes
+  the temporary file and cancels unfinished upload sessions on failure or cancellation.
 - `Floors` is stored whole and durably before a check shows anything, and one check's changes together. What
   cannot be read is an error, never an empty record. It outlives a sign-out and an erase, and holds user IDs
   and key fingerprints of members and no names or file contents.
