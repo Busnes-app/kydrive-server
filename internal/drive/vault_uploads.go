@@ -53,6 +53,9 @@ func (s *Store) StartVaultUpload(ctx context.Context, user, device string, draft
 			if err != nil {
 				return err
 			}
+			if err := requirePersonalVault(ctx, tx, record.Org, user, r.Vault); err != nil {
+				return err
+			}
 			r.Org = record.Org
 			clause, args := s.deviceLiveClause(s.nowTime().UTC())
 			var one int
@@ -121,6 +124,9 @@ func vaultUpload(ctx context.Context, q queryer, user, device, id string, edit b
 	}
 	if device == "" || opener != device || principal != org {
 		return u, r, vault.ErrDenied
+	}
+	if err := requirePersonalVault(ctx, q, org, user, u.Vault); err != nil {
+		return u, r, err
 	}
 	if edit {
 		if _, _, err := vaultDocumentScope(ctx, q, user, u.Vault, true); err != nil {

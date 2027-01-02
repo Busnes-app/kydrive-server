@@ -944,3 +944,291 @@ func TestPhoneAnswerTooLong(t *testing.T) {
 		t.Fatalf("only %d requests", at-1)
 	}
 }
+
+type testUploadProgress struct {
+	calls  int
+	last   int64
+	total  int64
+	failAt int
+}
+
+func (p *testUploadProgress) OnProgress(done, total int64) error {
+	p.calls++
+	if done < p.last || done > total {
+		return fmt.Errorf("non-monotonic progress %d (prev %d) / %d", done, p.last, total)
+	}
+	p.last, p.total = done, total
+	if p.failAt > 0 && p.calls >= p.failAt {
+		return fmt.Errorf("cancelled by user")
+	}
+	return nil
+}
+
+// TestPhonePersonalWritesEndToEnd exercises vaultmobile's encrypted write operations (CreateFolder,
+// UploadFile new/empty/replace, RenameItem, MoveItem, SetTrashed trash/restore, progress cancel,
+// lost-answer intent settlement, Reduced refusal, and sign_in_again) against the real handlers and
+// witnesses.
+func TestPhonePersonalWritesEndToEnd(t *testing.T) {
+	p := newPhoneFixture(t)
+	d := p.ownDevice()
+	mine := p.own(d)
+
+	// Before ConfirmReduced, CheckOwn is Reduced and writes are refused.
+	p.checkOwn(p.client(), mine, vaulttest.OK, true)
+	if _, err := p.client().CreateFolder(mine, "", "Docs", nil); err == nil {
+		t.Fatal("CreateFolder succeeded while workspace was still Reduced")
+	}
+	if err := p.client().ConfirmReduced(mine); err != nil {
+		t.Fatal(err)
+	}
+	p.checkOwn(p.client(), mine, vaulttest.OK, false)
+
+	listByParent := func(v *vaultmobile.Vault, parent string) map[string]vaultmobile.Item {
+		t.Helper()
+		var items []vaultmobile.Item
+		if err := json.Unmarshal(must(v.List(parent)), &items); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]vaultmobile.Item{}
+		for _, it := range items {
+			out[it.Name] = it
+		}
+		return out
+	}
+
+	// 1. CreateFolder at root and nested.
+	checked, err := p.client().CreateFolder(mine, "", "Docs", nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("CreateFolder Docs: %v", err)
+	}
+	docs, ok := listByParent(checked.Vault(), "")["Docs"]
+	if !ok || docs.Kind != "folder" || docs.State != "live" {
+		t.Fatalf("Docs missing: %+v", docs)
+	}
+	// Duplicate live folder name is refused.
+	if _, err := p.client().CreateFolder(mine, "", "Docs", nil); err == nil {
+		t.Fatal("duplicate CreateFolder Docs succeeded")
+	}
+	checked, err = p.client().CreateFolder(mine, docs.ID, "Sub", nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("CreateFolder Sub: %v", err)
+	}
+	sub := listByParent(checked.Vault(), docs.ID)["Sub"]
+	if sub.ID == "" {
+		t.Fatal("Sub missing")
+	}
+
+	// 2. UploadFile: new file with progress, plus 0-byte empty file, plus replace version 2.
+	plain1 := bytes.Repeat([]byte("hello krotri encrypted phone upload! "), 3000)
+	src1 := filepath.Join(t.TempDir(), "src1.txt")
+	tmp1 := filepath.Join(t.TempDir(), "tmp1.age")
+	if err := os.WriteFile(src1, plain1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog := &testUploadProgress{}
+	checked, err = p.client().UploadFile(mine, docs.ID, "note.txt", "", src1, tmp1, prog, nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("UploadFile note.txt: %v", err)
+	}
+	if _, err := os.Stat(tmp1); !os.IsNotExist(err) {
+		t.Fatalf("temp file %s was not removed", tmp1)
+	}
+	if prog.calls == 0 || prog.last != prog.total {
+		t.Fatalf("unexpected progress: %+v", prog)
+	}
+	note := listByParent(checked.Vault(), docs.ID)["note.txt"]
+	if note.ID == "" || note.Latest != 1 || note.Size == nil || *note.Size != int64(len(plain1)) {
+		t.Fatalf("uploaded note.txt: %+v", note)
+	}
+
+	// Download & open version 1 through Vault.OpenFile and compare plaintext bytes.
+	readVersion := func(v *vaultmobile.Vault, fileID string, num int64) []byte {
+		t.Helper()
+		w := serve(p.srv, p.host.d.request("GET", fmt.Sprintf("/api/vaults/%s/files/%s/versions/%d", mine, fileID, num), nil, "Origin", p.app))
+		if w.Code != 200 {
+			t.Fatalf("download v%d: %d %s", num, w.Code, w.Body)
+		}
+		manifest, err := base64.RawURLEncoding.DecodeString(w.Header().Get("KyDrive-Vault-Revision"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cipherPath := filepath.Join(t.TempDir(), fmt.Sprintf("v%d.age", num))
+		if err := os.WriteFile(cipherPath, w.Body.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := v.OpenFile(fileID, num, manifest, cipherPath)
+		if err != nil {
+			t.Fatalf("OpenFile v%d: %v", num, err)
+		}
+		defer f.Close()
+		var got []byte
+		for {
+			chunk, err := f.Read(int64(len(got)), 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(chunk) == 0 {
+				break
+			}
+			got = append(got, chunk...)
+		}
+		return got
+	}
+	if got := readVersion(checked.Vault(), note.ID, 1); !bytes.Equal(got, plain1) {
+		t.Fatalf("v1 plaintext mismatch: got %d bytes, want %d", len(got), len(plain1))
+	}
+
+	// Empty (0-byte) file upload works cleanly.
+	emptySrc := filepath.Join(t.TempDir(), "empty.txt")
+	emptyTmp := filepath.Join(t.TempDir(), "empty.age")
+	if err := os.WriteFile(emptySrc, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checked, err = p.client().UploadFile(mine, docs.ID, "empty.txt", "", emptySrc, emptyTmp, nil, nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("UploadFile empty.txt: %v", err)
+	}
+	emptyIt := listByParent(checked.Vault(), docs.ID)["empty.txt"]
+	if emptyIt.ID == "" || emptyIt.Size == nil || *emptyIt.Size != 0 {
+		t.Fatalf("empty.txt: %+v", emptyIt)
+	}
+	if got := readVersion(checked.Vault(), emptyIt.ID, 1); len(got) != 0 {
+		t.Fatalf("empty.txt decoded %d bytes", len(got))
+	}
+
+	// Replace existing file -> version 2.
+	plain2 := []byte("version two of note.txt")
+	src2 := filepath.Join(t.TempDir(), "src2.txt")
+	tmp2 := filepath.Join(t.TempDir(), "tmp2.age")
+	if err := os.WriteFile(src2, plain2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checked, err = p.client().UploadFile(mine, "", "", note.ID, src2, tmp2, nil, nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("UploadFile replace v2: %v", err)
+	}
+	var versions []vaultmobile.Version
+	if err := json.Unmarshal(must(checked.Vault().Versions(note.ID)), &versions); err != nil || len(versions) != 2 || versions[0].Number != 2 {
+		t.Fatalf("versions after replace: %+v, %v", versions, err)
+	}
+	if got := readVersion(checked.Vault(), note.ID, 2); !bytes.Equal(got, plain2) {
+		t.Fatalf("v2 plaintext mismatch: %q", got)
+	}
+
+	// 3. RenameItem, MoveItem (preserving name and renaming), SetTrashed (trash & restore).
+	checked, err = p.client().RenameItem(mine, note.ID, "renamed.txt", nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("RenameItem: %v", err)
+	}
+	if _, ok := listByParent(checked.Vault(), docs.ID)["renamed.txt"]; !ok {
+		t.Fatal("renamed.txt not in Docs")
+	}
+	checked, err = p.client().MoveItem(mine, note.ID, sub.ID, "", nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("MoveItem keep name: %v", err)
+	}
+	if _, ok := listByParent(checked.Vault(), sub.ID)["renamed.txt"]; !ok {
+		t.Fatal("renamed.txt not in Sub")
+	}
+	checked, err = p.client().SetTrashed(mine, note.ID, true, nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("SetTrashed true: %v", err)
+	}
+	if it := listByParent(checked.Vault(), sub.ID)["renamed.txt"]; it.State != "trashed" {
+		t.Fatalf("expected trashed, got %+v", it)
+	}
+	checked, err = p.client().SetTrashed(mine, note.ID, false, nil)
+	if err != nil || checked.Vault() == nil {
+		t.Fatalf("SetTrashed false: %v", err)
+	}
+	if it := listByParent(checked.Vault(), sub.ID)["renamed.txt"]; it.State != "live" {
+		t.Fatalf("expected live after restore, got %+v", it)
+	}
+
+	// 4. Upload cancellation via UploadProgress deletes tempPath and leaves tree clean.
+	cancelTmp := filepath.Join(t.TempDir(), "cancel.age")
+	if _, err := p.client().UploadFile(mine, "", "cancelled.txt", "", src1, cancelTmp, &testUploadProgress{failAt: 1}, nil); err == nil {
+		t.Fatal("cancelled UploadFile succeeded")
+	}
+	if _, err := os.Stat(cancelTmp); !os.IsNotExist(err) {
+		t.Fatalf("cancelled temp file %s was not removed", cancelTmp)
+	}
+
+	// 5. Lost-answer recovery: server commits POST /items, client sees synthetic 500 -> settles intent
+	// and confirms the rename landed without duplicating or leaking an intent key.
+	dropped := false
+	p.host.after = func(method, path string, a *vaultmobile.Answer) {
+		if !dropped && method == "POST" && strings.HasPrefix(path, "/api/vaults/"+mine+"/items/") && a.Status == 204 {
+			dropped = true
+			a.Status, a.Body = 500, []byte(`{"error":"connection lost"}`)
+		}
+	}
+	checked, err = p.client().RenameItem(mine, note.ID, "recovered.txt", nil)
+	p.host.after = nil
+	if err != nil || checked.Vault() == nil || !dropped {
+		t.Fatalf("lost-answer recovery failed: dropped=%v err=%v", dropped, err)
+	}
+	if _, ok := listByParent(checked.Vault(), sub.ID)["recovered.txt"]; !ok {
+		t.Fatal("recovered.txt missing after lost-answer recovery")
+	}
+	if bytes.Contains(p.floors.data, []byte("kydrive-vault-intent:")) {
+		t.Fatalf("unsettled write intent left in floors: %s", p.floors.data)
+	}
+
+	// 5b. A server that answers 204 without committing the statement is rejected on post-write verification.
+	faked := false
+	p.host.before = func(method, path string) *vaultmobile.Answer {
+		if !faked && method == "POST" && strings.HasPrefix(path, "/api/vaults/"+mine+"/items/") {
+			faked = true
+			return &vaultmobile.Answer{Status: 204}
+		}
+		return nil
+	}
+	if _, err := p.client().CreateFolder(mine, "", "Ghost", nil); err == nil || !faked {
+		t.Fatalf("fake 204 should fail post-write check: faked=%v err=%v", faked, err)
+	}
+	p.host.before = nil
+
+	// 5c. A 409 feed-head conflict retries on the fresh feed head and succeeds.
+	conflicted := false
+	p.host.before = func(method, path string) *vaultmobile.Answer {
+		if !conflicted && method == "POST" && strings.HasPrefix(path, "/api/vaults/"+mine+"/items/") {
+			conflicted = true
+			return &vaultmobile.Answer{Status: 409, Body: []byte(`{"error":"Vault state changed"}`)}
+		}
+		return nil
+	}
+	checked, err = p.client().CreateFolder(mine, "", "AfterRetry", nil)
+	p.host.before = nil
+	if err != nil || checked.Vault() == nil || !conflicted {
+		t.Fatalf("409 retry failed: conflicted=%v err=%v", conflicted, err)
+	}
+	if _, ok := listByParent(checked.Vault(), "")["AfterRetry"]; !ok {
+		t.Fatal("AfterRetry missing after 409 retry")
+	}
+
+	// 6. Shared workspace (p.vault) is refused by CheckOwn (not_own_workspace) when writing.
+	sharedChecked, err := p.client().CreateFolder(p.vault, "", "Nope", nil)
+	if err != nil || sharedChecked == nil || sharedChecked.Vault() != nil {
+		t.Fatalf("shared CreateFolder: checked=%v err=%v", sharedChecked, err)
+	}
+	if !strings.Contains(string(must(sharedChecked.Outcome())), `"not_own_workspace"`) {
+		t.Fatalf("shared outcome: %s", must(sharedChecked.Outcome()))
+	}
+
+	// 7. sign_in_again during a write returns a Checked outcome with sign_in_again.
+	p.host.before = func(method, path string) *vaultmobile.Answer {
+		if method == "PUT" && strings.Contains(path, "/turns/") {
+			return &vaultmobile.Answer{Status: 401, Body: []byte(`{"error":"sign_in_again"}`)}
+		}
+		return nil
+	}
+	overChecked, err := p.client().CreateFolder(mine, "", "AfterSignOut", nil)
+	p.host.before = nil
+	if err != nil || overChecked == nil || overChecked.Vault() != nil {
+		t.Fatalf("sign_in_again CreateFolder: checked=%v err=%v", overChecked, err)
+	}
+	if !strings.Contains(string(must(overChecked.Outcome())), `"sign_in_again"`) {
+		t.Fatalf("sign_in_again outcome: %s", must(overChecked.Outcome()))
+	}
+}

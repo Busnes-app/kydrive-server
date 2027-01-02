@@ -36,7 +36,7 @@ var (
 		"CheckVaultAccess", "CommitVaultRecord", "EnrollVaultKey", "VaultRecords", "VaultUserKey", "VaultKeyPrints", "ReplayVault", "GiveVaultKeys",
 		"CommitVaultRecovery", "ResealVaultRecovery", "VaultRecoveryCopy", "VaultRecoveryHistory",
 		"WriteVaultVersion", "ReadVaultVersion", "ReadReleasedVersion", "UserVaultRelease", "OtherVaultRelease", "BindVaultEditor", "VaultEditorBinding", "CheckVaultRelay", "ReadVaultCheckpoint", "WriteVaultCheckpoint",
-		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault",
+		"BindVaultWorkspace", "VaultWorkspaceMembers", "WorkspaceVault", "IsPersonalVault", "PersonalVaultUploadAllowed",
 		"MakePeopleFolder", "PeopleFolders", "PeopleFolderMembers", "RenamePeopleFolder", "LeavePeopleFolder", "SetPeopleFolderDeleted", "PurgePeopleFolders",
 		"ReserveVaultHistory", "UnmeasuredVaultRooms", "RecordVaultHistory", "RetiredVaultRooms", "VaultRoomsRemoved",
 		"StartVaultUpload", "VaultUploadStatus", "AppendVaultUpload", "CompleteVaultUpload", "CancelVaultUpload",

@@ -55,6 +55,9 @@ func (s *Store) TakeVaultTurn(ctx context.Context, user, device, id, turn string
 		out = VaultTurn{}
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, true)
 		if err == nil {
+			err = requirePersonalVault(ctx, tx, record.Org, user, id)
+		}
+		if err == nil {
 			err = vaultFeedOpen(ctx, tx, record.Org, id)
 		}
 		if err != nil {
@@ -124,6 +127,9 @@ func (s *Store) EndVaultTurn(ctx context.Context, user, device, id, turn string)
 	return s.readCommittedTransaction(ctx, func(tx *sql.Tx) error {
 		record, _, err := vaultDocumentScope(ctx, tx, user, id, false)
 		if err != nil {
+			return err
+		}
+		if err := requirePersonalVault(ctx, tx, record.Org, user, id); err != nil {
 			return err
 		}
 		if err := s.lockVaultTurns(ctx, tx, record.Org, id); err != nil {

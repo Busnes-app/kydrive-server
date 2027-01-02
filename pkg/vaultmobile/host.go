@@ -95,14 +95,15 @@ var (
 // client sends a check's requests. It keeps an answer that ends the link or the sign-in or names a wrong clock, which
 // the check then reports (Client.Check), and the bound the check ran into, after which it sends nothing.
 type client struct {
-	host   Host
-	sleep  func(time.Duration)
-	closed func() bool
-	now    func() time.Time
-	begun  time.Time // of the first request
-	bytes  int64     // of all answers
-	spent  error
-	ended  *answerError
+	host       Host
+	sleep      func(time.Duration)
+	closed     func() bool
+	now        func() time.Time
+	begun      time.Time // of the first request
+	bytes      int64     // of all answers
+	spent      error
+	ended      *answerError
+	noDeadline bool // chunked uploads outlast maxCheckTime; each request still has its own timeout
 }
 
 // do sends one request and notes an answer that ends every request. One about the link counts most.
@@ -166,7 +167,7 @@ func (c *client) send(method, path string, headers map[string]string, body []byt
 
 // late is the bound the check ran into, its time included.
 func (c *client) late() error {
-	if c.spent == nil && !c.begun.IsZero() && c.now().Sub(c.begun) > maxCheckTime {
+	if c.spent == nil && !c.noDeadline && !c.begun.IsZero() && c.now().Sub(c.begun) > maxCheckTime {
 		c.spent = errCheckTime
 	}
 	return c.spent
@@ -178,6 +179,10 @@ func (c *client) get(path string, headers map[string]string, out any) error {
 }
 
 func (c *client) call(method, path string, headers map[string]string, in, out any) error {
+	return c.callRetry(method, path, headers, in, out, false)
+}
+
+func (c *client) callRetry(method, path string, headers map[string]string, in, out any, retry503 bool) error {
 	var body []byte
 	if in != nil {
 		var err error
@@ -185,25 +190,37 @@ func (c *client) call(method, path string, headers map[string]string, in, out an
 			return err
 		}
 	}
+	a, err := c.sendRetry(method, path, headers, body, retry503)
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	if json.Unmarshal(a.Body, out) != nil {
+		return errors.New("KyDrive's answer can't be read")
+	}
+	return nil
+}
+
+func (c *client) sendRetry(method, path string, headers map[string]string, body []byte, retry503 bool) (*Answer, error) {
 	p := patience{sleep: c.sleep}
 	for {
 		a, err := c.do(method, path, headers, body)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if a.Status == http.StatusTooManyRequests && p.paused(a) {
+		retryable := a.Status == http.StatusTooManyRequests || (retry503 && a.Status == http.StatusServiceUnavailable)
+		if retryable && p.paused(a) {
+			if c.closed() {
+				return nil, errClosed
+			}
 			continue
 		}
 		if a.Status/100 != 2 {
-			return failed(a)
+			return nil, failed(a)
 		}
-		if out == nil {
-			return nil
-		}
-		if json.Unmarshal(a.Body, out) != nil {
-			return errors.New("KyDrive's answer can't be read")
-		}
-		return nil
+		return a, nil
 	}
 }
 

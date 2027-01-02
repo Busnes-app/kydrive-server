@@ -26,6 +26,7 @@ type Vault struct {
 type opened struct {
 	session *vaultclient.Session
 	tree    *vaultclient.Tree
+	members vault.Checkpoint
 }
 
 // begin is what the check opened, for one operation, which calls the account's end.

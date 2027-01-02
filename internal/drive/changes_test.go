@@ -421,6 +421,8 @@ var noChange = map[string]string{
 	"BindVaultWorkspace":         "vault metadata; the empty workspace has no change to record",
 	"VaultWorkspaceMembers":      "read",
 	"WorkspaceVault":             "read",
+	"IsPersonalVault":            "read",
+	"PersonalVaultUploadAllowed": "read",
 	"CheckVaultRelay":            "read",
 	"ReserveVaultHistory":        "vault room catalogue",
 	"UnmeasuredVaultRooms":       "read",

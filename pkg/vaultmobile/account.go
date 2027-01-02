@@ -220,7 +220,10 @@ func (a *Account) check(c vaulttest.Config, t vaulttest.Transport, acks []string
 		return Outcome{}, nil, errClosed
 	}
 	// The app may hold the outcome for longer than the account: the keys go into the Vault only.
-	o := &opened{res.Session, res.Tree}
+	o := &opened{session: res.Session, tree: res.Tree}
+	if tr, ok := t.(*transport); ok && tr.members != nil {
+		o.members = *tr.members
+	}
 	res.Session, res.Tree = nil, nil
 	out := Outcome{Result: res}
 	if res.Code == vaulttest.AckRequired && o.tree != nil {

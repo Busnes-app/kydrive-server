@@ -419,3 +419,11 @@ func readOnlySignedOut(h http.HandlerFunc) http.HandlerFunc {
 		h(w, r.WithContext(drive.WithReadOnlySignedOut(r.Context())))
 	}
 }
+
+// phonePersonalWrite lets a phone's link use a vault write route only for the caller's own
+// personal encrypted workspace (My files), and never for a purge (drive.WithPersonalWrite).
+func phonePersonalWrite(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		h(w, r.WithContext(drive.WithPersonalWrite(r.Context())))
+	}
+}
