@@ -412,6 +412,9 @@ func sealFileToTemp(sealer *vaultclient.RevisionSealer, sourcePath, tempPath str
 			return vaultclient.SealedRevision{}, rerr
 		}
 	}
+	if readTotal != plainSize {
+		return vaultclient.SealedRevision{}, errors.New("File changed while preparing upload")
+	}
 	sealed, err := sealer.End()
 	if err != nil {
 		return vaultclient.SealedRevision{}, err
