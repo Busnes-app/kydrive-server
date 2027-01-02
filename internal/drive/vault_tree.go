@@ -135,6 +135,9 @@ WHERE b.org_id=?1 AND b.vault_id=?2 AND b.file_id IN `+sub+` AND x.checkpoint_ob
 // write intent the statement commits only on the intent's base feed head, never after the
 // intent was cancelled (vault_intents.go). It returns the blobs to remove after commit.
 func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion, in VaultIntent, cp vault.Checkpoint, witness *hybridsig.PublicKey, clock func() time.Time) ([]string, error) {
+	if isReadOnlyLink(ctx) && d.Action == vault.Purge {
+		return nil, vault.ErrDenied
+	}
 	if d.Kind == "" || d.After == "" {
 		return nil, vault.ErrInvalid // neither S1's unchained statements nor any without a place are accepted any more
 	}
@@ -145,6 +148,9 @@ func (s *Store) ApplyVaultOp(ctx context.Context, user string, d vault.Deletion,
 		blobs = nil
 		signer, err := vaultDocumentSigner(ctx, tx, user, d.Document, cp, witness, clock)
 		if err != nil {
+			return err
+		}
+		if err := requirePersonalVault(ctx, tx, d.Org, user, d.Vault); err != nil {
 			return err
 		}
 		if err := d.Verify(signer); err != nil {

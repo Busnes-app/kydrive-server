@@ -81,6 +81,8 @@ var (
 
 type readOnlyKey struct{}
 type signedOutKey struct{}
+type personalWriteKey struct{}
+type readOnlyLinkKey struct{}
 
 // WithReadOnly admits a read-only link to DeviceAuth while its sign-in lasts. Only a route that such
 // a phone needs passes it: every other one, new ones included, refuses the link.
@@ -91,6 +93,29 @@ func WithReadOnly(ctx context.Context) context.Context {
 // WithReadOnlySignedOut is WithReadOnly for a route that also answers once the sign-in is over.
 func WithReadOnlySignedOut(ctx context.Context) context.Context {
 	return context.WithValue(WithReadOnly(ctx), signedOutKey{}, true)
+}
+
+// WithPersonalWrite admits a phone's read-only link while its sign-in lasts, restricted to writes
+// inside the caller's own personal encrypted workspace (My files) and never for a purge.
+func WithPersonalWrite(ctx context.Context) context.Context {
+	return context.WithValue(WithReadOnly(ctx), personalWriteKey{}, true)
+}
+
+// IsPersonalWrite reports whether ctx came from a route marked WithPersonalWrite.
+func IsPersonalWrite(ctx context.Context) bool {
+	ok, _ := ctx.Value(personalWriteKey{}).(bool)
+	return ok
+}
+
+// WithReadOnlyLink marks ctx as authenticated by a read-only phone link (DevicePrincipal.ReadOnly),
+// so vault write methods enforce personal-workspace scope and refuse purge inside the store.
+func WithReadOnlyLink(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlyLinkKey{}, true)
+}
+
+func isReadOnlyLink(ctx context.Context) bool {
+	ok, _ := ctx.Value(readOnlyLinkKey{}).(bool)
+	return ok
 }
 
 // ssoFencedSQL is true when a logout covers the sign-in of device row dev: that of its SID in its

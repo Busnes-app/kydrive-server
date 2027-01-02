@@ -26,6 +26,10 @@ import (
 	"github.com/Busnes-app/ky-primitives/keyringhandoff"
 	"github.com/Busnes-app/ky-primitives/xwing"
 	"github.com/Busnes-app/kydrive-server/internal/api"
+	"github.com/Busnes-app/kydrive-server/internal/drive"
+	"github.com/Busnes-app/kydrive-server/internal/vault"
+	"github.com/Busnes-app/kydrive-server/pkg/vaultclient"
+	"github.com/google/uuid"
 )
 
 const (
@@ -571,5 +575,267 @@ func TestReadOnlyLinkReachesNothingElse(t *testing.T) {
 	h.now = h.now.Add(25 * time.Hour)
 	if got := reached(); !slices.Equal(got, []string{"GET /api/drive/device 200"}) {
 		t.Errorf("after its sign-in it reaches\n%s", strings.Join(got, "\n"))
+	}
+}
+
+// TestPhonePersonalVaultWrites verifies the hosted phone write trust boundary: a phone's read_only
+// link can write ONLY to its caller's own bound personal encrypted workspace (My files), can never
+// Purge, can never write to a shared or unbound vault (even as manager), and stops with
+// sign_in_again once its 24h sign-in ends or device_revoked once revoked.
+func TestPhonePersonalVaultWrites(t *testing.T) {
+	h := newPhoneSignIn(t)
+	mgrCookie := h.session("upmgr")
+	// Ensure upmgr's personal workspace exists and read its ID.
+	var wsResp []struct {
+		ID   string `json:"id"`
+		Kind string `json:"kind"`
+	}
+	w := do(t, h.srv, "GET", "/api/drive/workspaces", mgrCookie)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &wsResp) != nil {
+		t.Fatalf("workspaces: %d %s", w.Code, w.Body)
+	}
+	var personalWS string
+	for _, ws := range wsResp {
+		if ws.Kind == "personal" {
+			personalWS = ws.ID
+		}
+	}
+	if personalWS == "" {
+		t.Fatalf("no personal workspace for upmgr: %+v", wsResp)
+	}
+
+	// Create a personal vault with upmgr's enrolled identity and bind it to My files.
+	drive.AdmitOlderProgramsForTest(h.m.st.Drive(), true)
+	ml, ed := h.mgrKey.Seeds()
+	id, err := vaultclient.RestoreIdentity(h.mgrAge.String(), ml, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := vaultclient.NewSession("usr_upmgr", h.org, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createRec, err := sess.CreateVault(vault.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := createRec.Vault
+	var receipt vault.Receipt
+	if w := serve(h.srv, h.mgrA.request("POST", "/api/vaults/"+mine+"/records", vaultJSON(createRec))); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil {
+		t.Fatalf("create personal vault: %d %s", w.Code, w.Body)
+	}
+	cp, err := h.witness.Advance(t.Context(), receipt.Log, []vault.Receipt{receipt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.OpenHistory(vaultclient.HistoryInput{
+		Kind:       vault.Workspace,
+		Invite:     vaultclient.Invitation{Vault: mine, Owner: vaultclient.MemberPin{User: "usr_upmgr", Fingerprint: id.PublicKey().Fingerprint()}},
+		Records:    []vault.Record{createRec},
+		Keys:       map[string]vaultclient.MemberKey{"usr_upmgr": id.PublicKey()},
+		Checkpoint: cp,
+		WitnessKey: base64.StdEncoding.EncodeToString(h.cfg.Vault.Witness.Bytes()),
+		FirstOpen:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := serve(h.srv, h.mgrA.request("PUT", "/api/vaults/"+mine+"/workspace", vaultJSON(map[string]string{"workspace": personalWS}))); w.Code != 204 {
+		t.Fatalf("bind personal vault: %d %s", w.Code, w.Body)
+	}
+
+	// Open an upload session on the non-personal vault (h.head.Vault) via mgrA to verify phone cannot touch it.
+	sharedFile := uuid.NewString()
+	sharedBody := h.seal([]byte("shared bytes"))
+	var sharedUpload struct {
+		ID string `json:"id"`
+	}
+	if w := serve(h.srv, h.mgrA.request("POST", "/api/vaults/"+h.head.Vault+"/files/"+sharedFile+"/uploads",
+		vaultJSON(map[string]any{"number": 1, "size": len(sharedBody), "digest": vault.Digest(sharedBody)}))); w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &sharedUpload) != nil {
+		t.Fatalf("shared upload start: %d %s", w.Code, w.Body)
+	}
+	drive.AdmitOlderProgramsForTest(h.m.st.Drive(), false)
+
+	// Sign in a real hosted phone (read_only=1).
+	phone, phoneInfo := h.link("upmgr")
+
+	// 1. Personal vault turns, intent cancel, create/move/trash/restore, and resumable upload succeed.
+	turnID := uuid.NewString()
+	if w := serve(h.srv, phone.request("PUT", "/api/vaults/"+mine+"/turns/"+turnID, []byte(`{}`))); w.Code != 200 {
+		t.Fatalf("personal turn PUT: %d %s", w.Code, w.Body)
+	}
+	if w := serve(h.srv, phone.request("DELETE", "/api/vaults/"+mine+"/turns/"+turnID, nil)); w.Code != 204 {
+		t.Fatalf("personal turn DELETE: %d %s", w.Code, w.Body)
+	}
+	intentID, err := vaultclient.NewIntentID(h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := serve(h.srv, phone.request("POST", "/api/vaults/"+mine+"/intents/"+intentID+"/cancel", []byte(`{}`))); w.Code != 200 {
+		t.Fatalf("personal intent cancel: %d %s", w.Code, w.Body)
+	}
+
+	tree := vaultclient.NewTree(mine)
+	syncTree := func() {
+		t.Helper()
+		var page struct {
+			Entries []vault.FeedEntry `json:"entries"`
+		}
+		w := serve(h.srv, phone.request("GET", "/api/vaults/"+mine+"/feed?after="+fmt.Sprintf("%d", tree.Cursor()), nil))
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+			t.Fatalf("feed: %d %s", w.Code, w.Body)
+		}
+		if err := sess.VerifyFeed(tree, page.Entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncTree()
+
+	folderID := uuid.NewString()
+	postOp := func(change vaultclient.TreeChange, want int) {
+		t.Helper()
+		syncTree()
+		op, err := sess.SignTreeChange(tree, change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := serve(h.srv, phone.request("POST", "/api/vaults/"+mine+"/items/"+change.Item, vaultJSON(map[string]any{"op": op, "checkpoint": cp})))
+		if w.Code != want {
+			t.Fatalf("op %s: %d %s, want %d", change.Action, w.Code, w.Body, want)
+		}
+	}
+	postOp(vaultclient.TreeChange{Action: vaultclient.Create, Kind: vaultclient.FolderItem, Item: folderID, Name: "Photos"}, 204)
+	postOp(vaultclient.TreeChange{Action: vaultclient.Move, Kind: vaultclient.FolderItem, Item: folderID, Name: "Camera"}, 204)
+	postOp(vaultclient.TreeChange{Action: vaultclient.Trash, Kind: vaultclient.FolderItem, Item: folderID}, 204)
+	// Purge is strictly refused (403) even on the caller's own personal workspace!
+	postOp(vaultclient.TreeChange{Action: vaultclient.Purge, Kind: vaultclient.FolderItem, Item: folderID}, 403)
+	// Restore succeeds.
+	postOp(vaultclient.TreeChange{Action: vaultclient.Restore, Kind: vaultclient.FolderItem, Item: folderID}, 204)
+
+	// Legacy /deletions and single-shot /versions remain refused (403) on personal vault.
+	if w := serve(h.srv, phone.request("POST", "/api/vaults/"+mine+"/files/"+folderID+"/deletions", []byte(`{}`))); w.Code != 403 {
+		t.Fatalf("personal legacy deletions: %d %s, want 403", w.Code, w.Body)
+	}
+	if w := serve(h.srv, phone.request("PUT", "/api/vaults/"+mine+"/files/"+uuid.NewString()+"/versions/1", []byte("x"))); w.Code != 403 {
+		t.Fatalf("personal single-shot version: %d %s, want 403", w.Code, w.Body)
+	}
+
+	// Resumable upload on personal vault: start, status, append, complete, and cancel.
+	fileID := uuid.NewString()
+	sealed, err := sess.SealRevision(vaultclient.RevisionInput{File: fileID, Number: 1, Body: []byte("phone photo bytes")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upResp struct {
+		ID       string `json:"id"`
+		Received int64  `json:"received"`
+	}
+	if w := serve(h.srv, phone.request("POST", "/api/vaults/"+mine+"/files/"+fileID+"/uploads",
+		vaultJSON(map[string]any{"number": 1, "size": sealed.Manifest.Size, "digest": sealed.Manifest.Digest}))); w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &upResp) != nil {
+		t.Fatalf("personal upload start: %d %s", w.Code, w.Body)
+	}
+	if w := serve(h.srv, phone.request("GET", "/api/vault-uploads/"+upResp.ID, nil)); w.Code != 200 {
+		t.Fatalf("personal upload status: %d %s", w.Code, w.Body)
+	}
+	if w := serve(h.srv, phone.request("PUT", "/api/vault-uploads/"+upResp.ID, sealed.Body,
+		"Content-Type", "application/octet-stream",
+		"Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(sealed.Body)-1, len(sealed.Body)))); w.Code != 204 {
+		t.Fatalf("personal upload append: %d %s", w.Code, w.Body)
+	}
+	syncTree()
+	signedRev, err := sess.SignRevision(tree, sealed.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := func(v any) string { return base64.RawURLEncoding.EncodeToString(vaultJSON(v)) }
+	if w := serve(h.srv, phone.request("POST", "/api/vault-uploads/"+upResp.ID+"/complete", nil,
+		"KyDrive-Vault-Revision", hdr(signedRev), "KyDrive-Vault-Checkpoint", hdr(cp))); w.Code != 204 {
+		t.Fatalf("personal upload complete: %d %s", w.Code, w.Body)
+	}
+	// Cancel a second personal upload session.
+	var up2 struct {
+		ID string `json:"id"`
+	}
+	if w := serve(h.srv, phone.request("POST", "/api/vaults/"+mine+"/files/"+uuid.NewString()+"/uploads",
+		vaultJSON(map[string]any{"number": 1, "size": sealed.Manifest.Size, "digest": sealed.Manifest.Digest}))); w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &up2) != nil {
+		t.Fatalf("personal upload2 start: %d %s", w.Code, w.Body)
+	}
+	if w := serve(h.srv, phone.request("DELETE", "/api/vault-uploads/"+up2.ID, nil)); w.Code != 204 {
+		t.Fatalf("personal upload cancel: %d %s", w.Code, w.Body)
+	}
+
+	// 2. Non-personal vaults refuse all 9 write routes with 403: both the unbound shared vault
+	// (h.head.Vault) AND a bound shared workspace where upmgr is a manager.
+	sharedWS := uuid.NewString()
+	if _, err := h.m.db.Exec(`INSERT INTO drive_workspaces(id,name,quota,org_id) VALUES(?,?,?,?)`, sharedWS, "Team", 1<<30, h.org); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.db.Exec(`INSERT INTO groups(id,display_name,external_id,created_at,updated_at,org_id) VALUES(?,?,'',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?)`, "grp_team", "Team", h.org); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.db.Exec(`INSERT INTO group_members(group_id,user_id) VALUES('grp_team','usr_upmgr')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.m.db.Exec(`INSERT INTO drive_grants(workspace,group_id,role) VALUES(?,'grp_team','manager')`, sharedWS); err != nil {
+		t.Fatal(err)
+	}
+	drive.AdmitOlderProgramsForTest(h.m.st.Drive(), true)
+	sharedSess, err := vaultclient.NewSession("usr_upmgr", h.org, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedCreate, err := sharedSess.CreateVault(vault.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundShared := sharedCreate.Vault
+	if w := serve(h.srv, h.mgrA.request("POST", "/api/vaults/"+boundShared+"/records", vaultJSON(sharedCreate))); w.Code != 200 {
+		t.Fatalf("create bound shared vault: %d %s", w.Code, w.Body)
+	}
+	if w := serve(h.srv, h.mgrA.request("PUT", "/api/vaults/"+boundShared+"/workspace", vaultJSON(map[string]string{"workspace": sharedWS}))); w.Code != 204 {
+		t.Fatalf("bind shared vault: %d %s", w.Code, w.Body)
+	}
+	drive.AdmitOlderProgramsForTest(h.m.st.Drive(), false)
+
+	for _, tc := range []struct{ method, path, body string }{
+		{"PUT", "/api/vaults/" + h.head.Vault + "/turns/" + uuid.NewString(), `{}`},
+		{"DELETE", "/api/vaults/" + h.head.Vault + "/turns/" + uuid.NewString(), ""},
+		{"POST", "/api/vaults/" + h.head.Vault + "/intents/" + intentID + "/cancel", `{}`},
+		{"POST", "/api/vaults/" + h.head.Vault + "/items/" + h.file, `{}`},
+		{"POST", "/api/vaults/" + h.head.Vault + "/files/" + uuid.NewString() + "/uploads", `{}`},
+		{"PUT", "/api/vaults/" + boundShared + "/turns/" + uuid.NewString(), `{}`},
+		{"POST", "/api/vaults/" + boundShared + "/items/" + uuid.NewString(), `{}`},
+		{"POST", "/api/vaults/" + boundShared + "/files/" + uuid.NewString() + "/uploads", `{}`},
+		{"GET", "/api/vault-uploads/" + sharedUpload.ID, ""},
+		{"PUT", "/api/vault-uploads/" + sharedUpload.ID, "x"},
+		{"POST", "/api/vault-uploads/" + sharedUpload.ID + "/complete", ""},
+		{"DELETE", "/api/vault-uploads/" + sharedUpload.ID, ""},
+	} {
+		var body []byte
+		if tc.body != "" {
+			body = []byte(tc.body)
+		}
+		if w := serve(h.srv, phone.request(tc.method, tc.path, body)); w.Code != 403 {
+			t.Errorf("non-personal %s %s: %d %s, want 403", tc.method, tc.path, w.Code, w.Body)
+		}
+	}
+
+	// 3. After 24h sign-in expiry, personal write routes return 401 sign_in_again.
+	h.now = h.now.Add(25 * time.Hour)
+	for _, tc := range []struct{ method, path string }{
+		{"PUT", "/api/vaults/" + mine + "/turns/" + uuid.NewString()},
+		{"POST", "/api/vaults/" + mine + "/items/" + folderID},
+		{"POST", "/api/vaults/" + mine + "/files/" + uuid.NewString() + "/uploads"},
+	} {
+		if ans := h.ask(phone, tc.method, tc.path, 401); ans.Error != "sign_in_again" {
+			t.Errorf("expired %s %s: %+v, want sign_in_again", tc.method, tc.path, ans)
+		}
+	}
+
+	// 4. After revocation, personal write routes return 401 device_revoked.
+	if w := send(t, h.srv, "DELETE", "/api/devices/"+phoneInfo.Device+"?wipe=false", "", h.session("upmgr"), ""); w.Code != 200 {
+		t.Fatalf("revoke phone: %d %s", w.Code, w.Body)
+	}
+	if ans := h.ask(phone, "PUT", "/api/vaults/"+mine+"/turns/"+uuid.NewString(), 401); ans.Error != "device_revoked" {
+		t.Errorf("revoked personal turn: %+v, want device_revoked", ans)
 	}
 }

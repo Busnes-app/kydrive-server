@@ -148,6 +148,9 @@ func vaultDocumentSignerChecked(ctx context.Context, q queryer, user string, doc
 	if err != nil {
 		return nil, "", err
 	}
+	if err := requirePersonalVault(ctx, q, record.Org, user, doc.Vault); err != nil {
+		return nil, "", err
+	}
 	if doc.Signer != user || doc.Org != record.Org {
 		return nil, "", vault.ErrDenied
 	}

@@ -221,6 +221,9 @@ func (s *Store) CancelVaultIntent(ctx context.Context, user, id, intent string) 
 		if err != nil {
 			return err
 		}
+		if err := requirePersonalVault(ctx, tx, record.Org, user, id); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE drive_vaults SET feed_sequence=feed_sequence WHERE org_id=? AND id=?`, record.Org, id); err != nil {
 			return err
 		}

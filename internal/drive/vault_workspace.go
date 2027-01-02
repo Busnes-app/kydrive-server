@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/Busnes-app/kydrive-server/internal/objects"
 	"github.com/Busnes-app/kydrive-server/internal/qmark"
@@ -30,6 +31,59 @@ func workspaceVaultsSchema(d dialect) string {
 
 // ErrEncrypted refuses plaintext into a workspace bound to a vault.
 var ErrEncrypted = fmt.Errorf("%w: this workspace is end-to-end encrypted", ErrConflict)
+
+// personalVault reports whether vault id in org is bound to user's own personal workspace (My files).
+func personalVault(ctx context.Context, q queryer, org, user, id string) (bool, error) {
+	if !vault.ID(id) {
+		return false, nil
+	}
+	var ok bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM drive_workspace_vaults wv
+ JOIN drive_personal_workspaces pw ON pw.workspace=wv.workspace
+ JOIN drive_workspaces w ON w.id=wv.workspace AND w.org_id=wv.org_id
+ WHERE wv.org_id=? AND wv.vault_id=? AND pw.owner=? AND w.deleted_at=''
+)`, org, id, user).Scan(&ok)
+	return ok, err
+}
+
+// requirePersonalVault refuses a read-only phone link unless vault id is bound to user's own
+// personal workspace (My files). Non-phone callers pass through unchanged.
+func requirePersonalVault(ctx context.Context, q queryer, org, user, id string) error {
+	if !isReadOnlyLink(ctx) {
+		return nil
+	}
+	ok, err := personalVault(ctx, q, org, user, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return vault.ErrDenied
+	}
+	return nil
+}
+
+// IsPersonalVault reports whether vault id in org is bound to user's own live personal workspace.
+func (s *Store) IsPersonalVault(ctx context.Context, org, user, id string) (bool, error) {
+	return personalVault(ctx, s.db, org, user, id)
+}
+
+// PersonalVaultUploadAllowed reports whether upload session sid is a live session opened by this
+// user and device in their own personal encrypted workspace (My files).
+func (s *Store) PersonalVaultUploadAllowed(ctx context.Context, org, user, device, sid string) (bool, error) {
+	if device == "" || sid == "" {
+		return false, nil
+	}
+	var ok bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM drive_vault_uploads u
+ JOIN drive_workspace_vaults wv ON wv.org_id=u.org_id AND wv.vault_id=u.vault_id
+ JOIN drive_personal_workspaces pw ON pw.workspace=wv.workspace
+ JOIN drive_workspaces w ON w.id=wv.workspace AND w.org_id=wv.org_id
+ WHERE u.id=? AND u.org_id=? AND u.owner=? AND u.device=? AND u.expires>? AND pw.owner=? AND w.deleted_at=''
+)`, sid, org, user, device, time.Now().Unix(), user).Scan(&ok)
+	return ok, err
+}
 
 // plaintextOK refuses plaintext into a bound workspace. fits and moveFits call it, so every
 // plaintext write, upload session, copy and move into a workspace meets it; addFolder and

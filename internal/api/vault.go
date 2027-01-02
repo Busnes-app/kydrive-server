@@ -31,22 +31,22 @@ func (s *Server) vaultRoutes() {
 	s.mux.HandleFunc("POST /api/vaults/{id}/check", s.vaultDevice(s.checkVaultAccess))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/versions/{revision}", s.vaultDevice(s.writeVaultVersion))
 	s.mux.HandleFunc("GET /api/vaults/{id}/files/{file}/versions/{revision}", readOnly(s.vaultRead(s.readVaultVersion)))
-	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/uploads", s.vaultDevice(s.startVaultUpload))
-	s.mux.HandleFunc("GET /api/vault-uploads/{sid}", s.vaultDevice(s.vaultUploadStatus))
-	s.mux.HandleFunc("PUT /api/vault-uploads/{sid}", s.vaultDevice(s.appendVaultUpload))
-	s.mux.HandleFunc("POST /api/vault-uploads/{sid}/complete", s.tracked(s.vaultDevice(s.completeVaultUpload)))
-	s.mux.HandleFunc("DELETE /api/vault-uploads/{sid}", s.vaultDevice(s.cancelVaultUpload))
+	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/uploads", phonePersonalWrite(s.vaultDevice(s.startVaultUpload)))
+	s.mux.HandleFunc("GET /api/vault-uploads/{sid}", phonePersonalWrite(s.vaultDevice(s.vaultUploadStatus)))
+	s.mux.HandleFunc("PUT /api/vault-uploads/{sid}", phonePersonalWrite(s.vaultDevice(s.appendVaultUpload)))
+	s.mux.HandleFunc("POST /api/vault-uploads/{sid}/complete", s.tracked(phonePersonalWrite(s.vaultDevice(s.completeVaultUpload))))
+	s.mux.HandleFunc("DELETE /api/vault-uploads/{sid}", phonePersonalWrite(s.vaultDevice(s.cancelVaultUpload)))
 	s.mux.HandleFunc("POST /api/vaults/{id}/files/{file}/deletions", s.vaultDevice(s.deleteVaultFile))
 	s.mux.HandleFunc("GET /api/vaults/{id}/deletions", readOnly(s.vaultDevice(s.vaultDeletions)))
 	s.mux.HandleFunc("GET /api/vaults/{id}/purged", readOnly(s.vaultRead(s.vaultPurged)))
-	s.mux.HandleFunc("POST /api/vaults/{id}/items/{item}", s.vaultDevice(s.postVaultOp))
+	s.mux.HandleFunc("POST /api/vaults/{id}/items/{item}", phonePersonalWrite(s.vaultDevice(s.postVaultOp)))
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed", readOnly(s.vaultRead(s.vaultFeed)))
 	s.mux.HandleFunc("GET /api/vaults/{id}/feed/receipts", readOnly(s.vaultRead(s.vaultFeedReceipts)))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/restart", s.vaultDevice(s.restartVaultFeed))
 	s.mux.HandleFunc("POST /api/vaults/{id}/feed/confirm", s.vaultDevice(s.confirmVaultFeed))
-	s.mux.HandleFunc("POST /api/vaults/{id}/intents/{intent}/cancel", s.vaultDevice(s.cancelVaultIntent))
-	s.mux.HandleFunc("PUT /api/vaults/{id}/turns/{turn}", s.vaultDevice(s.takeVaultTurn))
-	s.mux.HandleFunc("DELETE /api/vaults/{id}/turns/{turn}", s.vaultDevice(s.endVaultTurn))
+	s.mux.HandleFunc("POST /api/vaults/{id}/intents/{intent}/cancel", phonePersonalWrite(s.vaultDevice(s.cancelVaultIntent)))
+	s.mux.HandleFunc("PUT /api/vaults/{id}/turns/{turn}", phonePersonalWrite(s.vaultDevice(s.takeVaultTurn)))
+	s.mux.HandleFunc("DELETE /api/vaults/{id}/turns/{turn}", phonePersonalWrite(s.vaultDevice(s.endVaultTurn)))
 	s.mux.HandleFunc("GET /api/vaults/{id}/notices", readOnly(s.vaultRead(s.vaultNotices)))
 	s.mux.HandleFunc("GET /api/vaults/{id}/tree", readOnly(s.vaultDevice(s.vaultTree)))
 	s.mux.HandleFunc("PUT /api/vaults/{id}/files/{file}/editor", s.vaultDevice(s.bindVaultEditor))
@@ -197,6 +197,26 @@ func (s *Server) vaultRequest(handle func(http.ResponseWriter, *http.Request, st
 		}
 		ctx := context.WithValue(r.Context(), vaultDeviceContextKey{}, p.DeviceID)
 		ctx = drive.WithVaultDevice(context.WithValue(ctx, vaultOrgContextKey{}, p.OrgID), p.DeviceID)
+		if p.ReadOnly {
+			ctx = drive.WithReadOnlyLink(ctx)
+			if drive.IsPersonalWrite(r.Context()) {
+				var allowed bool
+				var err error
+				if sid := r.PathValue("sid"); sid != "" {
+					allowed, err = s.store.Drive().PersonalVaultUploadAllowed(ctx, p.OrgID, p.UserID, p.DeviceID, sid)
+				} else {
+					allowed, err = s.store.Drive().IsPersonalVault(ctx, p.OrgID, p.UserID, r.PathValue("id"))
+				}
+				if err != nil {
+					s.vaultError(w, err)
+					return
+				}
+				if !allowed {
+					s.writeError(w, http.StatusForbidden, "Vault access denied")
+					return
+				}
+			}
+		}
 		if p.ExportOnly {
 			ctx = drive.WithExport(ctx)
 		}
